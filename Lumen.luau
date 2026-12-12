@@ -1,7 +1,7 @@
 --!optimize 2
 --[[
-	Loadstring
-	==========
+	Lumen
+	=====
 	A Luau compiler and runner written in Luau: a readable, faster replacement
 	for Yueliang + FiOne.
 
@@ -23,27 +23,38 @@
 	  1. Lexer     source text  -> tokens
 	  2. Parser    tokens       -> syntax tree. It also decides, for each name,
 	                               whether it is a local, an upvalue or a global.
-	  3. Compiler  syntax tree  -> a tree of plain Luau closures.
+	  3. Bytecode  syntax tree <-> a compact binary string (optional). Save it,
+	                               or send it to a client, and load it later
+	                               without parsing the source again.
+	  4. Compiler  syntax tree  -> a tree of plain Luau closures.
 
 	Running the script just calls those closures. Unlike FiOne, there is no
-	bytecode loop that decodes every instruction at run time. That is where
-	most of the speed comes from.
+	loop that decodes every instruction at run time. That is where most of
+	the speed comes from.
 
 	Usage
 	-----
-	  local Loadstring = require(path.to.Loadstring)
+	  local Lumen = require(path.to.Lumen)
 
 	  -- Same shape as the built-in loadstring:
-	  local fn, err = Loadstring("print('hi')")
+	  local fn, err = Lumen("print('hi')")
 	  if fn then fn() else warn(err) end
 
 	  -- With your own environment and a name used in error messages:
-	  local fn, err = Loadstring(source, { print = print, game = game }, "MyScript")
+	  local fn, err = Lumen(source, { print = print, game = game }, "MyScript")
 
 	  -- Parse once, run many times with different environments:
-	  local proto, err = Loadstring.compile(source, "MyScript")
-	  local a = Loadstring.load(proto, envA)
-	  local b = Loadstring.load(proto, envB)
+	  local proto, err = Lumen.compile(source, "MyScript")
+	  local a = Lumen.load(proto, envA)
+	  local b = Lumen.load(proto, envB)
+
+	  -- Bytecode: compile on the server, run on a client.
+	  local bytecode = Lumen.toBytecode(source, "ClientCode")  -- server
+	  remote:FireClient(player, bytecode)
+	  local fn, err = Lumen(bytecode, env)                     -- client
+
+	  -- Or explicitly:
+	  local proto, err = Lumen.fromBytecode(bytecode)
 
 	Environments
 	------------
@@ -62,7 +73,7 @@
 	  * Types are read and thrown away. Nothing is type-checked.
 ]]
 
-local Loadstring = {}
+local Lumen = {}
 
 local byte, sub, find, gsub, char, format = string.byte, string.sub, string.find, string.gsub, string.char, string.format
 local concat = table.concat
@@ -2481,21 +2492,474 @@ local function newDefaultEnvironment()
 end
 
 --------------------------------------------------------------------------------
--- 5. Public API
+-- 5. Bytecode: save a compiled script as a string, and read it back
+--------------------------------------------------------------------------------
+--[[
+	The bytecode stores the syntax tree after the parser has resolved every
+	name, so loading it skips the lexer and parser entirely and goes straight
+	to building closures.
+
+	Layout (every integer is an unsigned LEB128 varint):
+	  "\27LSB"  version
+	  string count, then each string as its length followed by its bytes
+	  the main function node
+
+	A node is its kind number from NODE_KINDS followed by its fields, in the
+	order listed there. Kind number 0 means "no node".
+]]
+
+local BYTECODE_SIGNATURE = "\27LSB"
+local BYTECODE_VERSION = 2 -- 2: source lines and the chunk name, for runtime errors
+
+-- Every node kind and its fields, as "name:type". The types are:
+--   node, node?, nodes, nodes?, blocks (a list of node lists), var, vars,
+--   uint, line (a uint where 0 means none), bool, string, string?, strings,
+--   const, upvals, items
+local NODE_KINDS = {
+	-- expressions
+	{ "Const", "value:const" },
+	{ "LocalVar", "var:var" },
+	{ "Upvalue", "index:uint" },
+	{ "Global", "name:string" },
+	{ "Index", "line:line obj:node key:node" },
+	{ "Call", "line:line fn:node args:nodes" },
+	{ "Method", "line:line obj:node name:string args:nodes" },
+	{ "Vararg", "" },
+	{ "Function", "params:vars isVararg:bool body:nodes upvals:upvals name:string? source:string?" },
+	{ "Paren", "inner:node" },
+	{ "Binary", "op:string left:node right:node" },
+	{ "Unary", "op:string operand:node" },
+	{ "Table", "items:items" },
+	{ "IfExpr", "conds:nodes values:nodes elseValue:node" },
+	{ "Interpolated", "strings:strings exprs:nodes" },
+	-- statements
+	{ "Local", "line:line vars:vars exprs:nodes" },
+	{ "LocalFunction", "line:line var:var func:node" },
+	{ "Assign", "line:line targets:nodes exprs:nodes" },
+	{ "CompoundAssign", "line:line target:node op:string value:node" },
+	{ "CallStatement", "line:line call:node" },
+	{ "Do", "line:line body:nodes" },
+	{ "While", "line:line cond:node body:nodes" },
+	{ "Repeat", "line:line body:nodes cond:node" },
+	{ "If", "line:line conds:nodes blocks:blocks elseBlock:nodes?" },
+	{ "NumericFor", "line:line var:var start:node limit:node step:node? body:nodes" },
+	{ "GenericFor", "line:line vars:vars exprs:nodes body:nodes" },
+	{ "Return", "line:line exprs:nodes" },
+	{ "Break", "line:line" },
+	{ "Continue", "line:line" },
+}
+
+-- Lookups built from NODE_KINDS: kind name -> number, number -> fields.
+local KIND_NUMBER, KIND_INFO = {}, {}
+for number, entry in NODE_KINDS do
+	local fields = {}
+	for name, fieldType in string.gmatch(entry[2], "(%w+):([%w?]+)") do
+		fields[#fields + 1] = { name = name, type = fieldType }
+	end
+	KIND_NUMBER[entry[1]] = number
+	KIND_INFO[number] = { kind = entry[1], fields = fields }
+end
+
+local function encode(proto)
+	local out, n = {}, 0
+	local strings, stringIndex = {}, {}
+
+	local function emit(s)
+		n += 1
+		out[n] = s
+	end
+
+	local function uint(value)
+		while value >= 128 do
+			emit(char(value % 128 + 128))
+			value = value // 128
+		end
+		emit(char(value))
+	end
+
+	-- Strings go into a shared table and are written as an index (0 = nil).
+	local function str(s)
+		if s == nil then
+			uint(0)
+			return
+		end
+		local index = stringIndex[s]
+		if not index then
+			index = #strings + 1
+			strings[index] = s
+			stringIndex[s] = index
+		end
+		uint(index)
+	end
+
+	local function const(value)
+		local t = type(value)
+		if value == nil then
+			uint(0)
+		elseif value == false then
+			uint(1)
+		elseif value == true then
+			uint(2)
+		elseif t == "number" then
+			if value == floor(value) and value >= 0 and value < 2 ^ 53 then
+				uint(3)
+				uint(value)
+			elseif value == floor(value) and value < 0 and value > -2 ^ 53 then
+				uint(4)
+				uint(-value)
+			else
+				uint(5)
+				emit(string.pack("<d", value))
+			end
+		elseif t == "string" then
+			uint(6)
+			str(value)
+		else
+			error("cannot save a constant of type " .. t)
+		end
+	end
+
+	local writeNode
+
+	local function writeNodes(list)
+		uint(#list)
+		for _, node in list do
+			writeNode(node)
+		end
+	end
+
+	local function writeVar(var)
+		uint(var.slot * 2 + (if var.captured then 1 else 0))
+	end
+
+	local function writeField(fieldType, value)
+		if fieldType == "node" then
+			writeNode(value)
+		elseif fieldType == "node?" then
+			if value == nil then
+				uint(0)
+			else
+				writeNode(value)
+			end
+		elseif fieldType == "nodes" then
+			writeNodes(value)
+		elseif fieldType == "nodes?" then
+			if value == nil then
+				uint(0)
+			else
+				uint(1)
+				writeNodes(value)
+			end
+		elseif fieldType == "blocks" then
+			uint(#value)
+			for _, list in value do
+				writeNodes(list)
+			end
+		elseif fieldType == "var" then
+			writeVar(value)
+		elseif fieldType == "vars" then
+			uint(#value)
+			for _, var in value do
+				writeVar(var)
+			end
+		elseif fieldType == "uint" then
+			uint(value)
+		elseif fieldType == "line" then
+			uint(value or 0)
+		elseif fieldType == "bool" then
+			uint(if value then 1 else 0)
+		elseif fieldType == "string" or fieldType == "string?" then
+			str(value)
+		elseif fieldType == "strings" then
+			uint(#value)
+			for _, s in value do
+				str(s)
+			end
+		elseif fieldType == "const" then
+			const(value)
+		elseif fieldType == "upvals" then
+			uint(#value)
+			for _, desc in value do
+				uint(desc.index * 2 + (if desc.fromParentLocal then 1 else 0))
+			end
+		elseif fieldType == "items" then
+			uint(#value)
+			for _, item in value do
+				if item.key then
+					uint(1)
+					writeNode(item.key)
+				else
+					uint(0)
+				end
+				writeNode(item.value)
+			end
+		else
+			error("unknown field type " .. fieldType)
+		end
+	end
+
+	writeNode = function(node)
+		local number = KIND_NUMBER[node.k]
+		uint(number)
+		for _, field in KIND_INFO[number].fields do
+			writeField(field.type, node[field.name])
+		end
+	end
+
+	writeNode(proto)
+	local body = concat(out, "", 1, n)
+
+	-- Now the header and string table, which go in front of the tree.
+	out, n = {}, 0
+	emit(BYTECODE_SIGNATURE)
+	uint(BYTECODE_VERSION)
+	uint(#strings)
+	for _, s in strings do
+		uint(#s)
+		emit(s)
+	end
+	emit(body)
+	return concat(out, "", 1, n)
+end
+
+local function decode(data: string)
+	local pos = #BYTECODE_SIGNATURE + 1
+	local size = #data
+
+	local function fail(message)
+		error("invalid bytecode: " .. message, 0)
+	end
+
+	if sub(data, 1, #BYTECODE_SIGNATURE) ~= BYTECODE_SIGNATURE then
+		fail("missing signature")
+	end
+
+	local function uint()
+		local value, scale = 0, 1
+		while true do
+			local b = byte(data, pos)
+			if not b then
+				fail("unexpected end of data")
+			end
+			pos += 1
+			if b < 128 then
+				return value + b * scale
+			end
+			value += (b - 128) * scale
+			scale *= 128
+			if scale > 2 ^ 56 then
+				fail("number too large")
+			end
+		end
+	end
+
+	local version = uint()
+	if version ~= BYTECODE_VERSION then
+		fail("unsupported version " .. version .. " (expected " .. BYTECODE_VERSION .. ")")
+	end
+
+	local strings = {}
+	for i = 1, uint() do
+		local length = uint()
+		if pos + length - 1 > size then
+			fail("string runs past the end")
+		end
+		strings[i] = sub(data, pos, pos + length - 1)
+		pos += length
+	end
+
+	local function str()
+		local index = uint()
+		if index == 0 then
+			return nil
+		end
+		local s = strings[index]
+		if s == nil then
+			fail("bad string index")
+		end
+		return s
+	end
+
+	local function const()
+		local tag = uint()
+		if tag == 0 then
+			return nil
+		elseif tag == 1 then
+			return false
+		elseif tag == 2 then
+			return true
+		elseif tag == 3 then
+			return uint()
+		elseif tag == 4 then
+			return -uint()
+		elseif tag == 5 then
+			if pos + 7 > size then
+				fail("unexpected end of data")
+			end
+			local value = string.unpack("<d", data, pos)
+			pos += 8
+			return value
+		elseif tag == 6 then
+			local s = str()
+			if s == nil then
+				fail("bad string constant")
+			end
+			return s
+		end
+		fail("bad constant tag " .. tag)
+	end
+
+	-- Slots 1-3 of a frame are internal, so no variable may point at them.
+	local function var()
+		local value = uint()
+		local slot = value // 2
+		if slot <= FIRST_SLOT_OFFSET then
+			fail("bad variable slot")
+		end
+		return { slot = slot, captured = value % 2 == 1 }
+	end
+
+	local readNode
+
+	local function readNodes()
+		local list = {}
+		for i = 1, uint() do
+			list[i] = readNode(true)
+		end
+		return list
+	end
+
+	local function readField(fieldType)
+		if fieldType == "node" then
+			return readNode(true)
+		elseif fieldType == "node?" then
+			return readNode(false)
+		elseif fieldType == "nodes" then
+			return readNodes()
+		elseif fieldType == "nodes?" then
+			if uint() == 0 then
+				return nil
+			end
+			return readNodes()
+		elseif fieldType == "blocks" then
+			local blocks = {}
+			for i = 1, uint() do
+				blocks[i] = readNodes()
+			end
+			return blocks
+		elseif fieldType == "var" then
+			return var()
+		elseif fieldType == "vars" then
+			local vars = {}
+			for i = 1, uint() do
+				vars[i] = var()
+			end
+			return vars
+		elseif fieldType == "uint" then
+			local value = uint()
+			if value == 0 then
+				fail("bad index")
+			end
+			return value
+		elseif fieldType == "line" then
+			local value = uint()
+			return if value == 0 then nil else value
+		elseif fieldType == "bool" then
+			return uint() == 1
+		elseif fieldType == "string" then
+			local s = str()
+			if s == nil then
+				fail("missing string")
+			end
+			return s
+		elseif fieldType == "string?" then
+			return str()
+		elseif fieldType == "strings" then
+			local list = {}
+			for i = 1, uint() do
+				local s = str()
+				if s == nil then
+					fail("missing string")
+				end
+				list[i] = s
+			end
+			return list
+		elseif fieldType == "const" then
+			return const()
+		elseif fieldType == "upvals" then
+			local upvals = {}
+			for i = 1, uint() do
+				local value = uint()
+				local desc = { index = value // 2, fromParentLocal = value % 2 == 1 }
+				if desc.index == 0 or (desc.fromParentLocal and desc.index <= FIRST_SLOT_OFFSET) then
+					fail("bad upvalue")
+				end
+				upvals[i] = desc
+			end
+			return upvals
+		elseif fieldType == "items" then
+			local items = {}
+			for i = 1, uint() do
+				local key = nil
+				if uint() == 1 then
+					key = readNode(true)
+				end
+				items[i] = { key = key, value = readNode(true) }
+			end
+			return items
+		end
+		fail("unknown field type " .. fieldType)
+	end
+
+	readNode = function(required)
+		local number = uint()
+		if number == 0 then
+			if required then
+				fail("missing node")
+			end
+			return nil
+		end
+		local info = KIND_INFO[number]
+		if not info then
+			fail("unknown node kind " .. number)
+		end
+		local node = { k = info.kind }
+		for _, field in info.fields do
+			node[field.name] = readField(field.type)
+		end
+		return node
+	end
+
+	local proto = readNode(true)
+	if proto.k ~= "Function" then
+		fail("the main node must be a function")
+	end
+	if pos ~= size + 1 then
+		fail("extra data after the end")
+	end
+	return proto
+end
+
+local function isBytecode(value)
+	return type(value) == "string" and sub(value, 1, #BYTECODE_SIGNATURE) == BYTECODE_SIGNATURE
+end
+
+--------------------------------------------------------------------------------
+-- 6. Public API
 --------------------------------------------------------------------------------
 
 --[[
-	Loadstring.compile(source, chunkName?) -> proto | nil, errorMessage
+	Lumen.compile(source, chunkName?) -> proto | nil, errorMessage
 
 	Parses `source` and returns a reusable "proto". Nothing runs yet.
 	On a syntax error it returns nil and a message such as
 	"MyScript:3: 'end' expected (to close 'if' at line 1) near '<eof>'".
 ]]
-function Loadstring.compile(source: string, chunkName: string?)
+function Lumen.compile(source: string, chunkName: string?)
 	if type(source) ~= "string" then
 		return nil, "source must be a string, got " .. type(source)
 	end
-	local ok, result = pcall(parse, source, chunkName or "Loadstring")
+	local ok, result = pcall(parse, source, chunkName or "Lumen")
 	if ok then
 		return result
 	end
@@ -2503,45 +2967,96 @@ function Loadstring.compile(source: string, chunkName: string?)
 end
 
 --[[
-	Loadstring.load(proto, env?) -> function
+	Lumen.toBytecode(sourceOrProto, chunkName?) -> bytecode | nil, errorMessage
 
-	Turns a proto from Loadstring.compile into a function you can call.
+	Compiles source (or takes a proto from Lumen.compile) and returns it
+	as a bytecode string that you can store or send, for example from the
+	server to a client.
+]]
+function Lumen.toBytecode(sourceOrProto, chunkName: string?)
+	local proto, err = sourceOrProto, nil
+	if type(sourceOrProto) == "string" then
+		proto, err = Lumen.compile(sourceOrProto, chunkName)
+		if not proto then
+			return nil, err
+		end
+	end
+	local ok, result = pcall(encode, proto)
+	if ok then
+		return result
+	end
+	return nil, tostring(result)
+end
+
+--[[
+	Lumen.fromBytecode(bytecode) -> proto | nil, errorMessage
+
+	Reads a bytecode string back into a proto. Damaged or hand-made bytecode
+	is rejected with a message instead of crashing later.
+]]
+function Lumen.fromBytecode(bytecode: string)
+	if not isBytecode(bytecode) then
+		return nil, "invalid bytecode: missing signature"
+	end
+	local ok, result = pcall(decode, bytecode)
+	if ok then
+		return result
+	end
+	return nil, tostring(result)
+end
+
+--[[
+	Lumen.load(protoOrBytecode, env?) -> function | nil, errorMessage
+
+	Turns a proto or a bytecode string into a function you can call.
 	Global reads and writes inside the script go to `env`.
 ]]
-function Loadstring.load(proto, env: { [any]: any }?)
-	local compileFunction = newCompiler(env or newDefaultEnvironment(), proto.source or "Loadstring")
+function Lumen.load(protoOrBytecode, env: { [any]: any }?)
+	local proto = protoOrBytecode
+	if type(protoOrBytecode) == "string" then
+		local err
+		proto, err = Lumen.fromBytecode(protoOrBytecode)
+		if not proto then
+			return nil, err
+		end
+	end
+	local compileFunction = newCompiler(env or newDefaultEnvironment(), proto.source or "Lumen")
 	local make = compileFunction(proto)
 	return make({})
 end
 
 --[[
-	Loadstring(source, env?, chunkName?) -> function | nil, errorMessage
+	Lumen(sourceOrBytecode, env?, chunkName?) -> function | nil, errorMessage
 
-	Compiles and loads in one step, like the built-in loadstring.
+	Compiles and loads in one step, like the built-in loadstring. Bytecode
+	strings from Lumen.toBytecode are recognised and loaded directly.
 ]]
-function Loadstring.loadstring(source: string, env: { [any]: any }?, chunkName: string?)
-	local proto, err = Loadstring.compile(source, chunkName)
+function Lumen.loadstring(source: string, env: { [any]: any }?, chunkName: string?)
+	if isBytecode(source) then
+		return Lumen.load(source, env)
+	end
+	local proto, err = Lumen.compile(source, chunkName)
 	if not proto then
 		return nil, err
 	end
-	return Loadstring.load(proto, env)
+	return Lumen.load(proto, env)
 end
 
 --[[
-	Loadstring.run(source, env?, ...) -> results of the script
+	Lumen.run(sourceOrBytecode, env?, ...) -> results of the script
 
 	Compiles, loads and runs. Throws if the source has a syntax error.
 ]]
-function Loadstring.run(source: string, env: { [any]: any }?, ...)
-	local fn, err = Loadstring.loadstring(source, env)
+function Lumen.run(source: string, env: { [any]: any }?, ...)
+	local fn, err = Lumen.loadstring(source, env)
 	if not fn then
 		error(err, 2)
 	end
 	return fn(...)
 end
 
-return setmetatable(Loadstring, {
+return setmetatable(Lumen, {
 	__call = function(_, source, env, chunkName)
-		return Loadstring.loadstring(source, env, chunkName)
+		return Lumen.loadstring(source, env, chunkName)
 	end,
 })

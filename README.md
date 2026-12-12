@@ -1,13 +1,14 @@
-# Loadstring
+# Lumen
 
-A Luau compiler and runner written in Luau, for Roblox. It is a readable,
-faster replacement for Yueliang + FiOne (the `loadstring` that admin systems
-such as Adonis ship with), and it understands modern Luau syntax.
+A `loadstring` for Roblox: a Luau compiler and runner written in Luau. It is
+a readable, faster replacement for Yueliang + FiOne (the `loadstring` that
+admin systems such as Adonis ship with), and it understands modern Luau
+syntax.
 
 ```lua
-local Loadstring = require(path.to.Loadstring)
+local Lumen = require(path.to.Lumen)
 
-local fn, err = Loadstring("print('hi')")
+local fn, err = Lumen("print('hi')")
 if fn then fn() else warn(err) end
 ```
 
@@ -32,35 +33,38 @@ if fn then fn() else warn(err) end
 
 | File | What it is |
 |---|---|
-| `Loadstring.luau` | The full module, with bytecode support. |
-| `LoadstringNoBytecode.luau` | The same compiler without the bytecode encoder and decoder (about 500 lines smaller). |
-| `tests/conformance.luau` | Checks the results of 55 snippets against native Luau. |
+| `Lumen.luau` | The full module, with bytecode support. |
+| `LumenLite.luau` | The same compiler without the bytecode encoder and decoder (about 500 lines smaller). Use it when you never save or send bytecode. |
+| `tests/conformance.luau` | Checks both builds against native Luau on 55 snippets. |
+| `tests/benchmark.luau` | Times both builds against native Luau. |
 
-Put either module in your game as a ModuleScript.
+Put either module in your game as a ModuleScript. Both have the same API,
+except that `toBytecode`, `fromBytecode` and loading bytecode strings exist
+only in `Lumen.luau`.
 
 ## Usage
 
 ```lua
-local Loadstring = require(path.to.Loadstring)
+local Lumen = require(path.to.Lumen) -- or path.to.LumenLite
 
 -- Same shape as the built-in loadstring:
-local fn, err = Loadstring("print('hi')")
+local fn, err = Lumen("print('hi')")
 
 -- With your own environment and a name used in error messages:
-local fn, err = Loadstring(source, { print = print, game = game }, "MyScript")
+local fn, err = Lumen(source, { print = print, game = game }, "MyScript")
 
 -- Parse once, run many times with different environments:
-local proto, err = Loadstring.compile(source, "MyScript")
-local a = Loadstring.load(proto, envA)
-local b = Loadstring.load(proto, envB)
+local proto, err = Lumen.compile(source, "MyScript")
+local a = Lumen.load(proto, envA)
+local b = Lumen.load(proto, envB)
 
 -- Compile, load and run in one call (throws on a syntax error):
-local result = Loadstring.run(source, env)
+local result = Lumen.run(source, env)
 
--- Bytecode: compile on the server, run on a client (Loadstring.luau only).
-local bytecode = Loadstring.toBytecode(source, "ClientCode") -- server
+-- Bytecode: compile on the server, run on a client (Lumen.luau only).
+local bytecode = Lumen.toBytecode(source, "ClientCode") -- server
 remote:FireClient(player, bytecode)
-local fn, err = Loadstring(bytecode, env)                     -- client
+local fn, err = Lumen(bytecode, env)                     -- client
 ```
 
 If you pass no environment, the script gets a fresh table whose missing keys
@@ -81,19 +85,24 @@ Running a script just calls those closures.
 
 ## Benchmarks
 
-Interpreted (as normal Roblox scripts run), on Lune 0.11.2 with native
-code generation off. Times in milliseconds, lower is better.
+Interpreted (as normal Roblox scripts run), on Lune 0.11.2 with native code
+generation off. Times in milliseconds, lower is better.
 
-| | Native | Yueliang + FiOne | **Loadstring** | LuauCeption + Fiu |
-|---|---|---|---|---|
-| Compile a 1,050-line script | 3.5 | 64 | **18** (11 from bytecode) | 858 – 1,278 |
-| Closures and method calls | 17 | 1,146 | **210** | 1,206 – 1,320 |
-| Recursive fib(24) | 4.8 | 417 | **69** | 418 – 474 |
-| Arithmetic loop, 2M iterations | 36 | 1,263 | **241** | 2,372 – 2,387 |
-| Strings | 33 | 250 | **61** | 402 – 406 |
-| Tables, 200k records | 39 | 667 | **159** | 839 – 905 |
-| Module-level table in a function | 9 | 1,090 | **158** | 1,289 – 1,409 |
-| Module `require` cost | – | 15 ms | 9 ms | ~270 ms, ~24 MB |
+| | Native | Yueliang + FiOne | **Lumen** | **LumenLite** | LuauCeption + Fiu |
+|---|---|---|---|---|---|
+| Compile a 1,050-line script | 3.6 | 67 | **19** (11 from bytecode) | **18** | 844 – 1,298 |
+| Closures and method calls | 18 | 1,155 | **215** | **217** | 1,229 – 1,394 |
+| Recursive fib(24) | 4.4 | 411 | **69** | **65** | 437 – 496 |
+| Arithmetic loop, 2M iterations | 35 | 1,286 | **246** | **249** | 2,225 – 2,232 |
+| Strings | 32 | 243 | **62** | **62** | 390 – 394 |
+| Tables, 200k records | 33 | 586 | **146** | **151** | 830 – 845 |
+| Module-level table in a function | 8.8 | 1,081 | **160** | **161** | 1,311 – 1,413 |
+| Module `require` cost | – | 15 ms | 9 ms | 8 ms | ~270 ms, ~24 MB |
+
+Both builds share the same compiler, so they run at the same speed;
+LumenLite is just smaller. "LuauCeption + Fiu" covers LuauVM and vLuau,
+which run the real Luau compiler, transpiled to Luau, with the Fiu
+interpreter.
 
 ## Tests
 
@@ -102,6 +111,36 @@ root:
 
 ```sh
 lune run tests/conformance
+```
+
+```
+build      from      result
+Lumen      source    55/55 passed
+Lumen      bytecode  55/55 passed
+LumenLite  source    55/55 passed
+```
+
+```sh
+lune run tests/benchmark            # interpreted, like normal Roblox scripts
+lune run tests/benchmark --native   # with native code generation
+```
+
+```
+Mode: interpreted
+
+Compile a 1050-line script (ms, best of 5)
+  native                       3.92
+  Lumen                       21.34
+  LumenLite                   20.24
+  Lumen from bytecode         12.29   (33571 bytes of bytecode)
+
+Run time (ms, best of 3)        native     Lumen LumenLite
+closures and methods              17.1     215.9     216.5
+recursive fib(24)                  4.5      70.4      69.8
+arithmetic loop                   35.2     240.1     235.4
+strings                           35.6      63.2      61.4
+tables                            38.4     149.6     146.7
+module table in a function         8.7     176.2     165.2
 ```
 
 ## Limits

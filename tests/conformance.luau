@@ -1,14 +1,16 @@
--- Conformance test: runs each snippet with native Luau and with Loadstring
--- (from source, from LoadstringNoBytecode, and through bytecode) and checks
--- that the results match.
+-- Conformance test: runs each snippet with native Luau and with each Lumen
+-- build, and checks that the results match:
+--   Lumen      from source
+--   Lumen      from bytecode (Lumen.toBytecode, then loaded back)
+--   LumenLite  from source
 --
 -- Run from the repository root with Lune (https://github.com/lune-org/lune):
 --   lune run tests/conformance
 
 local luau = require("@lune/luau")
 local process = require("@lune/process")
-local Loadstring = require("../Loadstring")
-local LoadstringNoBytecode = require("../LoadstringNoBytecode")
+local Lumen = require("../Lumen")
+local LumenLite = require("../LumenLite")
 
 local CASES = {
 	[===[local a, b = 7, 3 return a + b, a - b, a * b, a / b, a % b, a ^ b, a .. b, a == b, a ~= b, a < b, a <= b, a > b, a >= b]===],
@@ -109,28 +111,36 @@ local function run(fn)
 	return table.concat(out, " | ")
 end
 
-local variants = {
-	{ "source", function(src) return Loadstring(src, env(), "Case") end },
-	{ "no-bytecode build", function(src) return LoadstringNoBytecode(src, env(), "Case") end },
-	{ "bytecode", function(src) return Loadstring(assert(Loadstring.toBytecode(src, "Case")), env()) end },
+local builds = {
+	{ name = "Lumen", mode = "source", load = function(src) return Lumen(src, env(), "Case") end },
+	{ name = "Lumen", mode = "bytecode", load = function(src) return Lumen(assert(Lumen.toBytecode(src, "Case")), env()) end },
+	{ name = "LumenLite", mode = "source", load = function(src) return LumenLite(src, env(), "Case") end },
 }
 
-local passed, failed = 0, 0
+local anyFailed = false
+for _, build in builds do
+	build.passed, build.failed = 0, {}
+end
 for index, src in CASES do
 	local expected = run(luau.load(luau.compile(src)))
-	for _, variant in variants do
-		local fn, err = variant[2](src)
+	for _, build in builds do
+		local fn, err = build.load(src)
 		local got = if fn then run(fn) else "compile error: " .. tostring(err)
 		if got == expected then
-			passed += 1
+			build.passed += 1
 		else
-			failed += 1
-			print(("FAIL case %d (%s)\n  expected: %s\n  got:      %s"):format(index, variant[1], expected, got))
+			anyFailed = true
+			table.insert(build.failed, index)
+			print(("FAIL case %d (%s, %s)\n  expected: %s\n  got:      %s"):format(index, build.name, build.mode, expected, got))
 		end
 	end
 end
 
-print(("%d passed, %d failed"):format(passed, failed))
-if failed > 0 then
+print(("%-10s %-9s %s"):format("build", "from", "result"))
+for _, build in builds do
+	local failedList = if #build.failed > 0 then "  failed: " .. table.concat(build.failed, ", ") else ""
+	print(("%-10s %-9s %d/%d passed%s"):format(build.name, build.mode, build.passed, #CASES, failedList))
+end
+if anyFailed then
 	process.exit(1)
 end

@@ -1,32 +1,146 @@
--- Benchmark: compile and run times for native Luau, Lumen and LumenLite.
+-- Benchmark: compares Lumen and LumenLite with native Luau and, when they
+-- have been downloaded, with other Luau-in-Luau loaders. Then rewrites the
+-- table in README.md between the "benchmark:start" and "benchmark:end"
+-- markers.
 --
 -- Run from the repository root with Lune (https://github.com/lune-org/lune):
---   lune run tests/benchmark            -- interpreted, like normal Roblox scripts
---   lune run tests/benchmark --native   -- with native code generation, like --!native
+--   lune run tests/fetch-competitors [path/to/LuauVM.rbxm]   -- once, optional
+--   lune run tests/benchmark               -- interpreted; updates README.md
+--   lune run tests/benchmark --native      -- native code generation; prints only
+--   lune run tests/benchmark --no-readme   -- interpreted; prints only
 --
--- Lune compiles required modules to native code by default, so this script
--- loads Lumen and LumenLite itself with native code generation off.
+-- Roblox runs ordinary scripts interpreted, while Lune compiles modules to
+-- native code by default. So this script loads every module itself, with
+-- native code generation off unless --native is given.
 
 local fs = require("@lune/fs")
 local luau = require("@lune/luau")
 local process = require("@lune/process")
+local CASES = require("./cases")
 
 local NATIVE_CODEGEN = table.find(process.args, "--native") ~= nil
+local WRITE_README = not NATIVE_CODEGEN and table.find(process.args, "--no-readme") == nil
+local VENDOR = "tests/vendor"
 
-local function loadModule(path)
-	local bytecode = luau.compile(fs.readFile(path), { optimizationLevel = 2 })
-	return luau.load(bytecode, { debugName = path, codegenEnabled = NATIVE_CODEGEN })()
+--------------------------------------------------------------------------------
+-- Loading modules with native code generation off
+--------------------------------------------------------------------------------
+
+local cache = {}
+local loadFile
+
+local function dirname(path)
+	return path:match("^(.*)/[^/]*$") or "."
 end
 
-local Lumen = loadModule("Lumen.luau")
-local LumenLite = loadModule("LumenLite.luau")
+-- A require that resolves "./x" and "@self/x" the way Luau does.
+local function makeRequire(file)
+	local isInit = file:match("/init%.luau$") ~= nil
+	local here = dirname(file)
+	return function(path)
+		if path:sub(1, 6) == "@lune/" then
+			return require(path)
+		end
+		local base
+		if path:sub(1, 6) == "@self/" then
+			base = here .. "/" .. path:sub(7)
+		elseif path:sub(1, 2) == "./" then
+			base = (if isInit then dirname(here) else here) .. "/" .. path:sub(3)
+		else
+			error("unsupported require: " .. path)
+		end
+		for _, candidate in { base .. ".luau", base .. "/init.luau" } do
+			if fs.isFile(candidate) then
+				return loadFile(candidate)
+			end
+		end
+		error("cannot find module " .. base)
+	end
+end
+
+loadFile = function(file)
+	if cache[file] == nil then
+		-- `require` arrives as the chunk's argument, prepended on line 1 so
+		-- line numbers stay put. No custom environment: that would turn off
+		-- Luau's fast built-ins, which Roblox scripts keep.
+		local source = "local require = ...; " .. fs.readFile(file)
+		local chunk = luau.load(luau.compile(source, { optimizationLevel = 2 }), {
+			debugName = file,
+			codegenEnabled = NATIVE_CODEGEN,
+		})
+		cache[file] = chunk(makeRequire(file))
+	end
+	return cache[file]
+end
 
 local function env()
 	return setmetatable({}, { __index = getfenv() })
 end
 
+--------------------------------------------------------------------------------
+-- Loaders
+--------------------------------------------------------------------------------
+
+local loaders, missing = {}, {}
+
+local function addLoader(name, file, makeLoad)
+	if file and not fs.isFile(file) then
+		table.insert(missing, name)
+		return
+	end
+	local module, requireMs, heapKb
+	if file then
+		local startHeap, start = collectgarbage("count"), os.clock()
+		module = loadFile(file)
+		requireMs = (os.clock() - start) * 1000
+		heapKb = collectgarbage("count") - startHeap
+	end
+	table.insert(loaders, { name = name, module = module, load = makeLoad(module), requireMs = requireMs, heapKb = heapKb })
+end
+
+addLoader("Native", nil, function()
+	return function(src)
+		return luau.load(luau.compile(src, { optimizationLevel = 2 }), { codegenEnabled = NATIVE_CODEGEN })
+	end
+end)
+addLoader("Lumen", "Lumen.luau", function(Lumen)
+	return function(src)
+		return Lumen(src, env(), "Bench")
+	end
+end)
+addLoader("LumenLite", "LumenLite.luau", function(LumenLite)
+	return function(src)
+		return LumenLite(src, env(), "Bench")
+	end
+end)
+addLoader("Adonis", VENDOR .. "/adonis/Loadstring.luau", function(Adonis)
+	return function(src)
+		return Adonis(src, env())
+	end
+end)
+addLoader("LuauVM", VENDOR .. "/luauvm/init.luau", function(LuauVM)
+	return function(src)
+		return LuauVM(src)
+	end
+end)
+addLoader("vLuau", VENDOR .. "/vluau/init.luau", function(vLuau)
+	return function(src)
+		return vLuau(src, env(), "Bench")
+	end
+end)
+
+-- Compiles `src`; returns the function, or nil if it does not compile.
+local function compile(loader, src)
+	local ok, fn = pcall(loader.load, src)
+	return if ok and type(fn) == "function" then fn else nil
+end
+
+--------------------------------------------------------------------------------
+-- Workloads
+--------------------------------------------------------------------------------
+
 local WORKLOADS = {
-	{ "closures and methods", [[
+	{ "Closures and method calls", [[
 		local Obj = {} Obj.__index = Obj
 		function Obj.new(v) return setmetatable({ v = v }, Obj) end
 		function Obj:add(n) self.v = self.v + n return self end
@@ -38,16 +152,16 @@ local WORKLOADS = {
 		for i = 1, #fs do s = s + fs[i]() end
 		return o.v + s
 	]] },
-	{ "recursive fib(24)", [[
+	{ "Recursive fib(24)", [[
 		local function fib(n) if n < 2 then return n end return fib(n - 1) + fib(n - 2) end
 		return fib(24)
 	]] },
-	{ "arithmetic loop", [[
+	{ "Tight arithmetic loop", [[
 		local s = 0
 		for i = 1, 2000000 do s = s + i % 7 * 2 end
 		return s
 	]] },
-	{ "strings", [[
+	{ "Strings", [[
 		local parts = {}
 		for i = 1, 100000 do parts[#parts + 1] = tostring(i) .. "," end
 		local s = table.concat(parts)
@@ -55,7 +169,7 @@ local WORKLOADS = {
 		for w in string.gmatch(s, "%d+") do n = n + 1 end
 		return n
 	]] },
-	{ "tables", [[
+	{ "Tables", [[
 		local t = {}
 		for i = 1, 200000 do t[i] = { x = i, y = i * 2 } end
 		local s = 0
@@ -63,7 +177,7 @@ local WORKLOADS = {
 		for _, v in ipairs(t) do s = s + v.x end
 		return s
 	]] },
-	{ "module table in a function", [[
+	{ "Module-level table used in a function", [[
 		local Config = { rate = 3, bonus = 1 }
 		local function score(i) return i * Config.rate + Config.bonus end
 		local total = 0
@@ -72,7 +186,7 @@ local WORKLOADS = {
 	]] },
 }
 
--- A 1,050-line script for measuring compile time.
+-- A 1,050-line Lua 5.1 script (every loader can parse it), for compile time.
 local parts = {}
 for i = 1, 150 do
 	parts[i] = string.format(
@@ -91,6 +205,17 @@ end
 	)
 end
 local BIG = table.concat(parts)
+local BIG_LINES = select(2, BIG:gsub("\n", ""))
+
+local RECURSION = [[
+local function d(n) if n == 0 then return 0 end return 1 + d(n - 1) end
+local lo, hi = 1, 200000
+while lo < hi do
+	local mid = math.floor((lo + hi + 1) / 2)
+	if pcall(d, mid) then lo = mid else hi = mid - 1 end
+end
+return lo
+]]
 
 local function best(fn, reps)
 	local fastest = math.huge
@@ -102,39 +227,205 @@ local function best(fn, reps)
 	return fastest * 1000
 end
 
-local loaders = {
-	{ "native", function(src) return luau.load(luau.compile(src, { optimizationLevel = 2 }), { codegenEnabled = NATIVE_CODEGEN }) end },
-	{ "Lumen", function(src) return assert(Lumen(src, env(), "Bench")) end },
-	{ "LumenLite", function(src) return assert(LumenLite(src, env(), "Bench")) end },
-}
-
-print(("Mode: %s\n"):format(if NATIVE_CODEGEN then "native code generation" else "interpreted"))
-
-print(("Compile a %d-line script (ms, best of 5)"):format(select(2, BIG:gsub("\n", ""))))
-for _, loader in loaders do
-	print(("  %-24s %8.2f"):format(loader[1], best(function() loader[2](BIG) end, 5)))
-end
-local bytecode = Lumen.toBytecode(BIG)
-print(("  %-24s %8.2f   (%d bytes of bytecode)"):format("Lumen from bytecode", best(function() Lumen(bytecode, env()) end, 5), #bytecode))
-
-local header = { ("\n%-28s"):format("Run time (ms, best of 3)") }
-for _, loader in loaders do
-	header[#header + 1] = ("%10s"):format(loader[1])
-end
-print(table.concat(header))
-for _, workload in WORKLOADS do
-	local row, results = { ("%-28s"):format(workload[1]) }, {}
-	for _, loader in loaders do
-		local fn = loader[2](workload[2])
-		local result
-		row[#row + 1] = ("%10.1f"):format(best(function() result = fn() end, 3))
-		results[#results + 1] = tostring(result)
+-- Serialises results for comparison. Error messages name different chunks,
+-- so only the text after "chunk:line: " is compared.
+local function serialize(value, depth)
+	depth = depth or 0
+	if type(value) == "table" and depth < 3 then
+		local keys = {}
+		for k in pairs(value) do
+			keys[#keys + 1] = k
+		end
+		table.sort(keys, function(a, b)
+			return tostring(a) < tostring(b)
+		end)
+		local out = {}
+		for _, k in keys do
+			out[#out + 1] = tostring(k) .. "=" .. serialize(value[k], depth + 1)
+		end
+		return "{" .. table.concat(out, ",") .. "}"
+	elseif type(value) == "number" then
+		return string.format("%.14g", value)
+	elseif type(value) == "string" then
+		return (value:gsub("^[^\n]-:%d+: ", "<location>: "))
+	elseif type(value) == "function" then
+		return "function"
 	end
-	for i = 2, #results do
-		if results[i] ~= results[1] then
-			row[#row + 1] = "  MISMATCH: " .. table.concat(results, ", ")
-			break
+	return tostring(value)
+end
+
+local function runAll(fn)
+	local results = table.pack(pcall(fn))
+	local out = {}
+	for i = 1, results.n do
+		out[i] = serialize(results[i])
+	end
+	return table.concat(out, " | ")
+end
+
+--------------------------------------------------------------------------------
+-- Measure
+--------------------------------------------------------------------------------
+
+print(("Mode: %s"):format(if NATIVE_CODEGEN then "native code generation" else "interpreted"))
+if #missing > 0 then
+	print("Not downloaded (see tests/fetch-competitors.luau): " .. table.concat(missing, ", "))
+end
+
+local native = loaders[1]
+local expected = {}
+for i, src in CASES do
+	expected[i] = runAll(compile(native, src))
+end
+local expectedWork = {}
+
+for _, loader in loaders do
+	local started = os.clock()
+	loader.compileMs = best(function()
+		compile(loader, BIG)
+	end, 5)
+	if loader.name == "Lumen" then
+		local bytecode = loader.module.toBytecode(BIG)
+		loader.bytecodeMs = best(function()
+			loader.module(bytecode, env())
+		end, 5)
+	end
+
+	loader.work = {}
+	for index, workload in WORKLOADS do
+		local fn = compile(loader, workload[2])
+		if fn then
+			local result
+			loader.work[index] = best(function()
+				result = fn()
+			end, 3)
+			if loader == native then
+				expectedWork[index] = result
+			elseif result ~= expectedWork[index] then
+				loader.work[index] = "wrong result"
+			end
 		end
 	end
-	print(table.concat(row))
+
+	loader.passed = 0
+	if loader ~= native then
+		for i, src in CASES do
+			local fn = compile(loader, src)
+			if fn and runAll(fn) == expected[i] then
+				loader.passed += 1
+			end
+		end
+	end
+
+	local fn = compile(loader, RECURSION)
+	local ok, depth = false, nil
+	if fn then
+		ok, depth = pcall(fn)
+	end
+	loader.depth = if ok then depth else nil
+	print(("Measured %s in %.1f s"):format(loader.name, os.clock() - started))
+end
+
+--------------------------------------------------------------------------------
+-- Report
+--------------------------------------------------------------------------------
+
+local function commas(n)
+	local s = tostring(math.floor(n + 0.5))
+	local formatted
+	repeat
+		s, formatted = s:gsub("^(-?%d+)(%d%d%d)", "%1,%2")
+	until formatted == 0
+	return s
+end
+
+local function ms(value)
+	if type(value) ~= "number" then
+		return value or "–"
+	end
+	return if value < 10 then string.format("%.1f", value) else commas(value)
+end
+
+local function size(kb)
+	return if kb >= 1024 then string.format("~%.0f MB", kb / 1024) else string.format("~%.0f KB", kb)
+end
+
+local TITLES = {
+	Native = "Native",
+	Lumen = "**Lumen**",
+	LumenLite = "**LumenLite**",
+	Adonis = "Adonis (Yueliang + FiOne)",
+	LuauVM = "LuauVM",
+	vLuau = "vLuau",
+}
+
+local header, align = { "" }, { "---" }
+for _, loader in loaders do
+	header[#header + 1] = TITLES[loader.name]
+	align[#align + 1] = "---:"
+end
+local rows = {
+	"| " .. table.concat(header, " | ") .. " |",
+	"| " .. table.concat(align, " | ") .. " |",
+}
+local function row(label, cell)
+	local cells = { label }
+	for _, loader in loaders do
+		cells[#cells + 1] = cell(loader)
+	end
+	rows[#rows + 1] = "| " .. table.concat(cells, " | ") .. " |"
+end
+
+row(("Compile a %s-line script"):format(commas(BIG_LINES)), function(loader)
+	local text = ms(loader.compileMs)
+	if loader.bytecodeMs then
+		text ..= (" (%s from bytecode)"):format(ms(loader.bytecodeMs))
+	end
+	return text
+end)
+for index, workload in WORKLOADS do
+	row(workload[1], function(loader)
+		return ms(loader.work[index])
+	end)
+end
+row("Cost to `require` the module (time, memory allocated)", function(loader)
+	return if loader.requireMs then ("%s ms, %s"):format(ms(loader.requireMs), size(loader.heapKb)) else "–"
+end)
+row(("Tests passed (out of %d)"):format(#CASES), function(loader)
+	return if loader == native then "–" else tostring(loader.passed)
+end)
+row("Deepest recursion", function(loader)
+	return if loader.depth then commas(loader.depth) else "failed"
+end)
+
+local notes = {
+	("_Generated by `lune run tests/benchmark` on %s. %s Times in milliseconds, lower is better: best of 3 runs, or of 5 for compiling. Tests are the snippets in `tests/cases.luau`, compared with native Luau._"):format(
+		os.date("%Y-%m-%d"),
+		if NATIVE_CODEGEN
+			then "With native code generation (like `--!native`)."
+			else "Interpreted (native code generation off), as Roblox runs ordinary scripts."
+	),
+}
+if #missing > 0 then
+	table.insert(
+		notes,
+		("_Not included in this run: %s. Download them with `lune run tests/fetch-competitors`._"):format(table.concat(missing, ", "))
+	)
+end
+
+local tableText = table.concat(rows, "\n") .. "\n\n" .. table.concat(notes, "\n\n")
+print("\n" .. tableText)
+
+if WRITE_README then
+	local readme = fs.readFile("README.md")
+	local startMarker, endMarker = "<!-- benchmark:start -->", "<!-- benchmark:end -->"
+	local a = readme:find(startMarker, 1, true)
+	local b = readme:find(endMarker, 1, true)
+	if a and b and a < b then
+		readme = readme:sub(1, a + #startMarker - 1) .. "\n" .. tableText .. "\n" .. readme:sub(b)
+		fs.writeFile("README.md", readme)
+		print("\nUpdated the table in README.md.")
+	else
+		print("\nREADME.md has no benchmark:start / benchmark:end markers; not updated.")
+	end
 end

@@ -57,12 +57,13 @@
 
 	Limits
 	------
-	  * getfenv/setfenv inside the script see the host's environment, not the
-	    script's.
-	  * Runtime errors name the script's line ("MyScript:12: attempt to ...").
-	    The line is that of the innermost statement, call or index that
-	    failed, so a multi-line expression may report its first line.
-	  * Types are read and thrown away. Nothing is type-checked.
+	  * getfenv/setfenv work on the script's own functions and levels. With
+	    no environment passed, they cannot reach the host's environments.
+	  * Runtime errors name the script's line ("MyScript:12: attempt to ..."):
+	    the line of the operator, call, index or statement that failed.
+	  * Recursion goes about 6,600 calls deep (native Luau: about 20,000).
+	  * Types are read and thrown away, exactly as Roblox does when it runs
+	    a script: type checking only happens in the editor.
 ]]
 
 local Lumen = {}
@@ -884,11 +885,12 @@ local function parse(src: string, chunkName: string)
 		local k = K[p]
 		if k == "not" or k == "-" or k == "#" then
 			p += 1
+			local line = L[p] -- the operand's line, as native Luau reports it
 			local operand = subExpr(UNARY_PRIORITY)
 			if k == "-" and operand.k == "Const" and type(operand.value) == "number" then
 				e = { k = "Const", value = -operand.value } -- fold -5 into a constant
 			else
-				e = { k = "Unary", op = k, operand = operand }
+				e = { k = "Unary", op = k, operand = operand, line = line }
 			end
 		else
 			e = simpleExpr()
@@ -904,7 +906,8 @@ local function parse(src: string, chunkName: string)
 				break
 			end
 			p += 1
-			e = { k = "Binary", op = op, left = e, right = subExpr(priority[2]) }
+			local line = L[p] -- where the right operand starts: closest to native Luau's error lines
+			e = { k = "Binary", op = op, left = e, right = subExpr(priority[2]), line = line }
 		end
 		return e
 	end
@@ -1228,6 +1231,167 @@ local function protect(run, ...)
 	return finishProtected(xpcall(run, locateError, ...))
 end
 
+--[[
+	getfenv / setfenv
+	-----------------
+	Each script function instance keeps its environment in its own upvalue
+	table, so setfenv can change one function, even while it runs, and the
+	functions it creates afterwards inherit the change, as in native Luau.
+
+	A script function is recognised by where it is defined (ENTRY_LINE and
+	RUN_LINE below), so nothing extra is stored per closure. Its environment
+	is read or written by calling it with ENV_SENTINEL, which scripts cannot
+	reach.
+
+	Scripts that look up getfenv/setfenv get stand-ins that understand
+	script functions and levels. When the environment holds the real
+	getfenv/setfenv, non-script functions and level 0 go to them; otherwise
+	those raise an error, so a sandboxed script cannot reach host
+	environments. This module never names getfenv/setfenv as globals, which
+	keeps Luau's optimisations on for it.
+]]
+local ENV_SENTINEL = {}
+local ENTRY_LINE, RUN_LINE -- set when the first script function is made
+
+local function isScriptFunction(fn)
+	return type(fn) == "function" and ENTRY_LINE ~= nil and info(fn, "l") == ENTRY_LINE and info(fn, "s") == MODULE_SOURCE
+end
+
+-- Finds the function `level` levels above the caller of a stand-in, counting
+-- each script function call once and every other frame once. Returns the
+-- function and whether it is a script function, or nil past the stack's end.
+local function functionAtLevel(level)
+	local count = 0
+	-- After a `run` frame (a script function entered from outside the
+	-- script, whose body runs under xpcall), the frames up to and including
+	-- its own entry function belong to the same call: "skip" them, or "want"
+	-- the entry function if this call is the requested level.
+	local pending = nil
+	local i = 3 -- 1 is this function and 2 the stand-in that called it
+	while true do
+		local fn = info(i, "f")
+		if fn == nil then
+			return nil
+		end
+		local internal = info(i, "s") == MODULE_SOURCE
+		if pending then
+			if internal and info(fn, "l") == ENTRY_LINE then
+				if pending == "want" then
+					return fn, true
+				end
+				pending = nil
+			end
+		elseif internal then
+			local defined = info(fn, "l")
+			if defined == RUN_LINE then
+				count += 1
+				pending = if count == level then "want" else "skip"
+			elseif defined == ENTRY_LINE then
+				count += 1
+				if count == level then
+					return fn, true
+				end
+			end
+		else
+			count += 1
+			if count == level then
+				return fn, false
+			end
+		end
+		i += 1
+	end
+end
+
+local function levelOf(target, name)
+	local level = if target == nil then 1 else tonumber(target)
+	if level == nil or level < 0 or level % 1 ~= 0 then
+		error(format("bad argument #1 to '%s' (invalid level)", name), 3)
+	end
+	return level
+end
+
+local standIns = setmetatable({}, { __mode = "k" })
+local NO_NATIVE = {}
+
+local function getfenvStandIn(native)
+	return function(target)
+		if type(target) == "function" then
+			if isScriptFunction(target) then
+				return target(ENV_SENTINEL)
+			elseif native then
+				return native(target)
+			end
+			error("getfenv: cannot get the environment of a function outside the script", 2)
+		end
+		local level = levelOf(target, "getfenv")
+		if level == 0 then
+			if native then
+				return native(0)
+			end
+			level = 1
+		end
+		local fn, isScript = functionAtLevel(level)
+		if fn == nil then
+			error("bad argument #1 to 'getfenv' (invalid level)", 2)
+		elseif isScript then
+			return fn(ENV_SENTINEL)
+		elseif native then
+			return native(fn)
+		end
+		error("getfenv: cannot get the environment of a function outside the script", 2)
+	end
+end
+
+local function setfenvStandIn(native)
+	return function(target, env)
+		if type(env) ~= "table" then
+			error("bad argument #2 to 'setfenv' (table expected, got " .. type(env) .. ")", 2)
+		end
+		if type(target) == "function" then
+			if isScriptFunction(target) then
+				target(ENV_SENTINEL, env)
+				return target
+			elseif native then
+				return native(target, env)
+			end
+			error("setfenv: cannot change the environment of a function outside the script", 2)
+		end
+		local level = levelOf(target, "setfenv")
+		if level == 0 then
+			if native then
+				return native(0, env)
+			end
+			error("setfenv: level 0 (the thread's environment) is outside the script", 2)
+		end
+		local fn, isScript = functionAtLevel(level)
+		if fn == nil then
+			error("bad argument #1 to 'setfenv' (invalid level)", 2)
+		elseif isScript then
+			fn(ENV_SENTINEL, env)
+			return fn
+		elseif native then
+			return native(fn, env)
+		end
+		error("setfenv: cannot change the environment of a function outside the script", 2)
+	end
+end
+
+-- What a script gets when it reads the global `name` ("getfenv" or "setfenv")
+-- and the environment holds `value`.
+local function adaptFenv(name, value)
+	if type(value) ~= "function" or info(value, "s") ~= "[C]" or info(value, "n") ~= name then
+		return value -- not the built-in: a stand-in already, or the host's own choice
+	end
+	local cache = standIns[value]
+	if cache == nil then
+		cache = if name == "getfenv" then getfenvStandIn(value) else setfenvStandIn(value)
+		standIns[value] = cache
+	end
+	return cache
+end
+
+local FENV_NAMES = { getfenv = true, setfenv = true }
+
 local ARITHMETIC = {
 	["+"] = function(a, b) return a + b end,
 	["-"] = function(a, b) return a - b end,
@@ -1257,8 +1421,12 @@ local function getIterator(f, s, c)
 end
 
 -- Creates a compiler whose global reads and writes go to `env`.
-local function newCompiler(env, chunkName)
+local function newCompiler(chunkName)
 	local compileExpr, compileMulti, compileBlock, compileFunction
+
+	-- Where the function being compiled keeps its environment: index
+	-- `envIndex` of its upvalue table (just after its upvalue boxes).
+	local envIndex = 1
 
 	-- Records a closure in SITES (see "Runtime error locations" above). The
 	-- innermost node wins, because it is compiled, and so recorded, first.
@@ -1325,10 +1493,10 @@ local function newCompiler(env, chunkName)
 				return function(r)
 					return r[objSlot][key]
 				end
-			elseif objNode.k == "Global" then
-				local name = objNode.name
-				return function()
-					return env[name][key]
+			elseif objNode.k == "Global" and not FENV_NAMES[objNode.name] then
+				local name, ei = objNode.name, envIndex
+				return function(r)
+					return r[UPVALUES][ei][name][key]
 				end
 			elseif objNode.k == "Upvalue" then -- e.g. a module-level table used inside a function
 				local index = objNode.index
@@ -1438,23 +1606,23 @@ local function newCompiler(env, chunkName)
 		-- Callee is a global (print, ipairs, ...) or a plain local: no closure call to fetch it.
 		local fnNode = node.fn
 		local fnSlot = localSlot(fnNode)
-		if fnNode.k == "Global" and n <= 3 then
-			local name = fnNode.name
+		if fnNode.k == "Global" and n <= 3 and not FENV_NAMES[fnNode.name] then
+			local name, ei = fnNode.name, envIndex
 			if n == 0 then
-				return function()
-					return env[name]()
+				return function(r)
+					return r[UPVALUES][ei][name]()
 				end
 			elseif n == 1 then
 				return function(r)
-					return env[name](a1(r))
+					return r[UPVALUES][ei][name](a1(r))
 				end
 			elseif n == 2 then
 				return function(r)
-					return env[name](a1(r), a2(r))
+					return r[UPVALUES][ei][name](a1(r), a2(r))
 				end
 			end
 			return function(r)
-				return env[name](a1(r), a2(r), a3(r))
+				return r[UPVALUES][ei][name](a1(r), a2(r), a3(r))
 			end
 		elseif fnSlot and n <= 3 then
 			if n == 0 then
@@ -1515,6 +1683,53 @@ local function newCompiler(env, chunkName)
 			local a, b = compileExpr(left), compileExpr(right)
 			return function(r)
 				return a(r) or b(r)
+			end
+		end
+
+		-- One side is a call such as `fib(n - 1)` or `f(x)`: the operator closure
+		-- makes the call itself, so the call uses one Luau stack frame less
+		-- (deeper recursion) and one closure call less (faster).
+		local callNode, callOnRight = nil, false
+		if right.k == "Call" and #right.args >= 1 and #right.args <= 2 then
+			callNode, callOnRight = right, true
+		elseif left.k == "Call" and #left.args >= 1 and #left.args <= 2 then
+			callNode = left
+		end
+		if callNode and (op == "+" or op == "-" or op == "*" or op == "/" or op == "..") then
+			local other = compileExpr(if callOnRight then left else right)
+			local fn = compileExpr(callNode.fn)
+			local args = callNode.args
+			if #args == 1 then
+				local a1 = compileMulti(args[1])
+				if callOnRight then
+					if op == "+" then return function(r) return other(r) + fn(r)(a1(r)) end
+					elseif op == "-" then return function(r) return other(r) - fn(r)(a1(r)) end
+					elseif op == "*" then return function(r) return other(r) * fn(r)(a1(r)) end
+					elseif op == "/" then return function(r) return other(r) / fn(r)(a1(r)) end
+					elseif op == ".." then return function(r) return other(r) .. fn(r)(a1(r)) end
+					end
+				end
+				if op == "+" then return function(r) return fn(r)(a1(r)) + other(r) end
+				elseif op == "-" then return function(r) return fn(r)(a1(r)) - other(r) end
+				elseif op == "*" then return function(r) return fn(r)(a1(r)) * other(r) end
+				elseif op == "/" then return function(r) return fn(r)(a1(r)) / other(r) end
+				elseif op == ".." then return function(r) return fn(r)(a1(r)) .. other(r) end
+				end
+			end
+			local a1, a2 = compileExpr(args[1]), compileMulti(args[2])
+			if callOnRight then
+				if op == "+" then return function(r) return other(r) + fn(r)(a1(r), a2(r)) end
+				elseif op == "-" then return function(r) return other(r) - fn(r)(a1(r), a2(r)) end
+				elseif op == "*" then return function(r) return other(r) * fn(r)(a1(r), a2(r)) end
+				elseif op == "/" then return function(r) return other(r) / fn(r)(a1(r), a2(r)) end
+				elseif op == ".." then return function(r) return other(r) .. fn(r)(a1(r), a2(r)) end
+				end
+			end
+			if op == "+" then return function(r) return fn(r)(a1(r), a2(r)) + other(r) end
+			elseif op == "-" then return function(r) return fn(r)(a1(r), a2(r)) - other(r) end
+			elseif op == "*" then return function(r) return fn(r)(a1(r), a2(r)) * other(r) end
+			elseif op == "/" then return function(r) return fn(r)(a1(r), a2(r)) / other(r) end
+			elseif op == ".." then return function(r) return fn(r)(a1(r), a2(r)) .. other(r) end
 			end
 		end
 
@@ -1730,9 +1945,14 @@ local function newCompiler(env, chunkName)
 				return r[UPVALUES][index][1]
 			end
 		elseif k == "Global" then
-			local name = node.name
-			return function()
-				return env[name]
+			local name, ei = node.name, envIndex
+			if FENV_NAMES[name] then
+				return function(r)
+					return adaptFenv(name, r[UPVALUES][ei][name])
+				end
+			end
+			return function(r)
+				return r[UPVALUES][ei][name]
 			end
 		elseif k == "Index" then
 			return compileIndex(node)
@@ -1869,9 +2089,9 @@ local function newCompiler(env, chunkName)
 				r[UPVALUES][index][1] = value
 			end
 		end
-		local name = target.name
-		return function(_, value)
-			env[name] = value
+		local name, ei = target.name, envIndex
+		return function(r, value)
+			r[UPVALUES][ei][name] = value
 		end
 	end
 
@@ -1889,7 +2109,26 @@ local function newCompiler(env, chunkName)
 					r[slot] = nil
 				end
 			end
-			local e = compileExpr(exprs[1])
+			-- local x = f(a, b): make the call here, one stack frame less.
+			local valueNode = exprs[1]
+			if not captured and valueNode.k == "Call" and #valueNode.args <= 2 then
+				local fn, args = compileExpr(valueNode.fn), valueNode.args
+				if #args == 0 then
+					return mark(function(r)
+						r[slot] = fn(r)()
+					end, valueNode.line)
+				elseif #args == 1 then
+					local a1 = compileMulti(args[1])
+					return mark(function(r)
+						r[slot] = fn(r)(a1(r))
+					end, valueNode.line)
+				end
+				local a1, a2 = compileExpr(args[1]), compileMulti(args[2])
+				return mark(function(r)
+					r[slot] = fn(r)(a1(r), a2(r))
+				end, valueNode.line)
+			end
+			local e = compileExpr(valueNode)
 			if captured then
 				return function(r)
 					r[slot] = { (e(r)) }
@@ -1959,28 +2198,28 @@ local function newCompiler(env, chunkName)
 				if leftSlot and (op == "+" or op == "-" or op == "*" or op == "/" or op == "..") then
 					if valueNode.right.k == "Const" then
 						local c = valueNode.right.value
-						if op == "+" then return function(r) r[slot] = r[leftSlot] + c end
-						elseif op == "-" then return function(r) r[slot] = r[leftSlot] - c end
-						elseif op == "*" then return function(r) r[slot] = r[leftSlot] * c end
-						elseif op == "/" then return function(r) r[slot] = r[leftSlot] / c end
+						if op == "+" then return mark(function(r) r[slot] = r[leftSlot] + c end, valueNode.line)
+						elseif op == "-" then return mark(function(r) r[slot] = r[leftSlot] - c end, valueNode.line)
+						elseif op == "*" then return mark(function(r) r[slot] = r[leftSlot] * c end, valueNode.line)
+						elseif op == "/" then return mark(function(r) r[slot] = r[leftSlot] / c end, valueNode.line)
 						end
-						return function(r) r[slot] = r[leftSlot] .. c end
+						return mark(function(r) r[slot] = r[leftSlot] .. c end, valueNode.line)
 					end
 					local b = compileExpr(valueNode.right)
-					if op == "+" then return function(r) r[slot] = r[leftSlot] + b(r) end
-					elseif op == "-" then return function(r) r[slot] = r[leftSlot] - b(r) end
-					elseif op == "*" then return function(r) r[slot] = r[leftSlot] * b(r) end
-					elseif op == "/" then return function(r) r[slot] = r[leftSlot] / b(r) end
+					if op == "+" then return mark(function(r) r[slot] = r[leftSlot] + b(r) end, valueNode.line)
+					elseif op == "-" then return mark(function(r) r[slot] = r[leftSlot] - b(r) end, valueNode.line)
+					elseif op == "*" then return mark(function(r) r[slot] = r[leftSlot] * b(r) end, valueNode.line)
+					elseif op == "/" then return mark(function(r) r[slot] = r[leftSlot] / b(r) end, valueNode.line)
 					end
-					return function(r) r[slot] = r[leftSlot] .. b(r) end
+					return mark(function(r) r[slot] = r[leftSlot] .. b(r) end, valueNode.line)
 				end
 				return function(r)
 					r[slot] = value(r)
 				end
 			elseif target.k == "Global" then
-				local name = target.name
+				local name, ei = target.name, envIndex
 				return function(r)
-					env[name] = value(r)
+					r[UPVALUES][ei][name] = value(r)
 				end
 			end
 			local assign = variableAssigner(target)
@@ -2207,6 +2446,19 @@ local function newCompiler(env, chunkName)
 	end
 
 	-- Every statement closure returns nil, or one of the signals above.
+	-- If `nodes` is exactly `return <one expression>`, returns RETURN_ONE or
+	-- RETURN_MANY and a closure for that expression; otherwise nil.
+	local function branchReturn(nodes)
+		if nodes == nil or #nodes ~= 1 or nodes[1].k ~= "Return" or #nodes[1].exprs ~= 1 then
+			return nil
+		end
+		local e = nodes[1].exprs[1]
+		if isMultiValue(e) then
+			return RETURN_MANY, mark(compileMulti(e), nodes[1].line)
+		end
+		return RETURN_ONE, mark(compileExpr(e), nodes[1].line)
+	end
+
 	local function compileStatementRaw(node)
 		local k = node.k
 		if k == "Local" then
@@ -2229,7 +2481,51 @@ local function newCompiler(env, chunkName)
 		elseif k == "CompoundAssign" then
 			return compileCompoundAssign(node)
 		elseif k == "CallStatement" then
-			local call = compileExpr(node.call)
+			-- f(a, b) and o:m(a, b) as statements: make the call here, one stack
+			-- frame less. (A statement closure must return nil, so it cannot
+			-- simply be the call closure.)
+			local callNode = node.call
+			local args = callNode.args
+			if #args <= 2 then
+				local a1, a2
+				if #args == 1 then
+					a1 = compileMulti(args[1])
+				elseif #args == 2 then
+					a1, a2 = compileExpr(args[1]), compileMulti(args[2])
+				end
+				if callNode.k == "Method" then
+					local obj, name = compileExpr(callNode.obj), callNode.name
+					if #args == 0 then
+						return mark(function(r)
+							local o = obj(r)
+							o[name](o)
+						end, callNode.line)
+					elseif #args == 1 then
+						return mark(function(r)
+							local o = obj(r)
+							o[name](o, a1(r))
+						end, callNode.line)
+					end
+					return mark(function(r)
+						local o = obj(r)
+						o[name](o, a1(r), a2(r))
+					end, callNode.line)
+				end
+				local fn = compileExpr(callNode.fn)
+				if #args == 0 then
+					return mark(function(r)
+						fn(r)()
+					end, callNode.line)
+				elseif #args == 1 then
+					return mark(function(r)
+						fn(r)(a1(r))
+					end, callNode.line)
+				end
+				return mark(function(r)
+					fn(r)(a1(r), a2(r))
+				end, callNode.line)
+			end
+			local call = compileExpr(callNode)
 			return function(r)
 				call(r)
 			end
@@ -2272,6 +2568,34 @@ local function newCompiler(env, chunkName)
 			local elseBlock = node.elseBlock and compileBlock(node.elseBlock)
 			if #conds == 1 then
 				local cond, thenBlock = conds[1], blocks[1]
+				-- A branch that is just `return <one expression>` is evaluated
+				-- here, so a recursive call in it uses one stack frame less.
+				local thenKind, thenValue = branchReturn(node.blocks[1])
+				local elseKind, elseValue = branchReturn(node.elseBlock)
+				if thenKind or elseKind then
+					return function(r)
+						if cond(r) then
+							if thenKind == RETURN_ONE then
+								r[RESULT] = thenValue(r)
+								return RETURN_ONE
+							elseif thenKind == RETURN_MANY then
+								r[RESULT] = pack(thenValue(r))
+								return RETURN_MANY
+							end
+							return thenBlock(r)
+						end
+						if elseKind == RETURN_ONE then
+							r[RESULT] = elseValue(r)
+							return RETURN_ONE
+						elseif elseKind == RETURN_MANY then
+							r[RESULT] = pack(elseValue(r))
+							return RETURN_MANY
+						elseif elseBlock then
+							return elseBlock(r)
+						end
+						return nil
+					end
+				end
 				if elseBlock then
 					return function(r)
 						if cond(r) then
@@ -2322,6 +2646,66 @@ local function newCompiler(env, chunkName)
 	end
 
 	compileBlock = function(nodes)
+		local count = #nodes
+		local last = nodes[count]
+		-- A block ending in `return <one expression>` evaluates that expression
+		-- itself instead of calling a separate return closure. Recursive
+		-- calls such as `return f(n - 1)` then use one Luau stack frame less,
+		-- so scripts can recurse deeper.
+		if count >= 2 and last.k == "Return" and #last.exprs == 1 then
+			local list = {}
+			for i = 1, count - 1 do
+				list[i] = compileStatement(nodes[i])
+			end
+			local tailNode = last.exprs[1]
+			local many = isMultiValue(tailNode)
+			local tail = if many then compileMulti(tailNode) else compileExpr(tailNode)
+			local n = count - 1
+			if n == 1 then
+				local first = list[1]
+				if many then
+					return mark(function(r)
+						local signal = first(r)
+						if signal then
+							return signal
+						end
+						r[RESULT] = pack(tail(r))
+						return RETURN_MANY
+					end, last.line)
+				end
+				return mark(function(r)
+					local signal = first(r)
+					if signal then
+						return signal
+					end
+					r[RESULT] = tail(r)
+					return RETURN_ONE
+				end, last.line)
+			end
+			if many then
+				return mark(function(r)
+					for i = 1, n do
+						local signal = list[i](r)
+						if signal then
+							return signal
+						end
+					end
+					r[RESULT] = pack(tail(r))
+					return RETURN_MANY
+				end, last.line)
+			end
+			return mark(function(r)
+				for i = 1, n do
+					local signal = list[i](r)
+					if signal then
+						return signal
+					end
+				end
+				r[RESULT] = tail(r)
+				return RETURN_ONE
+			end, last.line)
+		end
+
 		local list = {}
 		for i, node in nodes do
 			list[i] = compileStatement(node)
@@ -2357,7 +2741,12 @@ local function newCompiler(env, chunkName)
 	-- Returns make(parentFrame), which creates the real Luau function. Each
 	-- call of that function gets a fresh frame table `r`.
 	compileFunction = function(proto)
+		local upvalueCount = #proto.upvals
+		local parentEnvIndex = envIndex
+		local myEnvIndex = upvalueCount + 1
+		envIndex = myEnvIndex
 		local body = compileBlock(proto.body)
+		envIndex = parentEnvIndex
 		local paramCount = #proto.params
 		local isVararg = proto.isVararg
 
@@ -2369,7 +2758,6 @@ local function newCompiler(env, chunkName)
 		end
 		local capturedCount = #capturedParams
 
-		local upvalueCount = #proto.upvals
 		local fromParentLocal, sourceIndex = {}, {}
 		for i, desc in proto.upvals do
 			fromParentLocal[i] = desc.fromParentLocal
@@ -2378,7 +2766,7 @@ local function newCompiler(env, chunkName)
 
 		return function(parent)
 			-- Collect the boxes this function shares with its parent.
-			local upvalues = create(upvalueCount)
+			local upvalues = create(myEnvIndex)
 			for i = 1, upvalueCount do
 				if fromParentLocal[i] then
 					upvalues[i] = parent[sourceIndex[i]]
@@ -2386,6 +2774,9 @@ local function newCompiler(env, chunkName)
 					upvalues[i] = parent[UPVALUES][sourceIndex[i]]
 				end
 			end
+			-- A new function starts with the environment of the function
+			-- that created it.
+			upvalues[myEnvIndex] = parent[UPVALUES][parentEnvIndex]
 
 			local function run(...)
 				-- Arguments land straight in their slots (4, 5, ...). Any
@@ -2408,7 +2799,7 @@ local function newCompiler(env, chunkName)
 				return
 			end
 
-			return function(...)
+			local function entry(...)
 				-- Called from inside the script: run directly (the body is repeated
 				-- here, not called, to keep one Luau stack frame per script call and
 				-- so allow deeper recursion). Called from anywhere else: run under
@@ -2433,8 +2824,20 @@ local function newCompiler(env, chunkName)
 					end
 					return
 				end
+				if (...) == ENV_SENTINEL then -- getfenv/setfenv on this function
+					local _, newEnv = ...
+					if newEnv ~= nil then
+						upvalues[myEnvIndex] = newEnv
+					end
+					return upvalues[myEnvIndex]
+				end
 				return protect(run, ...)
 			end
+
+			if ENTRY_LINE == nil then
+				ENTRY_LINE, RUN_LINE = info(entry, "l"), info(run, "l")
+			end
+			return entry
 		end
 	end
 
@@ -2477,6 +2880,10 @@ local DEFAULT_GLOBALS = {
 	SharedTable = SharedTable, Content = Content, FloatCurveKey = FloatCurveKey,
 	RotationCurveKey = RotationCurveKey, Path2DControlPoint = Path2DControlPoint,
 	SecurityCapabilities = SecurityCapabilities,
+
+	-- Script-aware stand-ins with no access to host environments.
+	getfenv = getfenvStandIn(nil),
+	setfenv = setfenvStandIn(nil),
 }
 
 local function newDefaultEnvironment()
@@ -2512,9 +2919,10 @@ end
 	Global reads and writes inside the script go to `env`.
 ]]
 function Lumen.load(proto, env: { [any]: any }?)
-	local compileFunction = newCompiler(env or newDefaultEnvironment(), proto.source or "Lumen")
+	local compileFunction = newCompiler(proto.source or "Lumen")
 	local make = compileFunction(proto)
-	return make({})
+	-- The main chunk inherits `env` from this root "parent frame".
+	return make({ { env or newDefaultEnvironment() } })
 end
 
 --[[
@@ -2528,6 +2936,31 @@ function Lumen.loadstring(source: string, env: { [any]: any }?, chunkName: strin
 		return nil, err
 	end
 	return Lumen.load(proto, env)
+end
+
+--[[
+	Lumen.getfenv(fn) -> environment
+	Lumen.setfenv(fn, env) -> fn
+
+	Read or replace the environment of a function from a loaded script (the
+	function Lumen returns, or one the script created). Functions it creates
+	afterwards inherit the new environment.
+]]
+function Lumen.getfenv(fn)
+	if not isScriptFunction(fn) then
+		error("bad argument #1 to 'getfenv' (function from a Lumen script expected)", 2)
+	end
+	return fn(ENV_SENTINEL)
+end
+
+function Lumen.setfenv(fn, env)
+	if not isScriptFunction(fn) then
+		error("bad argument #1 to 'setfenv' (function from a Lumen script expected)", 2)
+	elseif type(env) ~= "table" then
+		error("bad argument #2 to 'setfenv' (table expected, got " .. type(env) .. ")", 2)
+	end
+	fn(ENV_SENTINEL, env)
+	return fn
 end
 
 --[[

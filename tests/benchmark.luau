@@ -217,6 +217,17 @@ end
 return lo
 ]]
 
+-- Large, real code: Lumen's own source, about 3,400 lines of modern Luau
+-- (types, closures, metatables, string handling). Each loader compiles it;
+-- then the copy running inside the loader compiles and runs scripts itself.
+local LARGE_SOURCE = fs.readFile("Lumen.luau")
+local LARGE_LINES = select(2, LARGE_SOURCE:gsub("\n", "")) + 1
+local GUEST_PROGRAM = [[
+local function fib(n) if n < 2 then return n end return fib(n - 1) + fib(n - 2) end
+return fib(18)
+]]
+local GUEST_RESULT = 2584
+
 local function best(fn, reps)
 	local fastest = math.huge
 	for _ = 1, reps do
@@ -317,6 +328,32 @@ for _, loader in loaders do
 		end
 	end
 
+	-- Large code: compile Lumen.luau, then use the loaded copy.
+	local large = compile(loader, LARGE_SOURCE)
+	if not large then
+		loader.largeCompileMs, loader.guestCompileMs, loader.guestRunMs = "can't parse", "–", "–"
+	else
+		loader.largeCompileMs = best(function()
+			compile(loader, LARGE_SOURCE)
+		end, 3)
+		local ok, guest = pcall(large)
+		if not ok or guest == nil then
+			loader.guestCompileMs, loader.guestRunMs = "failed", "failed"
+		else
+			loader.guestCompileMs = best(function()
+				guest(BIG, env())
+			end, 3)
+			local program = guest(GUEST_PROGRAM, env())
+			local result
+			loader.guestRunMs = best(function()
+				result = program()
+			end, 3)
+			if result ~= GUEST_RESULT then
+				loader.guestRunMs = "wrong result"
+			end
+		end
+	end
+
 	local fn = compile(loader, RECURSION)
 	local ok, depth = false, nil
 	if fn then
@@ -388,6 +425,15 @@ for index, workload in WORKLOADS do
 		return ms(loader.work[index])
 	end)
 end
+row(("Large code: compile `Lumen.luau` (%s lines of modern Luau)"):format(commas(LARGE_LINES)), function(loader)
+	return ms(loader.largeCompileMs)
+end)
+row(("Large code: that `Lumen.luau` compiling the %s-line script"):format(commas(BIG_LINES)), function(loader)
+	return ms(loader.guestCompileMs)
+end)
+row("Large code: that `Lumen.luau` running fib(18)", function(loader)
+	return ms(loader.guestRunMs)
+end)
 row("Cost to `require` the module (time, memory allocated)", function(loader)
 	return if loader.requireMs then ("%s ms, %s"):format(ms(loader.requireMs), size(loader.heapKb)) else "–"
 end)

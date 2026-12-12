@@ -61,7 +61,7 @@
 	    no environment passed, they cannot reach the host's environments.
 	  * Runtime errors name the script's line ("MyScript:12: attempt to ..."):
 	    the line of the operator, call, index or statement that failed.
-	  * Recursion goes about 6,600 calls deep (native Luau: about 20,000).
+	  * Recursion goes about 10,000 calls deep (native Luau: about 20,000).
 	  * Types are read and thrown away, exactly as Roblox does when it runs
 	    a script: type checking only happens in the editor.
 ]]
@@ -2745,7 +2745,26 @@ local function newCompiler(chunkName)
 		local parentEnvIndex = envIndex
 		local myEnvIndex = upvalueCount + 1
 		envIndex = myEnvIndex
-		local body = compileBlock(proto.body)
+		-- The body's statements run straight from the function's own frame
+		-- (not through a block closure), and a final `return <expression>`
+		-- is returned directly. A script call then takes two Luau stack frames:
+		-- the closure making the call and this function.
+		-- Likewise a final `if c then return a else return b end`.
+		local statements, statementCount, tail = {}, #proto.body, nil
+		local tailCond, thenValue, elseValue
+		local last = proto.body[statementCount]
+		if last and last.k == "Return" and #last.exprs == 1 then
+			statementCount -= 1
+			tail = mark(compileMulti(last.exprs[1]), last.line)
+		elseif last and last.k == "If" and #last.conds == 1 and branchReturn(last.blocks[1]) and branchReturn(last.elseBlock) then
+			statementCount -= 1
+			tailCond = compileExpr(last.conds[1])
+			thenValue = select(2, branchReturn(last.blocks[1]))
+			elseValue = select(2, branchReturn(last.elseBlock))
+		end
+		for i = 1, statementCount do
+			statements[i] = compileStatement(proto.body[i])
+		end
 		envIndex = parentEnvIndex
 		local paramCount = #proto.params
 		local isVararg = proto.isVararg
@@ -2789,19 +2808,29 @@ local function newCompiler(chunkName)
 					r[slot] = { r[slot] }
 				end
 
-				local signal = body(r)
-				if signal == RETURN_ONE then
-					return r[RESULT]
-				elseif signal == RETURN_MANY then
-					local values = r[RESULT]
-					return unpack(values, 1, values.n)
+				for i = 1, statementCount do
+					local signal = statements[i](r)
+					if signal == RETURN_ONE then
+						return r[RESULT]
+					elseif signal == RETURN_MANY then
+						local values = r[RESULT]
+						return unpack(values, 1, values.n)
+					end
+				end
+				if tail then
+					return tail(r)
+				elseif tailCond then
+					if tailCond(r) then
+						return thenValue(r)
+					end
+					return elseValue(r)
 				end
 				return
 			end
 
 			local function entry(...)
 				-- Called from inside the script: run directly (the body is repeated
-				-- here, not called, to keep one Luau stack frame per script call and
+				-- here, not called, to save a Luau stack frame per script call and
 				-- so allow deeper recursion). Called from anywhere else: run under
 				-- xpcall so errors name script lines.
 				if SITES[info(2, "f")] ~= nil then
@@ -2815,12 +2844,22 @@ local function newCompiler(chunkName)
 						r[slot] = { r[slot] }
 					end
 
-					local signal = body(r)
-					if signal == RETURN_ONE then
-						return r[RESULT]
-					elseif signal == RETURN_MANY then
-						local values = r[RESULT]
-						return unpack(values, 1, values.n)
+					for i = 1, statementCount do
+						local signal = statements[i](r)
+						if signal == RETURN_ONE then
+							return r[RESULT]
+						elseif signal == RETURN_MANY then
+							local values = r[RESULT]
+							return unpack(values, 1, values.n)
+						end
+					end
+					if tail then
+						return tail(r)
+					elseif tailCond then
+						if tailCond(r) then
+							return thenValue(r)
+						end
+						return elseValue(r)
 					end
 					return
 				end

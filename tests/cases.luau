@@ -69,6 +69,11 @@ return {
 	[===[local out = {} for i = 1, 3 do local function g() local v = i * 2 return v end out[i] = g() end return out[1], out[2], out[3]]===],
 	[===[local function f(x) if x then return "a" end local y = 2 return y + 1 end return f(true), f(false)]===],
 	[===[local s = "" local function rev(str) if #str == 0 then return "" end return rev(str:sub(2)) .. str:sub(1, 1) end return rev("hello")]===],
+	[===[local function pick(n, ...) if n > 0 then return ... else return select("#", ...), n end end return pick(1, "a", nil, "c"), pick(0, 1, 2)]===],
+	[===[local function sign(x) if x < 0 then return "neg" else return x > 0 and "pos" or nil end end return sign(-2), sign(3), sign(0)]===],
+	[===[local function fwd(...) return ... end local function wrap(...) local n = select("#", ...) return fwd(n, ...) end return wrap(nil, 2, nil)]===],
+	[===[local function count(n) if n == 0 then return 0 else return 1 + count(n - 1) end end return count(5000)]===],
+	[===[local function bad(x) if x then return x.y.z else return nil end end return pcall(bad, {})]===],
 	-- getfenv / setfenv
 	[===[marker = "main" local function f() return marker end setfenv(f, { marker = "sandbox" }) return f(), marker]===],
 	[===[local function maker() return function() return tag end end setfenv(maker, { tag = "made" }) tag = "outer" return maker()(), tag]===],

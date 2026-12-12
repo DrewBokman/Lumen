@@ -1,0 +1,3062 @@
+--!optimize 2
+--[[
+	Loadstring
+	==========
+	A Luau compiler and runner written in Luau: a readable, faster replacement
+	for Yueliang + FiOne.
+
+	It understands Lua 5.1 plus modern Luau syntax:
+	  * compound assignment      x += 1, s ..= "!", n //= 2
+	  * continue                 for i = 1, 10 do if i % 2 == 0 then continue end end
+	  * if-expressions           local x = if a then b else c
+	  * floor division           7 // 2
+	  * string interpolation     `Hello {name}, you have {#items} items`
+	  * type annotations         local x: number = 1, function f<T>(a: T): T, x :: any
+	  * type declarations        type Point = { x: number }, export type ...
+	  * function attributes      @native function f() end
+	  * generalized iteration    for k, v in someTable do
+	  * number literals          0xFF, 0b1010, 1_000_000
+	  * string escapes           \x41  \u{1F600}  \z
+
+	How it works
+	------------
+	  1. Lexer     source text  -> tokens
+	  2. Parser    tokens       -> syntax tree. It also decides, for each name,
+	                               whether it is a local, an upvalue or a global.
+	  3. Bytecode  syntax tree <-> a compact binary string (optional). Save it,
+	                               or send it to a client, and load it later
+	                               without parsing the source again.
+	  4. Compiler  syntax tree  -> a tree of plain Luau closures.
+
+	Running the script just calls those closures. Unlike FiOne, there is no
+	loop that decodes every instruction at run time. That is where most of
+	the speed comes from.
+
+	Usage
+	-----
+	  local Loadstring = require(path.to.Loadstring)
+
+	  -- Same shape as the built-in loadstring:
+	  local fn, err = Loadstring("print('hi')")
+	  if fn then fn() else warn(err) end
+
+	  -- With your own environment and a name used in error messages:
+	  local fn, err = Loadstring(source, { print = print, game = game }, "MyScript")
+
+	  -- Parse once, run many times with different environments:
+	  local proto, err = Loadstring.compile(source, "MyScript")
+	  local a = Loadstring.load(proto, envA)
+	  local b = Loadstring.load(proto, envB)
+
+	  -- Bytecode: compile on the server, run on a client.
+	  local bytecode = Loadstring.toBytecode(source, "ClientCode")  -- server
+	  remote:FireClient(player, bytecode)
+	  local fn, err = Loadstring(bytecode, env)                     -- client
+
+	  -- Or explicitly:
+	  local proto, err = Loadstring.fromBytecode(bytecode)
+
+	Environments
+	------------
+	If you pass no environment, the script gets a fresh table whose missing
+	keys fall back to the standard library and the Roblox globals (game,
+	workspace, Instance, task, ...). Globals the script sets stay in its own
+	table and never leak into yours.
+
+	Limits
+	------
+	  * getfenv/setfenv inside the script see the host's environment, not the
+	    script's.
+	  * Runtime errors name the script's line ("MyScript:12: attempt to ...").
+	    The line is that of the innermost statement, call or index that
+	    failed, so a multi-line expression may report its first line.
+	  * Types are read and thrown away. Nothing is type-checked.
+]]
+
+local Loadstring = {}
+
+local byte, sub, find, gsub, char, format = string.byte, string.sub, string.find, string.gsub, string.char, string.format
+local concat = table.concat
+local unpack = table.unpack or unpack
+local pack = table.pack or function(...)
+	return { n = select("#", ...), ... }
+end
+local create = table.create or function()
+	return {}
+end
+local clone = table.clone
+local floor = math.floor
+
+--------------------------------------------------------------------------------
+-- 1. Lexer
+--------------------------------------------------------------------------------
+
+local KEYWORDS = {}
+for word in string.gmatch(
+	"and break do else elseif end false for function if in local nil not or repeat return then true until while",
+	"%S+"
+) do
+	KEYWORDS[word] = true
+end
+
+local SYMBOLS3 = { ["..."] = true, ["..="] = true, ["//="] = true }
+local SYMBOLS2 = {}
+for symbol in string.gmatch("== ~= <= >= .. // += -= *= /= %= ^= -> ::", "%S+") do
+	SYMBOLS2[symbol] = true
+end
+local SYMBOLS1 = {}
+for symbol in string.gmatch("+-*/%^#<>=(){}[];:,.?|&@", ".") do
+	SYMBOLS1[symbol] = true
+end
+
+local ESCAPES = {
+	n = "\n", t = "\t", r = "\r", a = "\a", b = "\b", f = "\f", v = "\v",
+	["\\"] = "\\", ['"'] = '"', ["'"] = "'", ["`"] = "`", ["{"] = "{", ["\n"] = "\n",
+}
+
+local function utf8Char(code)
+	if utf8 then
+		return utf8.char(code)
+	end
+	if code < 0x80 then
+		return char(code)
+	elseif code < 0x800 then
+		return char(0xC0 + floor(code / 64), 0x80 + code % 64)
+	elseif code < 0x10000 then
+		return char(0xE0 + floor(code / 4096), 0x80 + floor(code / 64) % 64, 0x80 + code % 64)
+	end
+	return char(0xF0 + floor(code / 262144), 0x80 + floor(code / 4096) % 64, 0x80 + floor(code / 64) % 64, 0x80 + code % 64)
+end
+
+-- Returns three parallel arrays: token kinds, token values and line numbers.
+-- A kind is "name", "number", "string", "eof", one of the interpolated string
+-- parts ("interpBegin", "interpMid", "interpEnd"), or the keyword or symbol
+-- itself (for example "local" or "+=").
+local function lex(src: string, chunkName: string)
+	local kinds, values, lines = {}, {}, {}
+	local count = 0
+	local pos, line = 1, 1
+
+	-- Tracks what each open '{' belongs to, so that a '}' can tell whether it
+	-- closes a table or an `{expression}` inside an interpolated string.
+	local braces = {}
+
+	local function fail(message, near)
+		error(format("%s:%d: %s near '%s'", chunkName, line, message, near), 0)
+	end
+
+	local function push(kind, value, atLine)
+		count += 1
+		kinds[count] = kind
+		values[count] = value
+		lines[count] = atLine or line
+	end
+
+	-- Reads [[...]] or [==[...]==] starting at `start` (the first '[').
+	-- Returns the contents, or nil if there is no long bracket there.
+	local function readLong(start)
+		local _, openEnd, equals = find(src, "^%[(=*)%[", start)
+		if not openEnd then
+			return nil
+		end
+		local closeStart, closeEnd = find(src, "]" .. equals .. "]", openEnd + 1, true)
+		if not closeStart then
+			fail("unfinished long string or comment", "<eof>")
+		end
+		local text = sub(src, openEnd + 1, closeStart - 1)
+		local _, newlines = gsub(text, "\n", "")
+		line += newlines
+		pos = closeEnd + 1
+		-- A newline straight after the opening bracket is not part of the string.
+		if byte(text, 1) == 13 then
+			text = sub(text, byte(text, 2) == 10 and 3 or 2)
+		elseif byte(text, 1) == 10 then
+			text = sub(text, 2)
+		end
+		return text
+	end
+
+	-- Reads a quoted string body from `start` up to one of the stop characters
+	-- in `stopClass` (a pattern class). Returns the text and the stop byte,
+	-- and leaves `pos` just after the stop character.
+	local function readQuoted(start, stopClass)
+		local parts, n = {}, 0
+		local p = start
+		while true do
+			local s = find(src, stopClass, p)
+			if not s then
+				fail("unfinished string", "<eof>")
+			end
+			local c = byte(src, s)
+			n += 1
+			parts[n] = sub(src, p, s - 1)
+			if c == 10 then
+				fail("unfinished string", sub(src, start - 1, s - 1))
+			elseif c ~= 92 then -- not a backslash: we reached the stop character
+				pos = s + 1
+				return concat(parts, "", 1, n), c
+			end
+
+			local e = sub(src, s + 1, s + 1)
+			n += 1
+			if ESCAPES[e] then
+				parts[n] = ESCAPES[e]
+				if e == "\n" then
+					line += 1
+				end
+				p = s + 2
+			elseif e == "\r" then
+				parts[n] = "\n"
+				line += 1
+				p = s + 2
+				if byte(src, p) == 10 then
+					p += 1
+				end
+			elseif find(e, "^%d") then
+				local _, digitsEnd, digits = find(src, "^(%d%d?%d?)", s + 1)
+				local value = tonumber(digits)
+				if value > 255 then
+					fail("escape sequence too large", "\\" .. digits)
+				end
+				parts[n] = char(value)
+				p = digitsEnd + 1
+			elseif e == "x" then
+				local _, hexEnd, hex = find(src, "^x(%x%x)", s + 1)
+				if not hexEnd then
+					fail("invalid escape sequence", "\\x")
+				end
+				parts[n] = char(tonumber(hex, 16))
+				p = hexEnd + 1
+			elseif e == "u" then
+				local _, hexEnd, hex = find(src, "^u{(%x+)}", s + 1)
+				if not hexEnd then
+					fail("invalid escape sequence", "\\u")
+				end
+				parts[n] = utf8Char(tonumber(hex, 16))
+				p = hexEnd + 1
+			elseif e == "z" then
+				local _, spaceEnd, space = find(src, "^z(%s*)", s + 1)
+				local _, newlines = gsub(space, "\n", "")
+				line += newlines
+				parts[n] = ""
+				p = spaceEnd + 1
+			else
+				fail("invalid escape sequence", "\\" .. e)
+			end
+		end
+	end
+
+	-- Reads one piece of an interpolated string, starting just after a '`'
+	-- (isFirst) or just after the '}' that closed an expression.
+	local function readInterpolated(start, isFirst, startLine)
+		local text, stop = readQuoted(start, "[\\`{\n]")
+		if stop == 96 then -- '`': the string ends here
+			push(isFirst and "string" or "interpEnd", text, startLine)
+		else -- '{': an expression follows
+			push(isFirst and "interpBegin" or "interpMid", text, startLine)
+			braces[#braces + 1] = "interpolation"
+		end
+	end
+
+	local function readNumber()
+		local s, e = find(src, "^0[xX][%x_]*", pos)
+		local text, value
+		if s then
+			text = sub(src, s, e)
+			value = tonumber((gsub(sub(text, 3), "_", "")), 16)
+		else
+			s, e = find(src, "^0[bB][01_]*", pos)
+			if s then
+				text = sub(src, s, e)
+				value = tonumber((gsub(sub(text, 3), "_", "")), 2)
+			else
+				s, e = find(src, "^[%d_]*%.?[%d_]*", pos)
+				local _, exponentEnd = find(src, "^[eE][%+%-]?%d+", e + 1)
+				if exponentEnd then
+					e = exponentEnd
+				end
+				text = sub(src, s, e)
+				value = tonumber((gsub(text, "_", "")))
+			end
+		end
+		if find(src, "^[%w_]", e + 1) then
+			local _, wordEnd = find(src, "^[%w_%.]*", e + 1)
+			fail("malformed number", sub(src, pos, wordEnd))
+		end
+		if value == nil then
+			fail("malformed number", text)
+		end
+		push("number", value)
+		pos = e + 1
+	end
+
+	-- Skip a "#!" first line.
+	if byte(src, 1) == 35 then
+		pos = (find(src, "\n", 1, true) or #src + 1)
+	end
+
+	while true do
+		local c = byte(src, pos)
+		if c == nil then
+			break
+		end
+
+		if c == 10 then
+			line += 1
+			pos += 1
+		elseif c == 32 or c == 9 or c == 13 or c == 11 or c == 12 then
+			pos += 1
+		elseif c == 45 and byte(src, pos + 1) == 45 then -- "--" comment
+			pos += 2
+			if not (byte(src, pos) == 91 and readLong(pos)) then
+				pos = find(src, "\n", pos, true) or #src + 1
+			end
+		elseif (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95 then -- name or keyword
+			local _, e = find(src, "^[%w_]+", pos)
+			local word = sub(src, pos, e)
+			if KEYWORDS[word] then
+				push(word)
+			else
+				push("name", word)
+			end
+			pos = e + 1
+		elseif (c >= 48 and c <= 57) or (c == 46 and find(src, "^%d", pos + 1)) then
+			readNumber()
+		elseif c == 34 or c == 39 then -- "..." or '...'
+			local startLine = line
+			local text = readQuoted(pos + 1, c == 34 and '[\\"\n]' or "[\\'\n]")
+			push("string", text, startLine)
+		elseif c == 96 then -- `interpolated`
+			readInterpolated(pos + 1, true, line)
+		elseif c == 91 and find(src, "^%[=*%[", pos) then -- [[long string]]
+			local startLine = line
+			push("string", readLong(pos), startLine)
+		elseif c == 123 then -- '{'
+			braces[#braces + 1] = "table"
+			push("{")
+			pos += 1
+		elseif c == 125 then -- '}'
+			local top = braces[#braces]
+			braces[#braces] = nil
+			if top == "interpolation" then
+				readInterpolated(pos + 1, false, line)
+			else
+				push("}")
+				pos += 1
+			end
+		else
+			local three, two, one = sub(src, pos, pos + 2), sub(src, pos, pos + 1), sub(src, pos, pos)
+			if SYMBOLS3[three] then
+				push(three)
+				pos += 3
+			elseif SYMBOLS2[two] then
+				push(two)
+				pos += 2
+			elseif SYMBOLS1[one] then
+				push(one)
+				pos += 1
+			else
+				fail("unexpected symbol", one)
+			end
+		end
+	end
+
+	push("eof")
+	return kinds, values, lines
+end
+
+--------------------------------------------------------------------------------
+-- 2. Parser
+--------------------------------------------------------------------------------
+
+-- {left, right} binding power, as in the Lua 5.1 reference parser.
+local BINARY_PRIORITY = {
+	["or"] = { 1, 1 },
+	["and"] = { 2, 2 },
+	["<"] = { 3, 3 }, [">"] = { 3, 3 }, ["<="] = { 3, 3 }, [">="] = { 3, 3 }, ["~="] = { 3, 3 }, ["=="] = { 3, 3 },
+	[".."] = { 5, 4 }, -- right associative
+	["+"] = { 6, 6 }, ["-"] = { 6, 6 },
+	["*"] = { 7, 7 }, ["/"] = { 7, 7 }, ["//"] = { 7, 7 }, ["%"] = { 7, 7 },
+	["^"] = { 10, 9 }, -- right associative
+}
+local UNARY_PRIORITY = 8
+
+local COMPOUND_OPS = {
+	["+="] = "+", ["-="] = "-", ["*="] = "*", ["/="] = "/",
+	["//="] = "//", ["%="] = "%", ["^="] = "^", ["..="] = "..",
+}
+
+local BLOCK_END = { ["end"] = true, ["else"] = true, ["elseif"] = true, ["until"] = true, eof = true }
+
+-- If one of these follows a statement-leading `continue`, then `continue` is
+-- an ordinary variable name (as in `continue = 5` or `continue()`).
+local CONTINUE_IS_NAME = { ["="] = true, ["("] = true, ["."] = true, ["["] = true, [":"] = true, [","] = true, ["{"] = true, string = true }
+for op in pairs(COMPOUND_OPS) do
+	CONTINUE_IS_NAME[op] = true
+end
+
+-- Frame layout. Every running function gets one table `r` ("registers"):
+--   r[1] = its upvalue boxes, r[2] = its extra arguments (...),
+--   r[3] = the value(s) being returned, and r[4] onwards = its locals.
+local UPVALUES, VARARGS, RESULT = 1, 2, 3
+local FIRST_SLOT_OFFSET = 3
+
+local function isMultiValue(node)
+	local k = node.k
+	return k == "Call" or k == "Method" or k == "Vararg"
+end
+
+local function parse(src: string, chunkName: string)
+	local K, V, L = lex(src, chunkName)
+	local p = 1
+	local fs -- the function currently being parsed
+
+	local expr, block, statements, parseType
+
+	----------------------------------------------------------------- helpers
+
+	local function describe(i)
+		local k = K[i]
+		if k == "name" or k == "number" or k == "string" then
+			return tostring(V[i])
+		elseif k == "eof" then
+			return "<eof>"
+		elseif k == "interpBegin" or k == "interpMid" or k == "interpEnd" then
+			return "`" .. V[i]
+		end
+		return k
+	end
+
+	local function fail(message)
+		error(format("%s:%d: %s near '%s'", chunkName, L[p], message, describe(p)), 0)
+	end
+
+	local function accept(kind)
+		if K[p] == kind then
+			p += 1
+			return true
+		end
+		return false
+	end
+
+	local function expect(kind)
+		if K[p] ~= kind then
+			fail(format("'%s' expected", kind))
+		end
+		p += 1
+	end
+
+	local function expectClosing(kind, opener, openLine)
+		if K[p] ~= kind then
+			if L[p] == openLine then
+				fail(format("'%s' expected", kind))
+			end
+			fail(format("'%s' expected (to close '%s' at line %d)", kind, opener, openLine))
+		end
+		p += 1
+	end
+
+	local function expectName()
+		if K[p] ~= "name" then
+			fail("<name> expected")
+		end
+		local name = V[p]
+		p += 1
+		return name
+	end
+
+	-------------------------------------------------------- variable scopes
+
+	local function openFunction()
+		fs = {
+			parent = fs,
+			active = {}, -- locals currently in scope, innermost last
+			nactive = 0,
+			maxSlot = FIRST_SLOT_OFFSET,
+			upvals = {}, -- { fromParentLocal = bool, index = number }
+			upvalLookup = {},
+			isVararg = false,
+			loops = 0, -- how many loops we are inside (for break/continue)
+		}
+		return fs
+	end
+
+	local function newLocals(names)
+		local vars = {}
+		for i, name in names do
+			vars[i] = { name = name, slot = FIRST_SLOT_OFFSET + fs.nactive + i, captured = false }
+		end
+		return vars
+	end
+
+	local function activate(vars)
+		for _, var in vars do
+			fs.nactive += 1
+			fs.active[fs.nactive] = var
+		end
+		local top = FIRST_SLOT_OFFSET + fs.nactive
+		if top > fs.maxSlot then
+			fs.maxSlot = top
+		end
+	end
+
+	local function findLocal(f, name)
+		local active = f.active
+		for i = f.nactive, 1, -1 do
+			if active[i].name == name then
+				return active[i]
+			end
+		end
+		return nil
+	end
+
+	-- Finds `name` in an enclosing function and returns its upvalue index in
+	-- `f`, adding upvalues to every function in between as needed.
+	local function findUpvalue(f, name)
+		local parent = f.parent
+		if not parent then
+			return nil
+		end
+		local key, desc
+		local var = findLocal(parent, name)
+		if var then
+			var.captured = true -- this local must now live in a shared box
+			key = var
+			desc = { fromParentLocal = true, index = var.slot }
+		else
+			local parentIndex = findUpvalue(parent, name)
+			if not parentIndex then
+				return nil
+			end
+			key = "upvalue" .. parentIndex
+			desc = { fromParentLocal = false, index = parentIndex }
+		end
+		local index = f.upvalLookup[key]
+		if not index then
+			index = #f.upvals + 1
+			f.upvals[index] = desc
+			f.upvalLookup[key] = index
+		end
+		return index
+	end
+
+	local function resolve(name)
+		local var = findLocal(fs, name)
+		if var then
+			return { k = "LocalVar", var = var }
+		end
+		local index = findUpvalue(fs, name)
+		if index then
+			return { k = "Upvalue", index = index }
+		end
+		return { k = "Global", name = name }
+	end
+
+	------------------------------------------------- types (read and ignored)
+
+	local function skipGenericParams()
+		-- <T, U..., V = number>
+		expect("<")
+		repeat
+			expectName()
+			accept("...")
+			if accept("=") then
+				parseType()
+			end
+		until not accept(",")
+		expect(">")
+	end
+
+	local function skipTypeArgs()
+		expect("<")
+		if K[p] ~= ">" then
+			repeat
+				parseType()
+			until not accept(",")
+		end
+		expect(">")
+	end
+
+	local function skipTableType()
+		expect("{")
+		while K[p] ~= "}" do
+			if K[p] == "name" and (V[p] == "read" or V[p] == "write") and (K[p + 1] == "name" or K[p + 1] == "[") then
+				p += 1
+			end
+			if accept("[") then
+				parseType()
+				expect("]")
+				expect(":")
+				parseType()
+			elseif K[p] == "name" and K[p + 1] == ":" then
+				p += 2
+				parseType()
+			else
+				parseType() -- array shorthand: {number}
+			end
+			if not (accept(",") or accept(";")) then
+				break
+			end
+		end
+		expect("}")
+	end
+
+	local function skipSimpleType()
+		local k = K[p]
+		if k == "nil" or k == "true" or k == "false" or k == "string" then
+			p += 1
+		elseif k == "name" then
+			if V[p] == "typeof" and K[p + 1] == "(" then
+				p += 2
+				expr()
+				expect(")")
+			else
+				p += 1
+				if accept(".") then
+					expectName()
+				end
+				if K[p] == "<" then
+					skipTypeArgs()
+				end
+				accept("...") -- generic pack, e.g. T...
+			end
+		elseif k == "{" then
+			skipTableType()
+		elseif k == "(" or k == "<" then
+			if k == "<" then
+				skipGenericParams()
+			end
+			expect("(")
+			if K[p] ~= ")" then
+				repeat
+					if K[p] == "name" and K[p + 1] == ":" then
+						p += 2 -- named parameter in a function type
+					end
+					parseType()
+				until not accept(",")
+			end
+			expect(")")
+			if accept("->") then
+				parseType()
+			end
+		elseif k == "..." then
+			p += 1
+			parseType()
+		else
+			fail("type expected")
+		end
+		while accept("?") do
+		end
+	end
+
+	parseType = function()
+		if not accept("|") then
+			accept("&")
+		end
+		skipSimpleType()
+		while K[p] == "|" or K[p] == "&" do
+			p += 1
+			skipSimpleType()
+		end
+	end
+
+	local function skipOptionalAnnotation()
+		if accept(":") then
+			parseType()
+		end
+	end
+
+	local function skipAttributes()
+		while accept("@") do
+			if K[p] == "[" then
+				local depth = 0
+				repeat
+					if K[p] == "[" then
+						depth += 1
+					elseif K[p] == "]" then
+						depth -= 1
+					elseif K[p] == "eof" then
+						fail("']' expected")
+					end
+					p += 1
+				until depth == 0
+			else
+				expectName()
+			end
+		end
+	end
+
+	------------------------------------------------------------- expressions
+
+	local function exprList()
+		local list = { expr() }
+		while accept(",") do
+			list[#list + 1] = expr()
+		end
+		return list
+	end
+
+	local function funcBody(isMethod, name, line)
+		local f = openFunction()
+		if K[p] == "<" then
+			skipGenericParams()
+		end
+		local names = {}
+		if isMethod then
+			names[1] = "self"
+		end
+		expect("(")
+		if K[p] ~= ")" then
+			repeat
+				if accept("...") then
+					f.isVararg = true
+					skipOptionalAnnotation()
+					break
+				end
+				names[#names + 1] = expectName()
+				skipOptionalAnnotation()
+			until not accept(",")
+		end
+		expect(")")
+		skipOptionalAnnotation() -- return type
+		local params = newLocals(names)
+		activate(params)
+		local body = block()
+		expectClosing("end", "function", line)
+		fs = f.parent
+		return {
+			k = "Function",
+			params = params,
+			isVararg = f.isVararg,
+			body = body,
+			upvals = f.upvals,
+			maxSlot = f.maxSlot,
+			name = name,
+			line = line,
+		}
+	end
+
+	local function tableConstructor()
+		local line = L[p]
+		expect("{")
+		local items = {}
+		while K[p] ~= "}" do
+			if K[p] == "[" then
+				p += 1
+				local key = expr()
+				expect("]")
+				expect("=")
+				items[#items + 1] = { key = key, value = expr() }
+			elseif K[p] == "name" and K[p + 1] == "=" then
+				local key = { k = "Const", value = V[p] }
+				p += 2
+				items[#items + 1] = { key = key, value = expr() }
+			else
+				items[#items + 1] = { value = expr() }
+			end
+			if not (accept(",") or accept(";")) then
+				break
+			end
+		end
+		expectClosing("}", "{", line)
+		return { k = "Table", items = items }
+	end
+
+	local function callArgs()
+		local k = K[p]
+		if k == "string" then
+			local value = V[p]
+			p += 1
+			return { { k = "Const", value = value } }
+		elseif k == "{" then
+			return { tableConstructor() }
+		end
+		local line = L[p]
+		expect("(")
+		if accept(")") then
+			return {}
+		end
+		local args = exprList()
+		expectClosing(")", "(", line)
+		return args
+	end
+
+	local function primaryExpr()
+		if K[p] == "name" then
+			return resolve(expectName())
+		elseif K[p] == "(" then
+			local line = L[p]
+			p += 1
+			local inner = expr()
+			expectClosing(")", "(", line)
+			return { k = "Paren", inner = inner }
+		end
+		fail("unexpected symbol")
+	end
+
+	local function suffixedExpr()
+		local e = primaryExpr()
+		while true do
+			local k = K[p]
+			local line = L[p]
+			if k == "." then
+				p += 1
+				e = { k = "Index", obj = e, key = { k = "Const", value = expectName() }, line = line }
+			elseif k == "[" then
+				p += 1
+				local key = expr()
+				expect("]")
+				e = { k = "Index", obj = e, key = key, line = line }
+			elseif k == ":" then
+				p += 1
+				local name = expectName()
+				e = { k = "Method", obj = e, name = name, args = callArgs(), line = line }
+			elseif k == "(" or k == "string" or k == "{" then
+				e = { k = "Call", fn = e, args = callArgs(), line = line }
+			else
+				return e
+			end
+		end
+	end
+
+	local function ifExpr()
+		p += 1 -- 'if'
+		local conds, values = { expr() }, {}
+		expect("then")
+		values[1] = expr()
+		while accept("elseif") do
+			conds[#conds + 1] = expr()
+			expect("then")
+			values[#values + 1] = expr()
+		end
+		expect("else")
+		return { k = "IfExpr", conds = conds, values = values, elseValue = expr() }
+	end
+
+	local function interpolatedString()
+		local strings, exprs = { V[p] }, {}
+		p += 1 -- interpBegin
+		while true do
+			exprs[#exprs + 1] = expr()
+			local k = K[p]
+			if k ~= "interpMid" and k ~= "interpEnd" then
+				fail("malformed interpolated string")
+			end
+			strings[#strings + 1] = V[p]
+			p += 1
+			if k == "interpEnd" then
+				break
+			end
+		end
+		return { k = "Interpolated", strings = strings, exprs = exprs }
+	end
+
+	local function simpleExpr()
+		local k = K[p]
+		if k == "number" or k == "string" then
+			local value = V[p]
+			p += 1
+			return { k = "Const", value = value }
+		elseif k == "nil" then
+			p += 1
+			return { k = "Const", value = nil }
+		elseif k == "true" then
+			p += 1
+			return { k = "Const", value = true }
+		elseif k == "false" then
+			p += 1
+			return { k = "Const", value = false }
+		elseif k == "..." then
+			if not fs.isVararg then
+				fail("cannot use '...' outside a vararg function")
+			end
+			p += 1
+			return { k = "Vararg" }
+		elseif k == "{" then
+			return tableConstructor()
+		elseif k == "function" or k == "@" then
+			local line = L[p]
+			skipAttributes()
+			expect("function")
+			return funcBody(false, nil, line)
+		elseif k == "if" then
+			return ifExpr()
+		elseif k == "interpBegin" then
+			return interpolatedString()
+		end
+		return suffixedExpr()
+	end
+
+	local function subExpr(limit)
+		local e
+		local k = K[p]
+		if k == "not" or k == "-" or k == "#" then
+			p += 1
+			local operand = subExpr(UNARY_PRIORITY)
+			if k == "-" and operand.k == "Const" and type(operand.value) == "number" then
+				e = { k = "Const", value = -operand.value } -- fold -5 into a constant
+			else
+				e = { k = "Unary", op = k, operand = operand }
+			end
+		else
+			e = simpleExpr()
+			while accept("::") do -- type cast, e.g. x :: number
+				parseType()
+			end
+		end
+
+		while true do
+			local op = K[p]
+			local priority = BINARY_PRIORITY[op]
+			if not priority or priority[1] <= limit then
+				break
+			end
+			p += 1
+			e = { k = "Binary", op = op, left = e, right = subExpr(priority[2]) }
+		end
+		return e
+	end
+
+	expr = function()
+		return subExpr(0)
+	end
+
+	-------------------------------------------------------------- statements
+
+	local function checkAssignable(e)
+		local k = e.k
+		if k ~= "LocalVar" and k ~= "Upvalue" and k ~= "Global" and k ~= "Index" then
+			fail("syntax error")
+		end
+	end
+
+	local function loopBody()
+		fs.loops += 1
+		local body = block()
+		fs.loops -= 1
+		return body
+	end
+
+	local function nameList()
+		local names = { expectName() }
+		skipOptionalAnnotation()
+		while accept(",") do
+			names[#names + 1] = expectName()
+			skipOptionalAnnotation()
+		end
+		return names
+	end
+
+	local function statement()
+		if K[p] == "@" then
+			skipAttributes() -- e.g. @native function f() / @native local function f()
+		end
+		local line = L[p]
+		local k = K[p]
+
+		if k == ";" then
+			p += 1
+			return nil
+		elseif k == "if" then
+			p += 1
+			local conds, blocks = { expr() }, {}
+			expect("then")
+			blocks[1] = block()
+			while accept("elseif") do
+				conds[#conds + 1] = expr()
+				expect("then")
+				blocks[#blocks + 1] = block()
+			end
+			local elseBlock = nil
+			if accept("else") then
+				elseBlock = block()
+			end
+			expectClosing("end", "if", line)
+			return { k = "If", conds = conds, blocks = blocks, elseBlock = elseBlock }
+		elseif k == "while" then
+			p += 1
+			local cond = expr()
+			expect("do")
+			local body = loopBody()
+			expectClosing("end", "while", line)
+			return { k = "While", cond = cond, body = body }
+		elseif k == "do" then
+			p += 1
+			local body = block()
+			expectClosing("end", "do", line)
+			return { k = "Do", body = body }
+		elseif k == "for" then
+			p += 1
+			local names = nameList()
+			if #names == 1 and accept("=") then
+				local start = expr()
+				expect(",")
+				local limit = expr()
+				local step = nil
+				if accept(",") then
+					step = expr()
+				end
+				expect("do")
+				local saved = fs.nactive
+				local vars = newLocals(names)
+				activate(vars)
+				local body = loopBody()
+				fs.nactive = saved
+				expectClosing("end", "for", line)
+				return { k = "NumericFor", var = vars[1], start = start, limit = limit, step = step, body = body }
+			end
+			expect("in")
+			local exprs = exprList()
+			expect("do")
+			local saved = fs.nactive
+			local vars = newLocals(names)
+			activate(vars)
+			local body = loopBody()
+			fs.nactive = saved
+			expectClosing("end", "for", line)
+			return { k = "GenericFor", vars = vars, exprs = exprs, body = body }
+		elseif k == "repeat" then
+			p += 1
+			local saved = fs.nactive
+			fs.loops += 1
+			local body = statements() -- `until` can see the body's locals
+			fs.loops -= 1
+			expectClosing("until", "repeat", line)
+			local cond = expr()
+			fs.nactive = saved
+			return { k = "Repeat", body = body, cond = cond }
+		elseif k == "function" then
+			p += 1
+			local name = expectName()
+			local fullName = name
+			local target = resolve(name)
+			local isMethod = false
+			while K[p] == "." or K[p] == ":" do
+				isMethod = K[p] == ":"
+				p += 1
+				local key = expectName()
+				fullName ..= (isMethod and ":" or ".") .. key
+				target = { k = "Index", obj = target, key = { k = "Const", value = key } }
+				if isMethod then
+					break
+				end
+			end
+			return { k = "Assign", targets = { target }, exprs = { funcBody(isMethod, fullName, line) } }
+		elseif k == "local" then
+			p += 1
+			if accept("function") then
+				local name = expectName()
+				local vars = newLocals({ name })
+				activate(vars) -- visible inside its own body, for recursion
+				return { k = "LocalFunction", var = vars[1], func = funcBody(false, name, line) }
+			end
+			local names = nameList()
+			local exprs = {}
+			if accept("=") then
+				exprs = exprList()
+			end
+			local vars = newLocals(names)
+			activate(vars) -- activated after the values, so `local x = x` works
+			return { k = "Local", vars = vars, exprs = exprs }
+		elseif k == "break" then
+			if fs.loops == 0 then
+				fail("no loop to break")
+			end
+			p += 1
+			return { k = "Break" }
+		elseif k == "name" then
+			local word = V[p]
+			if word == "continue" and not CONTINUE_IS_NAME[K[p + 1]] then
+				if fs.loops == 0 then
+					fail("no loop to continue")
+				end
+				p += 1
+				return { k = "Continue" }
+			end
+			-- type declarations: [export] type Name<T> = ...   /   type function ...
+			local isExport = word == "export" and K[p + 1] == "name" and V[p + 1] == "type"
+			if isExport or (word == "type" and (K[p + 1] == "name" or K[p + 1] == "function")) then
+				p += isExport and 2 or 1
+				if accept("function") then
+					-- A type function runs only during type checking: parse it and drop it.
+					local typeFunctionLine = L[p]
+					expectName()
+					local savedFs = fs
+					funcBody(false, nil, typeFunctionLine)
+					fs = savedFs
+				else
+					expectName()
+					if K[p] == "<" then
+						skipGenericParams()
+					end
+					expect("=")
+					parseType()
+				end
+				return nil
+			end
+		end
+
+		-- Expression statement: a call, or an assignment.
+		local e = suffixedExpr()
+		if K[p] == "=" or K[p] == "," then
+			local targets = { e }
+			while accept(",") do
+				targets[#targets + 1] = suffixedExpr()
+			end
+			expect("=")
+			local exprs = exprList()
+			for _, target in targets do
+				checkAssignable(target)
+			end
+			return { k = "Assign", targets = targets, exprs = exprs }
+		end
+		local op = COMPOUND_OPS[K[p]]
+		if op then
+			checkAssignable(e)
+			p += 1
+			return { k = "CompoundAssign", target = e, op = op, value = expr() }
+		end
+		if e.k ~= "Call" and e.k ~= "Method" then
+			fail("syntax error")
+		end
+		return { k = "CallStatement", call = e }
+	end
+
+	statements = function()
+		local list = {}
+		while not BLOCK_END[K[p]] do
+			local line = L[p]
+			if K[p] == "return" then
+				p += 1
+				local exprs = {}
+				if not BLOCK_END[K[p]] and K[p] ~= ";" then
+					exprs = exprList()
+				end
+				accept(";")
+				if not BLOCK_END[K[p]] then
+					fail("'end' expected")
+				end
+				list[#list + 1] = { k = "Return", exprs = exprs, line = line }
+				break
+			end
+			local s = statement()
+			if s then
+				s.line = line -- used to put the script's line in runtime errors
+				list[#list + 1] = s
+			end
+		end
+		return list
+	end
+
+	block = function()
+		local saved = fs.nactive
+		local list = statements()
+		fs.nactive = saved
+		return list
+	end
+
+	-- The whole chunk is the body of a vararg function.
+	local main = openFunction()
+	main.isVararg = true
+	local body = block()
+	if K[p] ~= "eof" then
+		fail("'<eof>' expected")
+	end
+	return {
+		k = "Function",
+		params = {},
+		isVararg = true,
+		body = body,
+		upvals = {},
+		maxSlot = main.maxSlot,
+		name = "main chunk",
+		line = 0,
+		source = chunkName,
+	}
+end
+
+--------------------------------------------------------------------------------
+-- 3. Compiler: syntax tree -> Luau closures
+--------------------------------------------------------------------------------
+
+-- What a statement returns, to tell enclosing code how control should flow.
+-- nil means "carry on with the next statement".
+local BREAK, CONTINUE, RETURN_ONE, RETURN_MANY = 1, 2, 3, 4
+local NO_VALUES = { n = 0 }
+
+--[[
+	Runtime error locations
+	-----------------------
+	Every closure the compiler makes is recorded in SITES: its value is
+	"ChunkName:line" when the closure belongs to a statement, call or index
+	with a known line, and `true` otherwise. That costs nothing while the
+	script runs.
+
+	When a script function is entered from outside the script (by the host,
+	pcall, task.spawn, an event, ...), it runs under xpcall. If an error
+	happens, the handler walks up the stack, which is still intact, to the
+	innermost recorded closure, and swaps this module's "Module:123:" prefix
+	for the script's own "ChunkName:line:". Calls from script to script run
+	directly, so recursion depth and speed are barely affected.
+]]
+local SITES = setmetatable({}, { __mode = "k" })
+local info = debug.info
+local MODULE_SOURCE = info(1, "s")
+
+local function locateError(message)
+	if type(message) ~= "string" or sub(message, 1, #MODULE_SOURCE + 1) ~= MODULE_SOURCE .. ":" then
+		return message
+	end
+	local level = 2
+	while true do
+		local fn = info(level, "f")
+		if fn == nil then
+			return message
+		end
+		local site = SITES[fn]
+		if site and site ~= true then
+			local _, prefixEnd = find(message, "^:%d+: ", #MODULE_SOURCE + 1)
+			if not prefixEnd then
+				return message
+			end
+			return site .. ": " .. sub(message, prefixEnd + 1)
+		end
+		level += 1
+	end
+end
+
+local function finishProtected(ok, ...)
+	if ok then
+		return ...
+	end
+	error((...), 0)
+end
+
+local function protect(run, ...)
+	return finishProtected(xpcall(run, locateError, ...))
+end
+
+local ARITHMETIC = {
+	["+"] = function(a, b) return a + b end,
+	["-"] = function(a, b) return a - b end,
+	["*"] = function(a, b) return a * b end,
+	["/"] = function(a, b) return a / b end,
+	["//"] = function(a, b) return a // b end,
+	["%"] = function(a, b) return a % b end,
+	["^"] = function(a, b) return a ^ b end,
+	[".."] = function(a, b) return a .. b end,
+}
+
+-- Luau iterates a table directly (`for k, v in t do`). Resolve that here
+-- so the loops below always get a normal iterator function.
+local function getIterator(f, s, c)
+	if type(f) == "table" then
+		local mt = getmetatable(f)
+		if type(mt) == "table" then
+			if mt.__iter then
+				return mt.__iter(f)
+			elseif mt.__call then
+				return f, s, c
+			end
+		end
+		return next, f, nil
+	end
+	return f, s, c
+end
+
+-- Creates a compiler whose global reads and writes go to `env`.
+local function newCompiler(env, chunkName)
+	local compileExpr, compileMulti, compileBlock, compileFunction
+
+	-- Records a closure in SITES (see "Runtime error locations" above). The
+	-- innermost node wins, because it is compiled, and so recorded, first.
+	local function mark(fn, line)
+		local old = SITES[fn]
+		if line and (old == nil or old == true) then
+			SITES[fn] = chunkName .. ":" .. line
+		elseif old == nil then
+			SITES[fn] = true
+		end
+		return fn
+	end
+
+	-- The frame slot of a plain (not captured) local, or nil.
+	local function localSlot(node)
+		if node.k == "LocalVar" and not node.var.captured then
+			return node.var.slot
+		end
+		return nil
+	end
+
+	-- Compiles a list of expressions where the last one may expand to many
+	-- values (as in call arguments, `return a, f()` or `local a, b = f()`).
+	-- The result returns a table of values with its length in `.n`.
+	local function compileList(nodes)
+		local n = #nodes
+		local items = {}
+		for i, node in nodes do
+			items[i] = if i == n then compileMulti(node) else compileExpr(node)
+		end
+		if n > 0 and isMultiValue(nodes[n]) then
+			local last = items[n]
+			return function(r)
+				local values = {}
+				for i = 1, n - 1 do
+					values[i] = items[i](r)
+				end
+				local rest = pack(last(r))
+				for j = 1, rest.n do
+					values[n - 1 + j] = rest[j]
+				end
+				values.n = n - 1 + rest.n
+				return values
+			end
+		end
+		return function(r)
+			local values = create(n)
+			for i = 1, n do
+				values[i] = items[i](r)
+			end
+			values.n = n
+			return values
+		end
+	end
+
+	---------------------------------------------------------------- expressions
+
+	local function compileIndex(node)
+		local objNode, keyNode = node.obj, node.key
+		local objSlot = localSlot(objNode)
+		if keyNode.k == "Const" then
+			local key = keyNode.value
+			if objSlot then
+				return function(r)
+					return r[objSlot][key]
+				end
+			elseif objNode.k == "Global" then
+				local name = objNode.name
+				return function()
+					return env[name][key]
+				end
+			elseif objNode.k == "Upvalue" then -- e.g. a module-level table used inside a function
+				local index = objNode.index
+				return function(r)
+					return r[UPVALUES][index][1][key]
+				end
+			elseif objNode.k == "LocalVar" then -- captured local
+				local slot = objNode.var.slot
+				return function(r)
+					return r[slot][1][key]
+				end
+			end
+			local obj = compileExpr(objNode)
+			return function(r)
+				return obj(r)[key]
+			end
+		end
+		local keySlot = localSlot(keyNode)
+		if objSlot and keySlot then
+			return function(r)
+				return r[objSlot][r[keySlot]]
+			end
+		elseif objSlot then
+			local key = compileExpr(keyNode)
+			return function(r)
+				return r[objSlot][key(r)]
+			end
+		end
+		local obj, key = compileExpr(objNode), compileExpr(keyNode)
+		return function(r)
+			return obj(r)[key(r)]
+		end
+	end
+
+	-- Calls are specialised by argument count so that the common cases never
+	-- build an argument table. When the last argument is a call or `...`, Luau
+	-- already spreads it out because it is in the last position.
+	local function compileCall(node)
+		local argNodes = node.args
+		local n = #argNodes
+		local a1, a2, a3, collect
+		if n > 3 then
+			collect = compileList(argNodes)
+		else
+			local args = {}
+			for i, arg in argNodes do
+				args[i] = if i == n then compileMulti(arg) else compileExpr(arg)
+			end
+			a1, a2, a3 = args[1], args[2], args[3]
+		end
+
+		if node.k == "Method" then
+			local name = node.name
+			local objSlot = localSlot(node.obj)
+			if objSlot and n <= 3 then
+				if n == 0 then
+					return function(r)
+						local o = r[objSlot]
+						return o[name](o)
+					end
+				elseif n == 1 then
+					return function(r)
+						local o = r[objSlot]
+						return o[name](o, a1(r))
+					end
+				elseif n == 2 then
+					return function(r)
+						local o = r[objSlot]
+						return o[name](o, a1(r), a2(r))
+					end
+				end
+				return function(r)
+					local o = r[objSlot]
+					return o[name](o, a1(r), a2(r), a3(r))
+				end
+			end
+			local obj = compileExpr(node.obj)
+			if n == 0 then
+				return function(r)
+					local o = obj(r)
+					return o[name](o)
+				end
+			elseif n == 1 then
+				return function(r)
+					local o = obj(r)
+					return o[name](o, a1(r))
+				end
+			elseif n == 2 then
+				return function(r)
+					local o = obj(r)
+					return o[name](o, a1(r), a2(r))
+				end
+			elseif n == 3 then
+				return function(r)
+					local o = obj(r)
+					return o[name](o, a1(r), a2(r), a3(r))
+				end
+			end
+			return function(r)
+				local o = obj(r)
+				local f = o[name]
+				local values = collect(r)
+				return f(o, unpack(values, 1, values.n))
+			end
+		end
+
+		-- Callee is a global (print, ipairs, ...) or a plain local: no closure call to fetch it.
+		local fnNode = node.fn
+		local fnSlot = localSlot(fnNode)
+		if fnNode.k == "Global" and n <= 3 then
+			local name = fnNode.name
+			if n == 0 then
+				return function()
+					return env[name]()
+				end
+			elseif n == 1 then
+				return function(r)
+					return env[name](a1(r))
+				end
+			elseif n == 2 then
+				return function(r)
+					return env[name](a1(r), a2(r))
+				end
+			end
+			return function(r)
+				return env[name](a1(r), a2(r), a3(r))
+			end
+		elseif fnSlot and n <= 3 then
+			if n == 0 then
+				return function(r)
+					return r[fnSlot]()
+				end
+			elseif n == 1 then
+				return function(r)
+					return r[fnSlot](a1(r))
+				end
+			elseif n == 2 then
+				return function(r)
+					return r[fnSlot](a1(r), a2(r))
+				end
+			end
+			return function(r)
+				return r[fnSlot](a1(r), a2(r), a3(r))
+			end
+		end
+
+		local fn = compileExpr(fnNode)
+		if n == 0 then
+			return function(r)
+				return fn(r)()
+			end
+		elseif n == 1 then
+			return function(r)
+				return fn(r)(a1(r))
+			end
+		elseif n == 2 then
+			return function(r)
+				return fn(r)(a1(r), a2(r))
+			end
+		elseif n == 3 then
+			return function(r)
+				return fn(r)(a1(r), a2(r), a3(r))
+			end
+		end
+		return function(r)
+			local f = fn(r)
+			local values = collect(r)
+			return f(unpack(values, 1, values.n))
+		end
+	end
+
+	-- Binary operators are specialised on their operands: a plain local is
+	-- read straight from the frame and a constant is inlined, so `i % 7`,
+	-- `s + x` and `n <= 10` each run as one closure with no nested calls.
+	local function compileBinary(node)
+		local op, left, right = node.op, node.left, node.right
+
+		if op == "and" then
+			local a, b = compileExpr(left), compileExpr(right)
+			return function(r)
+				return a(r) and b(r)
+			end
+		elseif op == "or" then
+			local a, b = compileExpr(left), compileExpr(right)
+			return function(r)
+				return a(r) or b(r)
+			end
+		end
+
+		local s, t = localSlot(left), localSlot(right)
+		local rightIsConst = right.k == "Const"
+		if s and rightIsConst then
+			local c = right.value
+			if op == "+" then return function(r) return r[s] + c end
+			elseif op == "-" then return function(r) return r[s] - c end
+			elseif op == "*" then return function(r) return r[s] * c end
+			elseif op == "/" then return function(r) return r[s] / c end
+			elseif op == "//" then return function(r) return r[s] // c end
+			elseif op == "%" then return function(r) return r[s] % c end
+			elseif op == "^" then return function(r) return r[s] ^ c end
+			elseif op == ".." then return function(r) return r[s] .. c end
+			elseif op == "==" then return function(r) return r[s] == c end
+			elseif op == "~=" then return function(r) return r[s] ~= c end
+			elseif op == "<" then return function(r) return r[s] < c end
+			elseif op == "<=" then return function(r) return r[s] <= c end
+			elseif op == ">" then return function(r) return r[s] > c end
+			elseif op == ">=" then return function(r) return r[s] >= c end
+			end
+		elseif s and t then
+			if op == "+" then return function(r) return r[s] + r[t] end
+			elseif op == "-" then return function(r) return r[s] - r[t] end
+			elseif op == "*" then return function(r) return r[s] * r[t] end
+			elseif op == "/" then return function(r) return r[s] / r[t] end
+			elseif op == "//" then return function(r) return r[s] // r[t] end
+			elseif op == "%" then return function(r) return r[s] % r[t] end
+			elseif op == "^" then return function(r) return r[s] ^ r[t] end
+			elseif op == ".." then return function(r) return r[s] .. r[t] end
+			elseif op == "==" then return function(r) return r[s] == r[t] end
+			elseif op == "~=" then return function(r) return r[s] ~= r[t] end
+			elseif op == "<" then return function(r) return r[s] < r[t] end
+			elseif op == "<=" then return function(r) return r[s] <= r[t] end
+			elseif op == ">" then return function(r) return r[s] > r[t] end
+			elseif op == ">=" then return function(r) return r[s] >= r[t] end
+			end
+		elseif s then
+			local b = compileExpr(right)
+			if op == "+" then return function(r) return r[s] + b(r) end
+			elseif op == "-" then return function(r) return r[s] - b(r) end
+			elseif op == "*" then return function(r) return r[s] * b(r) end
+			elseif op == "/" then return function(r) return r[s] / b(r) end
+			elseif op == "//" then return function(r) return r[s] // b(r) end
+			elseif op == "%" then return function(r) return r[s] % b(r) end
+			elseif op == "^" then return function(r) return r[s] ^ b(r) end
+			elseif op == ".." then return function(r) return r[s] .. b(r) end
+			elseif op == "==" then return function(r) return r[s] == b(r) end
+			elseif op == "~=" then return function(r) return r[s] ~= b(r) end
+			elseif op == "<" then return function(r) return r[s] < b(r) end
+			elseif op == "<=" then return function(r) return r[s] <= b(r) end
+			elseif op == ">" then return function(r) return r[s] > b(r) end
+			elseif op == ">=" then return function(r) return r[s] >= b(r) end
+			end
+		end
+
+		local a = compileExpr(left)
+		if rightIsConst then
+			local c = right.value
+			if op == "+" then return function(r) return a(r) + c end
+			elseif op == "-" then return function(r) return a(r) - c end
+			elseif op == "*" then return function(r) return a(r) * c end
+			elseif op == "/" then return function(r) return a(r) / c end
+			elseif op == "//" then return function(r) return a(r) // c end
+			elseif op == "%" then return function(r) return a(r) % c end
+			elseif op == "^" then return function(r) return a(r) ^ c end
+			elseif op == ".." then return function(r) return a(r) .. c end
+			elseif op == "==" then return function(r) return a(r) == c end
+			elseif op == "~=" then return function(r) return a(r) ~= c end
+			elseif op == "<" then return function(r) return a(r) < c end
+			elseif op == "<=" then return function(r) return a(r) <= c end
+			elseif op == ">" then return function(r) return a(r) > c end
+			elseif op == ">=" then return function(r) return a(r) >= c end
+			end
+		elseif t then
+			if op == "+" then return function(r) return a(r) + r[t] end
+			elseif op == "-" then return function(r) return a(r) - r[t] end
+			elseif op == "*" then return function(r) return a(r) * r[t] end
+			elseif op == "/" then return function(r) return a(r) / r[t] end
+			elseif op == "//" then return function(r) return a(r) // r[t] end
+			elseif op == "%" then return function(r) return a(r) % r[t] end
+			elseif op == "^" then return function(r) return a(r) ^ r[t] end
+			elseif op == ".." then return function(r) return a(r) .. r[t] end
+			elseif op == "==" then return function(r) return a(r) == r[t] end
+			elseif op == "~=" then return function(r) return a(r) ~= r[t] end
+			elseif op == "<" then return function(r) return a(r) < r[t] end
+			elseif op == "<=" then return function(r) return a(r) <= r[t] end
+			elseif op == ">" then return function(r) return a(r) > r[t] end
+			elseif op == ">=" then return function(r) return a(r) >= r[t] end
+			end
+		end
+
+		local b = compileExpr(right)
+		if op == "+" then return function(r) return a(r) + b(r) end
+		elseif op == "-" then return function(r) return a(r) - b(r) end
+		elseif op == "*" then return function(r) return a(r) * b(r) end
+		elseif op == "/" then return function(r) return a(r) / b(r) end
+		elseif op == "//" then return function(r) return a(r) // b(r) end
+		elseif op == "%" then return function(r) return a(r) % b(r) end
+		elseif op == "^" then return function(r) return a(r) ^ b(r) end
+		elseif op == ".." then return function(r) return a(r) .. b(r) end
+		elseif op == "==" then return function(r) return a(r) == b(r) end
+		elseif op == "~=" then return function(r) return a(r) ~= b(r) end
+		elseif op == "<" then return function(r) return a(r) < b(r) end
+		elseif op == "<=" then return function(r) return a(r) <= b(r) end
+		elseif op == ">" then return function(r) return a(r) > b(r) end
+		elseif op == ">=" then return function(r) return a(r) >= b(r) end
+		end
+		error("unknown operator " .. tostring(op))
+	end
+
+	local function compileTable(node)
+		local items = node.items
+		local count = #items
+		if count == 0 then
+			return function()
+				return {}
+			end
+		end
+
+		local keys, constKeys, values = {}, {}, {}
+		local allPositional, allConstKeys = true, true
+		for i, item in items do
+			local key = item.key
+			if key then
+				allPositional = false
+				if key.k == "Const" and key.value ~= nil and key.value == key.value then
+					constKeys[i] = key.value -- written directly, no closure call
+				else
+					allConstKeys = false
+					keys[i] = compileExpr(key)
+				end
+			else
+				allConstKeys = false
+			end
+			values[i] = if i == count and not key then compileMulti(item.value) else compileExpr(item.value)
+		end
+		local lastSpreads = not items[count].key and isMultiValue(items[count].value)
+
+		-- { x = ..., y = ... }: clone a table that already has every key, so
+		-- the hash part is allocated once at the right size.
+		if allConstKeys and clone then
+			local template = {}
+			for i = 1, count do
+				template[constKeys[i]] = true
+			end
+			return function(r)
+				local t = clone(template)
+				for i = 1, count do
+					t[constKeys[i]] = values[i](r)
+				end
+				return t
+			end
+		end
+
+		if allPositional and not lastSpreads then
+			return function(r)
+				local t = create(count)
+				for i = 1, count do
+					t[i] = values[i](r)
+				end
+				return t
+			end
+		end
+
+		return function(r)
+			local t = {}
+			local index = 0
+			for i = 1, count do
+				local constKey, key = constKeys[i], keys[i]
+				if constKey ~= nil then
+					t[constKey] = values[i](r)
+				elseif key then
+					t[key(r)] = values[i](r)
+				elseif i == count and lastSpreads then
+					local rest = pack(values[i](r))
+					for j = 1, rest.n do
+						t[index + j] = rest[j]
+					end
+				else
+					index += 1
+					t[index] = values[i](r)
+				end
+			end
+			return t
+		end
+	end
+
+	-- Returns a closure `f(r)` that evaluates `node`. For calls and `...` it
+	-- may return several values; every other kind returns exactly one.
+	local function compileExprRaw(node)
+		local k = node.k
+
+		if k == "Const" then
+			local value = node.value
+			return function()
+				return value
+			end
+		elseif k == "LocalVar" then
+			local slot = node.var.slot
+			if node.var.captured then
+				return function(r)
+					return r[slot][1]
+				end
+			end
+			return function(r)
+				return r[slot]
+			end
+		elseif k == "Upvalue" then
+			local index = node.index
+			return function(r)
+				return r[UPVALUES][index][1]
+			end
+		elseif k == "Global" then
+			local name = node.name
+			return function()
+				return env[name]
+			end
+		elseif k == "Index" then
+			return compileIndex(node)
+		elseif k == "Call" or k == "Method" then
+			return compileCall(node)
+		elseif k == "Vararg" then
+			return function(r)
+				return r[VARARGS][1]
+			end
+		elseif k == "Function" then
+			return compileFunction(node)
+		elseif k == "Paren" then
+			local inner = node.inner
+			if isMultiValue(inner) then
+				local e = compileExpr(inner)
+				return function(r)
+					return (e(r)) -- parentheses keep only the first value
+				end
+			end
+			return compileExpr(inner)
+		elseif k == "Binary" then
+			return compileBinary(node)
+		elseif k == "Unary" then
+			local e = compileExpr(node.operand)
+			if node.op == "not" then
+				return function(r)
+					return not e(r)
+				end
+			elseif node.op == "-" then
+				return function(r)
+					return -e(r)
+				end
+			end
+			return function(r)
+				return #e(r)
+			end
+		elseif k == "Table" then
+			return compileTable(node)
+		elseif k == "IfExpr" then
+			local conds, values = {}, {}
+			for i, cond in node.conds do
+				conds[i] = compileExpr(cond)
+				values[i] = compileExpr(node.values[i])
+			end
+			local elseValue = compileExpr(node.elseValue)
+			local n = #conds
+			if n == 1 then
+				local cond, value = conds[1], values[1]
+				return function(r)
+					if cond(r) then
+						return (value(r))
+					end
+					return (elseValue(r))
+				end
+			end
+			return function(r)
+				for i = 1, n do
+					if conds[i](r) then
+						return (values[i](r))
+					end
+				end
+				return (elseValue(r))
+			end
+		elseif k == "Interpolated" then
+			local strings, exprs = node.strings, {}
+			for i, e in node.exprs do
+				exprs[i] = compileExpr(e)
+			end
+			local n = #exprs
+			if n == 1 then
+				local before, e, after = strings[1], exprs[1], strings[2]
+				return function(r)
+					return before .. tostring((e(r))) .. after
+				end
+			end
+			return function(r)
+				local parts = { strings[1] }
+				for i = 1, n do
+					parts[2 * i] = tostring((exprs[i](r)))
+					parts[2 * i + 1] = strings[i + 1]
+				end
+				return concat(parts)
+			end
+		end
+		error("unknown expression " .. tostring(k))
+	end
+
+	compileExpr = function(node)
+		return mark(compileExprRaw(node), node.line)
+	end
+
+	-- Like compileExpr, but `...` returns all of its values.
+	compileMulti = function(node)
+		if node.k == "Vararg" then
+			return function(r)
+				local va = r[VARARGS]
+				return unpack(va, 1, va.n)
+			end
+		end
+		return compileExpr(node)
+	end
+
+	----------------------------------------------------------------- statements
+
+	-- Returns f(r, value) that declares a local (a fresh box if it is captured,
+	-- so each loop iteration gets its own variable).
+	local function localDeclarer(var)
+		local slot = var.slot
+		if var.captured then
+			return function(r, value)
+				r[slot] = { value }
+			end
+		end
+		return function(r, value)
+			r[slot] = value
+		end
+	end
+
+	-- Returns f(r, value) that assigns to an existing local, upvalue or global.
+	local function variableAssigner(target)
+		if target.k == "LocalVar" then
+			local slot = target.var.slot
+			if target.var.captured then
+				return function(r, value)
+					r[slot][1] = value
+				end
+			end
+			return function(r, value)
+				r[slot] = value
+			end
+		elseif target.k == "Upvalue" then
+			local index = target.index
+			return function(r, value)
+				r[UPVALUES][index][1] = value
+			end
+		end
+		local name = target.name
+		return function(_, value)
+			env[name] = value
+		end
+	end
+
+	local function compileLocal(node)
+		local vars, exprs = node.vars, node.exprs
+		if #vars == 1 and #exprs <= 1 then
+			local slot, captured = vars[1].slot, vars[1].captured
+			if #exprs == 0 then
+				if captured then
+					return function(r)
+						r[slot] = {}
+					end
+				end
+				return function(r)
+					r[slot] = nil
+				end
+			end
+			local e = compileExpr(exprs[1])
+			if captured then
+				return function(r)
+					r[slot] = { (e(r)) }
+				end
+			end
+			return function(r)
+				r[slot] = e(r)
+			end
+		end
+
+		local list = compileList(exprs)
+		local declarers = {}
+		for i, var in vars do
+			declarers[i] = localDeclarer(var)
+		end
+		local count = #vars
+		return function(r)
+			local values = list(r)
+			for i = 1, count do
+				declarers[i](r, values[i])
+			end
+		end
+	end
+
+	local function compileAssign(node)
+		local targets, exprs = node.targets, node.exprs
+
+		if #targets == 1 and #exprs == 1 then
+			local target = targets[1]
+			local value = compileExpr(exprs[1])
+			if target.k == "Index" then
+				local objSlot, keySlot = localSlot(target.obj), localSlot(target.key)
+				if objSlot and target.key.k == "Const" then
+					local key = target.key.value
+					return function(r)
+						r[objSlot][key] = value(r)
+					end
+				elseif objSlot and keySlot then
+					return function(r)
+						r[objSlot][r[keySlot]] = value(r)
+					end
+				elseif objSlot then
+					local key = compileExpr(target.key)
+					return function(r)
+						r[objSlot][key(r)] = value(r)
+					end
+				end
+				local obj = compileExpr(target.obj)
+				if target.key.k == "Const" then
+					local key = target.key.value
+					return function(r)
+						local o = obj(r)
+						o[key] = value(r)
+					end
+				end
+				local key = compileExpr(target.key)
+				return function(r)
+					local o, kk = obj(r), key(r)
+					o[kk] = value(r)
+				end
+			elseif target.k == "LocalVar" and not target.var.captured then
+				local slot = target.var.slot
+				-- x = y + 1, s = s .. part: do the operator and the store in one closure.
+				local valueNode = exprs[1]
+				local leftSlot = valueNode.k == "Binary" and localSlot(valueNode.left)
+				local op = valueNode.op
+				if leftSlot and (op == "+" or op == "-" or op == "*" or op == "/" or op == "..") then
+					if valueNode.right.k == "Const" then
+						local c = valueNode.right.value
+						if op == "+" then return function(r) r[slot] = r[leftSlot] + c end
+						elseif op == "-" then return function(r) r[slot] = r[leftSlot] - c end
+						elseif op == "*" then return function(r) r[slot] = r[leftSlot] * c end
+						elseif op == "/" then return function(r) r[slot] = r[leftSlot] / c end
+						end
+						return function(r) r[slot] = r[leftSlot] .. c end
+					end
+					local b = compileExpr(valueNode.right)
+					if op == "+" then return function(r) r[slot] = r[leftSlot] + b(r) end
+					elseif op == "-" then return function(r) r[slot] = r[leftSlot] - b(r) end
+					elseif op == "*" then return function(r) r[slot] = r[leftSlot] * b(r) end
+					elseif op == "/" then return function(r) r[slot] = r[leftSlot] / b(r) end
+					end
+					return function(r) r[slot] = r[leftSlot] .. b(r) end
+				end
+				return function(r)
+					r[slot] = value(r)
+				end
+			elseif target.k == "Global" then
+				local name = target.name
+				return function(r)
+					env[name] = value(r)
+				end
+			end
+			local assign = variableAssigner(target)
+			return function(r)
+				assign(r, (value(r)))
+			end
+		end
+
+		-- a, t[i] = x, y: work out the targets, then the values, then assign.
+		local count = #targets
+		local objs, keys, assigners = {}, {}, {}
+		for i, target in targets do
+			if target.k == "Index" then
+				objs[i] = compileExpr(target.obj)
+				keys[i] = compileExpr(target.key)
+			else
+				assigners[i] = variableAssigner(target)
+			end
+		end
+		local list = compileList(exprs)
+		return function(r)
+			local objValues, keyValues = {}, {}
+			for i = 1, count do
+				if objs[i] then
+					objValues[i] = objs[i](r)
+					keyValues[i] = keys[i](r)
+				end
+			end
+			local values = list(r)
+			for i = 1, count do
+				if objs[i] then
+					objValues[i][keyValues[i]] = values[i]
+				else
+					assigners[i](r, values[i])
+				end
+			end
+		end
+	end
+
+	local function compileCompoundAssign(node)
+		local target, op = node.target, node.op
+		local value = compileExpr(node.value)
+		local arithmetic = ARITHMETIC[op]
+
+		if target.k == "Index" then
+			local obj, key = compileExpr(target.obj), compileExpr(target.key)
+			return function(r)
+				local o, kk = obj(r), key(r)
+				o[kk] = arithmetic(o[kk], value(r))
+			end
+		elseif target.k == "LocalVar" and not target.var.captured then
+			local slot = target.var.slot
+			if op == "+" then
+				return function(r)
+					r[slot] += value(r)
+				end
+			elseif op == "-" then
+				return function(r)
+					r[slot] -= value(r)
+				end
+			elseif op == ".." then
+				return function(r)
+					r[slot] ..= value(r)
+				end
+			end
+			return function(r)
+				r[slot] = arithmetic(r[slot], value(r))
+			end
+		end
+
+		local get = compileExpr(target)
+		local set = variableAssigner(target)
+		return function(r)
+			set(r, arithmetic(get(r), value(r)))
+		end
+	end
+
+	local function compileNumericFor(node)
+		local start, limit = compileExpr(node.start), compileExpr(node.limit)
+		local step = node.step and compileExpr(node.step)
+		local body = compileBlock(node.body)
+		local slot, captured = node.var.slot, node.var.captured
+
+		local function bounds(r)
+			local a, b, c = tonumber(start(r)), tonumber(limit(r)), 1
+			if step then
+				c = tonumber(step(r))
+			end
+			if not a then
+				error("invalid 'for' initial value (number expected)", 0)
+			elseif not b then
+				error("invalid 'for' limit (number expected)", 0)
+			elseif not c then
+				error("invalid 'for' step (number expected)", 0)
+			end
+			return a, b, c
+		end
+
+		if captured then
+			return function(r)
+				local a, b, c = bounds(r)
+				for i = a, b, c do
+					r[slot] = { i }
+					local signal = body(r)
+					if signal and signal ~= CONTINUE then
+						if signal == BREAK then
+							break
+						end
+						return signal
+					end
+				end
+				return nil
+			end
+		end
+		return function(r)
+			local a, b, c = bounds(r)
+			for i = a, b, c do
+				r[slot] = i
+				local signal = body(r)
+				if signal and signal ~= CONTINUE then
+					if signal == BREAK then
+						break
+					end
+					return signal
+				end
+			end
+			return nil
+		end
+	end
+
+	local function compileGenericFor(node)
+		local exprs, vars = node.exprs, node.vars
+		local body = compileBlock(node.body)
+
+		local first3
+		if #exprs == 1 then
+			first3 = compileMulti(exprs[1]) -- e.g. pairs(t): returns f, s, c directly
+		else
+			local list = compileList(exprs)
+			first3 = function(r)
+				local values = list(r)
+				return values[1], values[2], values[3]
+			end
+		end
+
+		local count = #vars
+		local anyCaptured = false
+		for _, var in vars do
+			anyCaptured = anyCaptured or var.captured
+		end
+
+		if count <= 2 and not anyCaptured then
+			local slot1 = vars[1].slot
+			local slot2 = vars[2] and vars[2].slot or slot1
+			return function(r)
+				for a, b in getIterator(first3(r)) do
+					r[slot2] = b
+					r[slot1] = a -- written last, so slot1 wins if there is only one variable
+					local signal = body(r)
+					if signal and signal ~= CONTINUE then
+						if signal == BREAK then
+							break
+						end
+						return signal
+					end
+				end
+				return nil
+			end
+		end
+
+		local declarers = {}
+		for i, var in vars do
+			declarers[i] = localDeclarer(var)
+		end
+		return function(r)
+			local f, s, control = getIterator(first3(r))
+			while true do
+				local values = pack(f(s, control))
+				local firstValue = values[1]
+				if firstValue == nil then
+					break
+				end
+				control = firstValue
+				for i = 1, count do
+					declarers[i](r, values[i])
+				end
+				local signal = body(r)
+				if signal and signal ~= CONTINUE then
+					if signal == BREAK then
+						break
+					end
+					return signal
+				end
+			end
+			return nil
+		end
+	end
+
+	local function compileReturn(node)
+		local exprs = node.exprs
+		if #exprs == 0 then
+			return function(r)
+				r[RESULT] = NO_VALUES
+				return RETURN_MANY
+			end
+		elseif #exprs == 1 and not isMultiValue(exprs[1]) then
+			local e = compileExpr(exprs[1])
+			return function(r)
+				r[RESULT] = e(r)
+				return RETURN_ONE
+			end
+		elseif #exprs == 1 then
+			local e = compileMulti(exprs[1])
+			return function(r)
+				r[RESULT] = pack(e(r))
+				return RETURN_MANY
+			end
+		end
+		local list = compileList(exprs)
+		return function(r)
+			r[RESULT] = list(r)
+			return RETURN_MANY
+		end
+	end
+
+	-- Every statement closure returns nil, or one of the signals above.
+	local function compileStatementRaw(node)
+		local k = node.k
+		if k == "Local" then
+			return compileLocal(node)
+		elseif k == "LocalFunction" then
+			local slot, captured = node.var.slot, node.var.captured
+			local make = compileFunction(node.func)
+			if captured then
+				return function(r)
+					local box = {}
+					r[slot] = box -- the box exists first, so the function can see itself
+					box[1] = make(r)
+				end
+			end
+			return function(r)
+				r[slot] = make(r)
+			end
+		elseif k == "Assign" then
+			return compileAssign(node)
+		elseif k == "CompoundAssign" then
+			return compileCompoundAssign(node)
+		elseif k == "CallStatement" then
+			local call = compileExpr(node.call)
+			return function(r)
+				call(r)
+			end
+		elseif k == "Do" then
+			return compileBlock(node.body)
+		elseif k == "While" then
+			local cond, body = compileExpr(node.cond), compileBlock(node.body)
+			return function(r)
+				while cond(r) do
+					local signal = body(r)
+					if signal and signal ~= CONTINUE then
+						if signal == BREAK then
+							break
+						end
+						return signal
+					end
+				end
+				return nil
+			end
+		elseif k == "Repeat" then
+			local body, cond = compileBlock(node.body), compileExpr(node.cond)
+			return function(r)
+				repeat
+					local signal = body(r)
+					if signal and signal ~= CONTINUE then
+						if signal == BREAK then
+							break
+						end
+						return signal
+					end
+				until cond(r)
+				return nil
+			end
+		elseif k == "If" then
+			local conds, blocks = {}, {}
+			for i, cond in node.conds do
+				conds[i] = compileExpr(cond)
+				blocks[i] = compileBlock(node.blocks[i])
+			end
+			local elseBlock = node.elseBlock and compileBlock(node.elseBlock)
+			if #conds == 1 then
+				local cond, thenBlock = conds[1], blocks[1]
+				if elseBlock then
+					return function(r)
+						if cond(r) then
+							return thenBlock(r)
+						end
+						return elseBlock(r)
+					end
+				end
+				return function(r)
+					if cond(r) then
+						return thenBlock(r)
+					end
+					return nil
+				end
+			end
+			local n = #conds
+			return function(r)
+				for i = 1, n do
+					if conds[i](r) then
+						return blocks[i](r)
+					end
+				end
+				if elseBlock then
+					return elseBlock(r)
+				end
+				return nil
+			end
+		elseif k == "NumericFor" then
+			return compileNumericFor(node)
+		elseif k == "GenericFor" then
+			return compileGenericFor(node)
+		elseif k == "Return" then
+			return compileReturn(node)
+		elseif k == "Break" then
+			return function()
+				return BREAK
+			end
+		elseif k == "Continue" then
+			return function()
+				return CONTINUE
+			end
+		end
+		error("unknown statement " .. tostring(k))
+	end
+
+	local function compileStatement(node)
+		return mark(compileStatementRaw(node), node.line)
+	end
+
+	compileBlock = function(nodes)
+		local list = {}
+		for i, node in nodes do
+			list[i] = compileStatement(node)
+		end
+		local n = #list
+		if n == 0 then
+			return function()
+				return nil
+			end
+		elseif n == 1 then
+			return list[1]
+		elseif n == 2 then
+			local first, second = list[1], list[2]
+			return function(r)
+				local signal = first(r)
+				if signal then
+					return signal
+				end
+				return second(r)
+			end
+		end
+		return function(r)
+			for i = 1, n do
+				local signal = list[i](r)
+				if signal then
+					return signal
+				end
+			end
+			return nil
+		end
+	end
+
+	-- Returns make(parentFrame), which creates the real Luau function. Each
+	-- call of that function gets a fresh frame table `r`.
+	compileFunction = function(proto)
+		local body = compileBlock(proto.body)
+		local paramCount = #proto.params
+		local isVararg = proto.isVararg
+
+		local capturedParams = {}
+		for _, var in proto.params do
+			if var.captured then
+				capturedParams[#capturedParams + 1] = var.slot
+			end
+		end
+		local capturedCount = #capturedParams
+
+		local upvalueCount = #proto.upvals
+		local fromParentLocal, sourceIndex = {}, {}
+		for i, desc in proto.upvals do
+			fromParentLocal[i] = desc.fromParentLocal
+			sourceIndex[i] = desc.index
+		end
+
+		return function(parent)
+			-- Collect the boxes this function shares with its parent.
+			local upvalues = create(upvalueCount)
+			for i = 1, upvalueCount do
+				if fromParentLocal[i] then
+					upvalues[i] = parent[sourceIndex[i]]
+				else
+					upvalues[i] = parent[UPVALUES][sourceIndex[i]]
+				end
+			end
+
+			local function run(...)
+				-- Arguments land straight in their slots (4, 5, ...). Any
+				-- extra ones sit in later slots, which every local overwrites
+				-- when it is declared.
+				local varargs = if isVararg then pack(select(paramCount + 1, ...)) else false
+				local r = { upvalues, varargs, false, ... }
+				for i = 1, capturedCount do
+					local slot = capturedParams[i]
+					r[slot] = { r[slot] }
+				end
+
+				local signal = body(r)
+				if signal == RETURN_ONE then
+					return r[RESULT]
+				elseif signal == RETURN_MANY then
+					local values = r[RESULT]
+					return unpack(values, 1, values.n)
+				end
+				return
+			end
+
+			return function(...)
+				-- Called from inside the script: run directly (the body is repeated
+				-- here, not called, to keep one Luau stack frame per script call and
+				-- so allow deeper recursion). Called from anywhere else: run under
+				-- xpcall so errors name script lines.
+				if SITES[info(2, "f")] ~= nil then
+					-- Arguments land straight in their slots (4, 5, ...). Any
+					-- extra ones sit in later slots, which every local overwrites
+					-- when it is declared.
+					local varargs = if isVararg then pack(select(paramCount + 1, ...)) else false
+					local r = { upvalues, varargs, false, ... }
+					for i = 1, capturedCount do
+						local slot = capturedParams[i]
+						r[slot] = { r[slot] }
+					end
+
+					local signal = body(r)
+					if signal == RETURN_ONE then
+						return r[RESULT]
+					elseif signal == RETURN_MANY then
+						local values = r[RESULT]
+						return unpack(values, 1, values.n)
+					end
+					return
+				end
+				return protect(run, ...)
+			end
+		end
+	end
+
+	return compileFunction
+end
+
+--------------------------------------------------------------------------------
+-- 4. Default environment
+--------------------------------------------------------------------------------
+
+-- Globals a script sees when no environment is passed. Roblox-only names are
+-- simply nil when this runs outside Roblox.
+local DEFAULT_GLOBALS = {
+	-- Luau standard library
+	assert = assert, error = error, getmetatable = getmetatable, ipairs = ipairs,
+	next = next, pairs = pairs, pcall = pcall, print = print, rawequal = rawequal,
+	rawget = rawget, rawlen = rawlen, rawset = rawset, select = select,
+	setmetatable = setmetatable, tonumber = tonumber, tostring = tostring,
+	type = type, typeof = typeof, unpack = unpack, xpcall = xpcall,
+	newproxy = newproxy, gcinfo = gcinfo, _VERSION = _VERSION,
+	bit32 = bit32, buffer = buffer, coroutine = coroutine, debug = debug,
+	math = math, os = os, string = string, table = table, utf8 = utf8, vector = vector,
+
+	-- Roblox
+	game = game, workspace = workspace, Game = Game, Workspace = Workspace,
+	plugin = plugin, shared = shared, _G = _G, Enum = Enum, task = task,
+	require = require, warn = warn, tick = tick, time = time, elapsedTime = elapsedTime,
+	wait = wait, delay = delay, spawn = spawn, settings = settings, UserSettings = UserSettings,
+	DebuggerManager = DebuggerManager, PluginManager = PluginManager, stats = stats,
+	Instance = Instance, Vector2 = Vector2, Vector2int16 = Vector2int16,
+	Vector3 = Vector3, Vector3int16 = Vector3int16, CFrame = CFrame, Color3 = Color3,
+	ColorSequence = ColorSequence, ColorSequenceKeypoint = ColorSequenceKeypoint,
+	NumberRange = NumberRange, NumberSequence = NumberSequence,
+	NumberSequenceKeypoint = NumberSequenceKeypoint, UDim = UDim, UDim2 = UDim2,
+	Rect = Rect, Region3 = Region3, Region3int16 = Region3int16, Ray = Ray,
+	BrickColor = BrickColor, TweenInfo = TweenInfo, PhysicalProperties = PhysicalProperties,
+	Random = Random, DateTime = DateTime, Faces = Faces, Axes = Axes,
+	RaycastParams = RaycastParams, OverlapParams = OverlapParams, Font = Font,
+	PathWaypoint = PathWaypoint, CatalogSearchParams = CatalogSearchParams,
+	SharedTable = SharedTable, Content = Content, FloatCurveKey = FloatCurveKey,
+	RotationCurveKey = RotationCurveKey, Path2DControlPoint = Path2DControlPoint,
+	SecurityCapabilities = SecurityCapabilities,
+}
+
+local function newDefaultEnvironment()
+	return setmetatable({}, { __index = DEFAULT_GLOBALS })
+end
+
+--------------------------------------------------------------------------------
+-- 5. Bytecode: save a compiled script as a string, and read it back
+--------------------------------------------------------------------------------
+--[[
+	The bytecode stores the syntax tree after the parser has resolved every
+	name, so loading it skips the lexer and parser entirely and goes straight
+	to building closures.
+
+	Layout (every integer is an unsigned LEB128 varint):
+	  "\27LSB"  version
+	  string count, then each string as its length followed by its bytes
+	  the main function node
+
+	A node is its kind number from NODE_KINDS followed by its fields, in the
+	order listed there. Kind number 0 means "no node".
+]]
+
+local BYTECODE_SIGNATURE = "\27LSB"
+local BYTECODE_VERSION = 2 -- 2: source lines and the chunk name, for runtime errors
+
+-- Every node kind and its fields, as "name:type". The types are:
+--   node, node?, nodes, nodes?, blocks (a list of node lists), var, vars,
+--   uint, line (a uint where 0 means none), bool, string, string?, strings,
+--   const, upvals, items
+local NODE_KINDS = {
+	-- expressions
+	{ "Const", "value:const" },
+	{ "LocalVar", "var:var" },
+	{ "Upvalue", "index:uint" },
+	{ "Global", "name:string" },
+	{ "Index", "line:line obj:node key:node" },
+	{ "Call", "line:line fn:node args:nodes" },
+	{ "Method", "line:line obj:node name:string args:nodes" },
+	{ "Vararg", "" },
+	{ "Function", "params:vars isVararg:bool body:nodes upvals:upvals name:string? source:string?" },
+	{ "Paren", "inner:node" },
+	{ "Binary", "op:string left:node right:node" },
+	{ "Unary", "op:string operand:node" },
+	{ "Table", "items:items" },
+	{ "IfExpr", "conds:nodes values:nodes elseValue:node" },
+	{ "Interpolated", "strings:strings exprs:nodes" },
+	-- statements
+	{ "Local", "line:line vars:vars exprs:nodes" },
+	{ "LocalFunction", "line:line var:var func:node" },
+	{ "Assign", "line:line targets:nodes exprs:nodes" },
+	{ "CompoundAssign", "line:line target:node op:string value:node" },
+	{ "CallStatement", "line:line call:node" },
+	{ "Do", "line:line body:nodes" },
+	{ "While", "line:line cond:node body:nodes" },
+	{ "Repeat", "line:line body:nodes cond:node" },
+	{ "If", "line:line conds:nodes blocks:blocks elseBlock:nodes?" },
+	{ "NumericFor", "line:line var:var start:node limit:node step:node? body:nodes" },
+	{ "GenericFor", "line:line vars:vars exprs:nodes body:nodes" },
+	{ "Return", "line:line exprs:nodes" },
+	{ "Break", "line:line" },
+	{ "Continue", "line:line" },
+}
+
+-- Lookups built from NODE_KINDS: kind name -> number, number -> fields.
+local KIND_NUMBER, KIND_INFO = {}, {}
+for number, entry in NODE_KINDS do
+	local fields = {}
+	for name, fieldType in string.gmatch(entry[2], "(%w+):([%w?]+)") do
+		fields[#fields + 1] = { name = name, type = fieldType }
+	end
+	KIND_NUMBER[entry[1]] = number
+	KIND_INFO[number] = { kind = entry[1], fields = fields }
+end
+
+local function encode(proto)
+	local out, n = {}, 0
+	local strings, stringIndex = {}, {}
+
+	local function emit(s)
+		n += 1
+		out[n] = s
+	end
+
+	local function uint(value)
+		while value >= 128 do
+			emit(char(value % 128 + 128))
+			value = value // 128
+		end
+		emit(char(value))
+	end
+
+	-- Strings go into a shared table and are written as an index (0 = nil).
+	local function str(s)
+		if s == nil then
+			uint(0)
+			return
+		end
+		local index = stringIndex[s]
+		if not index then
+			index = #strings + 1
+			strings[index] = s
+			stringIndex[s] = index
+		end
+		uint(index)
+	end
+
+	local function const(value)
+		local t = type(value)
+		if value == nil then
+			uint(0)
+		elseif value == false then
+			uint(1)
+		elseif value == true then
+			uint(2)
+		elseif t == "number" then
+			if value == floor(value) and value >= 0 and value < 2 ^ 53 then
+				uint(3)
+				uint(value)
+			elseif value == floor(value) and value < 0 and value > -2 ^ 53 then
+				uint(4)
+				uint(-value)
+			else
+				uint(5)
+				emit(string.pack("<d", value))
+			end
+		elseif t == "string" then
+			uint(6)
+			str(value)
+		else
+			error("cannot save a constant of type " .. t)
+		end
+	end
+
+	local writeNode
+
+	local function writeNodes(list)
+		uint(#list)
+		for _, node in list do
+			writeNode(node)
+		end
+	end
+
+	local function writeVar(var)
+		uint(var.slot * 2 + (if var.captured then 1 else 0))
+	end
+
+	local function writeField(fieldType, value)
+		if fieldType == "node" then
+			writeNode(value)
+		elseif fieldType == "node?" then
+			if value == nil then
+				uint(0)
+			else
+				writeNode(value)
+			end
+		elseif fieldType == "nodes" then
+			writeNodes(value)
+		elseif fieldType == "nodes?" then
+			if value == nil then
+				uint(0)
+			else
+				uint(1)
+				writeNodes(value)
+			end
+		elseif fieldType == "blocks" then
+			uint(#value)
+			for _, list in value do
+				writeNodes(list)
+			end
+		elseif fieldType == "var" then
+			writeVar(value)
+		elseif fieldType == "vars" then
+			uint(#value)
+			for _, var in value do
+				writeVar(var)
+			end
+		elseif fieldType == "uint" then
+			uint(value)
+		elseif fieldType == "line" then
+			uint(value or 0)
+		elseif fieldType == "bool" then
+			uint(if value then 1 else 0)
+		elseif fieldType == "string" or fieldType == "string?" then
+			str(value)
+		elseif fieldType == "strings" then
+			uint(#value)
+			for _, s in value do
+				str(s)
+			end
+		elseif fieldType == "const" then
+			const(value)
+		elseif fieldType == "upvals" then
+			uint(#value)
+			for _, desc in value do
+				uint(desc.index * 2 + (if desc.fromParentLocal then 1 else 0))
+			end
+		elseif fieldType == "items" then
+			uint(#value)
+			for _, item in value do
+				if item.key then
+					uint(1)
+					writeNode(item.key)
+				else
+					uint(0)
+				end
+				writeNode(item.value)
+			end
+		else
+			error("unknown field type " .. fieldType)
+		end
+	end
+
+	writeNode = function(node)
+		local number = KIND_NUMBER[node.k]
+		uint(number)
+		for _, field in KIND_INFO[number].fields do
+			writeField(field.type, node[field.name])
+		end
+	end
+
+	writeNode(proto)
+	local body = concat(out, "", 1, n)
+
+	-- Now the header and string table, which go in front of the tree.
+	out, n = {}, 0
+	emit(BYTECODE_SIGNATURE)
+	uint(BYTECODE_VERSION)
+	uint(#strings)
+	for _, s in strings do
+		uint(#s)
+		emit(s)
+	end
+	emit(body)
+	return concat(out, "", 1, n)
+end
+
+local function decode(data: string)
+	local pos = #BYTECODE_SIGNATURE + 1
+	local size = #data
+
+	local function fail(message)
+		error("invalid bytecode: " .. message, 0)
+	end
+
+	if sub(data, 1, #BYTECODE_SIGNATURE) ~= BYTECODE_SIGNATURE then
+		fail("missing signature")
+	end
+
+	local function uint()
+		local value, scale = 0, 1
+		while true do
+			local b = byte(data, pos)
+			if not b then
+				fail("unexpected end of data")
+			end
+			pos += 1
+			if b < 128 then
+				return value + b * scale
+			end
+			value += (b - 128) * scale
+			scale *= 128
+			if scale > 2 ^ 56 then
+				fail("number too large")
+			end
+		end
+	end
+
+	local version = uint()
+	if version ~= BYTECODE_VERSION then
+		fail("unsupported version " .. version .. " (expected " .. BYTECODE_VERSION .. ")")
+	end
+
+	local strings = {}
+	for i = 1, uint() do
+		local length = uint()
+		if pos + length - 1 > size then
+			fail("string runs past the end")
+		end
+		strings[i] = sub(data, pos, pos + length - 1)
+		pos += length
+	end
+
+	local function str()
+		local index = uint()
+		if index == 0 then
+			return nil
+		end
+		local s = strings[index]
+		if s == nil then
+			fail("bad string index")
+		end
+		return s
+	end
+
+	local function const()
+		local tag = uint()
+		if tag == 0 then
+			return nil
+		elseif tag == 1 then
+			return false
+		elseif tag == 2 then
+			return true
+		elseif tag == 3 then
+			return uint()
+		elseif tag == 4 then
+			return -uint()
+		elseif tag == 5 then
+			if pos + 7 > size then
+				fail("unexpected end of data")
+			end
+			local value = string.unpack("<d", data, pos)
+			pos += 8
+			return value
+		elseif tag == 6 then
+			local s = str()
+			if s == nil then
+				fail("bad string constant")
+			end
+			return s
+		end
+		fail("bad constant tag " .. tag)
+	end
+
+	-- Slots 1-3 of a frame are internal, so no variable may point at them.
+	local function var()
+		local value = uint()
+		local slot = value // 2
+		if slot <= FIRST_SLOT_OFFSET then
+			fail("bad variable slot")
+		end
+		return { slot = slot, captured = value % 2 == 1 }
+	end
+
+	local readNode
+
+	local function readNodes()
+		local list = {}
+		for i = 1, uint() do
+			list[i] = readNode(true)
+		end
+		return list
+	end
+
+	local function readField(fieldType)
+		if fieldType == "node" then
+			return readNode(true)
+		elseif fieldType == "node?" then
+			return readNode(false)
+		elseif fieldType == "nodes" then
+			return readNodes()
+		elseif fieldType == "nodes?" then
+			if uint() == 0 then
+				return nil
+			end
+			return readNodes()
+		elseif fieldType == "blocks" then
+			local blocks = {}
+			for i = 1, uint() do
+				blocks[i] = readNodes()
+			end
+			return blocks
+		elseif fieldType == "var" then
+			return var()
+		elseif fieldType == "vars" then
+			local vars = {}
+			for i = 1, uint() do
+				vars[i] = var()
+			end
+			return vars
+		elseif fieldType == "uint" then
+			local value = uint()
+			if value == 0 then
+				fail("bad index")
+			end
+			return value
+		elseif fieldType == "line" then
+			local value = uint()
+			return if value == 0 then nil else value
+		elseif fieldType == "bool" then
+			return uint() == 1
+		elseif fieldType == "string" then
+			local s = str()
+			if s == nil then
+				fail("missing string")
+			end
+			return s
+		elseif fieldType == "string?" then
+			return str()
+		elseif fieldType == "strings" then
+			local list = {}
+			for i = 1, uint() do
+				local s = str()
+				if s == nil then
+					fail("missing string")
+				end
+				list[i] = s
+			end
+			return list
+		elseif fieldType == "const" then
+			return const()
+		elseif fieldType == "upvals" then
+			local upvals = {}
+			for i = 1, uint() do
+				local value = uint()
+				local desc = { index = value // 2, fromParentLocal = value % 2 == 1 }
+				if desc.index == 0 or (desc.fromParentLocal and desc.index <= FIRST_SLOT_OFFSET) then
+					fail("bad upvalue")
+				end
+				upvals[i] = desc
+			end
+			return upvals
+		elseif fieldType == "items" then
+			local items = {}
+			for i = 1, uint() do
+				local key = nil
+				if uint() == 1 then
+					key = readNode(true)
+				end
+				items[i] = { key = key, value = readNode(true) }
+			end
+			return items
+		end
+		fail("unknown field type " .. fieldType)
+	end
+
+	readNode = function(required)
+		local number = uint()
+		if number == 0 then
+			if required then
+				fail("missing node")
+			end
+			return nil
+		end
+		local info = KIND_INFO[number]
+		if not info then
+			fail("unknown node kind " .. number)
+		end
+		local node = { k = info.kind }
+		for _, field in info.fields do
+			node[field.name] = readField(field.type)
+		end
+		return node
+	end
+
+	local proto = readNode(true)
+	if proto.k ~= "Function" then
+		fail("the main node must be a function")
+	end
+	if pos ~= size + 1 then
+		fail("extra data after the end")
+	end
+	return proto
+end
+
+local function isBytecode(value)
+	return type(value) == "string" and sub(value, 1, #BYTECODE_SIGNATURE) == BYTECODE_SIGNATURE
+end
+
+--------------------------------------------------------------------------------
+-- 6. Public API
+--------------------------------------------------------------------------------
+
+--[[
+	Loadstring.compile(source, chunkName?) -> proto | nil, errorMessage
+
+	Parses `source` and returns a reusable "proto". Nothing runs yet.
+	On a syntax error it returns nil and a message such as
+	"MyScript:3: 'end' expected (to close 'if' at line 1) near '<eof>'".
+]]
+function Loadstring.compile(source: string, chunkName: string?)
+	if type(source) ~= "string" then
+		return nil, "source must be a string, got " .. type(source)
+	end
+	local ok, result = pcall(parse, source, chunkName or "Loadstring")
+	if ok then
+		return result
+	end
+	return nil, tostring(result)
+end
+
+--[[
+	Loadstring.toBytecode(sourceOrProto, chunkName?) -> bytecode | nil, errorMessage
+
+	Compiles source (or takes a proto from Loadstring.compile) and returns it
+	as a bytecode string that you can store or send, for example from the
+	server to a client.
+]]
+function Loadstring.toBytecode(sourceOrProto, chunkName: string?)
+	local proto, err = sourceOrProto, nil
+	if type(sourceOrProto) == "string" then
+		proto, err = Loadstring.compile(sourceOrProto, chunkName)
+		if not proto then
+			return nil, err
+		end
+	end
+	local ok, result = pcall(encode, proto)
+	if ok then
+		return result
+	end
+	return nil, tostring(result)
+end
+
+--[[
+	Loadstring.fromBytecode(bytecode) -> proto | nil, errorMessage
+
+	Reads a bytecode string back into a proto. Damaged or hand-made bytecode
+	is rejected with a message instead of crashing later.
+]]
+function Loadstring.fromBytecode(bytecode: string)
+	if not isBytecode(bytecode) then
+		return nil, "invalid bytecode: missing signature"
+	end
+	local ok, result = pcall(decode, bytecode)
+	if ok then
+		return result
+	end
+	return nil, tostring(result)
+end
+
+--[[
+	Loadstring.load(protoOrBytecode, env?) -> function | nil, errorMessage
+
+	Turns a proto or a bytecode string into a function you can call.
+	Global reads and writes inside the script go to `env`.
+]]
+function Loadstring.load(protoOrBytecode, env: { [any]: any }?)
+	local proto = protoOrBytecode
+	if type(protoOrBytecode) == "string" then
+		local err
+		proto, err = Loadstring.fromBytecode(protoOrBytecode)
+		if not proto then
+			return nil, err
+		end
+	end
+	local compileFunction = newCompiler(env or newDefaultEnvironment(), proto.source or "Loadstring")
+	local make = compileFunction(proto)
+	return make({})
+end
+
+--[[
+	Loadstring(sourceOrBytecode, env?, chunkName?) -> function | nil, errorMessage
+
+	Compiles and loads in one step, like the built-in loadstring. Bytecode
+	strings from Loadstring.toBytecode are recognised and loaded directly.
+]]
+function Loadstring.loadstring(source: string, env: { [any]: any }?, chunkName: string?)
+	if isBytecode(source) then
+		return Loadstring.load(source, env)
+	end
+	local proto, err = Loadstring.compile(source, chunkName)
+	if not proto then
+		return nil, err
+	end
+	return Loadstring.load(proto, env)
+end
+
+--[[
+	Loadstring.run(sourceOrBytecode, env?, ...) -> results of the script
+
+	Compiles, loads and runs. Throws if the source has a syntax error.
+]]
+function Loadstring.run(source: string, env: { [any]: any }?, ...)
+	local fn, err = Loadstring.loadstring(source, env)
+	if not fn then
+		error(err, 2)
+	end
+	return fn(...)
+end
+
+return setmetatable(Loadstring, {
+	__call = function(_, source, env, chunkName)
+		return Loadstring.loadstring(source, env, chunkName)
+	end,
+})

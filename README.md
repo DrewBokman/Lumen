@@ -113,3 +113,7 @@ lune run tests/conformance
 - Recursion goes about 4,000 calls deep, fewer than native Luau (about 20,000).
 - Types are read and thrown away. Nothing is type-checked.
 - Bytecode from an older version of the module is rejected; save it again.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

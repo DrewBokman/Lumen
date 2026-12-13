@@ -203,6 +203,13 @@ deeper than Lumen allows (see Limits).
 - Types are read and thrown away, exactly as when Roblox runs a script: type
   checking only happens in the editor.
 
+## Contributing
+
+Bug reports and pull requests are welcome: see
+[CONTRIBUTING.md](CONTRIBUTING.md) for setup, the rules that keep Lumen
+correct and fast, and how to add a test. Report security problems privately,
+as described in [SECURITY.md](SECURITY.md).
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

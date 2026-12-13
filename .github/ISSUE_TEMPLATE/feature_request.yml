@@ -1,0 +1,23 @@
+name: Feature request
+description: Suggest a feature or a speed improvement.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What you would like
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why
+      description: What you are building, and what Lumen gets in the way of.
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: Example script
+      description: For Luau syntax or behaviour Lumen does not support yet, a script that native Luau runs.
+      render: lua

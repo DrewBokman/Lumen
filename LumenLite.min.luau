@@ -1067,8 +1067,11 @@ siteLineCount+=1
 end
 return line
 end
+local DEAD_FRAMES=setmetatable({},{__mode="k"})
+local noteFatalError
 local function locateError(message)
 CALLEE=nil
+noteFatalError()
 if type(message)~="string"or sub(message,1,#MODULE_SOURCE+1)~=MODULE_SOURCE..":"then
 return message
 end
@@ -1248,14 +1251,14 @@ end
 end
 local INFO_SENTINEL={}
 local STANDIN_NAMES=setmetatable({},{__mode="k"})
-local function collectFrames(limit)
+local function collectFrames(limit,thread,start)
 local frames,count={},0
 local pendingLine=nil
 local inRun=false
 local unwound=false
-local i=3
+local i=if thread then 0 else start or 3
 while count<limit do
-local fn=info(i,"f")
+local fn=if thread then info(thread,i,"f")else info(i,"f")
 if fn==nil then
 break
 end
@@ -1276,13 +1279,47 @@ inRun=true
 elseif kind==KIND_FINISH then
 unwound=true
 elseif not inRun then
-local line,name=info(i,"ln")
+local line,name
+if thread then
+line,name=info(thread,i,"ln")
+else
+line,name=info(i,"ln")
+end
 count+=1
 frames[count]={host=true,fn=fn,source=kind,line=line,name=name}
 end
 i+=1
 end
 return frames,count
+end
+noteFatalError=function()
+if info(3,"f")==error and info(4,"f")==finishProtected then
+return
+end
+local i,protecting=4,false
+while true do
+local fn=info(i,"f")
+if fn==nil then
+break
+elseif protecting then
+if fn~=protect then
+return
+end
+protecting=false
+end
+if fn==pcall or fn==xpcall then
+protecting=true
+end
+i+=1
+end
+DEAD_FRAMES[coroutine.running()]=(collectFrames(math.huge,nil,3))
+end
+local function threadFrames(thread,limit)
+local dead=DEAD_FRAMES[thread]
+if dead and coroutine.status(thread)=="dead"then
+return dead,#dead
+end
+return collectFrames(limit,thread)
 end
 local function findFrame(level)
 local count=0
@@ -1378,18 +1415,29 @@ end
 end
 local function tracebackStandIn(native)
 return function(message,level,...)
+local thread,arg=nil,1
 if type(message)=="thread"then
-return native(message,level,...)
-elseif type(message)=="number"then
+if message~=coroutine.running()then
+thread=message
+end
+message,level,arg=level,...,2
+end
+if type(message)=="number"then
 message=tostring(message)
 elseif message~=nil and type(message)~="string"then
-error("invalid argument #1 to 'traceback' (string expected, got "..typeof(message)..")",2)
+error(format("invalid argument #%d to 'traceback' (string expected, got %s)",arg,typeof(message)),2)
 end
-level=if level==nil then 1 else wholeLevel(level)
+level=if level==nil then(if thread then 0 else 1)else wholeLevel(level)
 if level==nil or level<0 then
-error("invalid argument #2 to 'traceback' (number expected)",2)
+error(format("invalid argument #%d to 'traceback' (number expected)",arg+1),2)
 end
-local frames,count=collectFrames(math.huge)
+local frames,count
+if thread then
+frames,count=threadFrames(thread,math.huge)
+level+=1
+else
+frames,count=collectFrames(math.huge)
+end
 local lines,n={},0
 if message then
 n=1
@@ -1461,8 +1509,19 @@ end
 return unpack(results,1,n)
 end
 self=function(target,options,...)
+local thread=nil
 if type(target)=="thread"then
-return native(target,options,...)
+if target~=coroutine.running()then
+thread=target
+end
+target,options=options,...
+if type(target)~="number"then
+error("invalid argument #2 to 'info' (function or level expected)",2)
+elseif type(options)~="string"then
+error("missing argument #3 to 'info' (string expected)",2)
+elseif target<0 then
+error("invalid argument #2 to 'info' (level can't be negative)",2)
+end
 elseif type(options)~="string"then
 if type(target)~="function"and type(target)~="number"then
 error("invalid argument #1 to 'info' (function or level expected)",2)
@@ -1485,12 +1544,26 @@ elseif target<0 then
 error("invalid argument #1 to 'info' (level can't be negative)",2)
 end
 local level=wholeLevel(target)
+local fn,source,line,index
 if level==nil then
 return
+elseif thread then
+local frame=(threadFrames(thread,level+1))[level+1]
+if frame==nil then
+return
+elseif frame.host then
+local arity,isVararg
+if find(options,"a",1,true)then
+arity,isVararg=info(frame.fn,"a")
+end
+return describe(options,frame.source,frame.line,frame.name,arity,isVararg,frame.fn)
+end
+fn,line=frame.fn,frame.line
 elseif level==0 then
 return describe(options,"[C]",-1,"info",0,true,self)
+else
+fn,source,line,index=findFrame(level)
 end
-local fn,source,line,index=findFrame(level)
 if fn==nil then
 return
 elseif options=="l"then

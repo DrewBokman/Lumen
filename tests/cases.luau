@@ -109,6 +109,20 @@ lvl3() end))) return a, b, select(2, pcall(lvl2)), select(2, pcall(error, "d1"))
 	[===[local E = getfenv() local g = getfenv local box = { marker = "box", getfenv = g } local function f() return getfenv().marker end setfenv(f, box) return g() == E, f(), pcall(g, -1), select(2, pcall(g, 250)), g(1.5) == E, select(2, pcall(setfenv, f, 1))]===],
 	[===[local strip = function(s) return (tostring(s):gsub("^[^:]*:%d+: ", "")) end return getfenv(error) == getfenv(print), getfenv(debug.info) == getfenv(print), strip(select(2, pcall(setfenv, error, {}))), strip(select(2, pcall(setfenv, debug.traceback, {}))), pcall(error, "still works")]===],
 	[===[local function strip(s) return (tostring(s):gsub('%[string "[^"]*"%]', "C")) end local function f(x) if x then error("inner " .. tostring(x)) end return 1 end local a = strip(select(2, pcall(function() f(error("arg")) end))) local b = strip(select(2, pcall(f, 1))) local co = coroutine.wrap(function() return f(coroutine.yield()) end) co() local c = strip(select(2, pcall(f, 2))) local d = (strip(select(2, pcall(co, 3))):gsub("\n.*", "")) local e = strip(select(2, xpcall(f, debug.traceback, 4))) return a, b, c, d, (e:gsub("\n.*", ""))]===],
+	-- debug.traceback / debug.info on another coroutine: suspended, running, dead, and ended by an error
+	[===[local function strip(s) return (tostring(s):gsub('%[string "[^"]*"%]', "C")) end local out = {} local function add(...) for i = 1, select("#", ...) do out[#out + 1] = strip((select(i, ...))) end end
+	local function inner(x) coroutine.yield(x) end local function outer() pcall(error, "caught") inner(1) end
+	local co = coroutine.create(function() outer() end) coroutine.resume(co)
+	add(debug.traceback(co), debug.traceback(co, "msg"), debug.traceback(co, "m", 2), debug.traceback(co, nil, 3))
+	for l = 0, 5 do add(l, debug.info(co, l, "sln")) end
+	add(debug.info(co, 1, "f") == inner, debug.info(co, 2, "f") == outer, debug.info(co, 0, "f") == coroutine.yield, debug.info(co, 3, "a"))
+	add(pcall(debug.info, co, -1, "l")) add(pcall(debug.info, co, inner, "l")) add(pcall(debug.info, co, 1)) add(pcall(debug.traceback, co, {}))
+	coroutine.resume(coroutine.create(function() add(debug.traceback(coroutine.running()), debug.traceback(coroutine.running(), "x", 1)) for l = 0, 2 do add(l, debug.info(coroutine.running(), l, "sln")) end end))
+	local dead = coroutine.create(function() end) coroutine.resume(dead) add("dead", debug.traceback(dead), debug.info(dead, 0, "l"), "fresh", debug.traceback(coroutine.create(inner)), debug.info(coroutine.create(inner), 0, "l"))
+	local w = coroutine.create(function() table.sort({2, 1}, function(a, b) coroutine.yield() return a < b end) end) coroutine.resume(w) add(debug.traceback(w)) for l = 0, 4 do add(l, debug.info(w, l, "sln")) end
+	local e1 = coroutine.create(function() local x = nil; x() end) coroutine.resume(e1) add(debug.traceback(e1, "e1")) for l = 0, 2 do add(l, debug.info(e1, l, "sl")) end
+	local function deep(n) if n == 0 then error("boom") end deep(n - 1) end local e2 = coroutine.create(function() deep(2) end) coroutine.resume(e2) add(debug.traceback(e2)) for l = 0, 5 do add(l, debug.info(e2, l, "sln")) end
+	return table.concat(out, "|")]===],
 	-- getfenv / setfenv
 	[===[marker = "main" local function f() return marker end setfenv(f, { marker = "sandbox" }) return f(), marker]===],
 	[===[local function maker() return function() return tag end end setfenv(maker, { tag = "made" }) tag = "outer" return maker()(), tag]===],

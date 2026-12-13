@@ -1292,8 +1292,12 @@ local function siteLine(site)
 	return line
 end
 
+local DEAD_FRAMES = setmetatable({}, { __mode = "k" }) -- thread -> its frames when an error ended it
+local noteFatalError -- set with the stand-ins below
+
 local function locateError(message)
 	CALLEE = nil -- an error between setting it and the call it was for
+	noteFatalError()
 	if type(message) ~= "string" or sub(message, 1, #MODULE_SOURCE + 1) ~= MODULE_SOURCE .. ":" then
 		return message
 	end
@@ -1530,16 +1534,18 @@ local INFO_SENTINEL = {}
 local STANDIN_NAMES = setmetatable({}, { __mode = "k" }) -- stand-in -> name of the built-in it replaces
 
 -- Lists the frames above the stand-in that called this, innermost first, up
--- to `limit` of them. A script function call is one frame, { fn, line };
--- every other function is { host = true, fn, source, line, name }.
-local function collectFrames(limit)
+-- to `limit` of them, or from stack level `start` if given, or the frames of
+-- `thread` (another coroutine) from its innermost one. A script function call
+-- is one frame, { fn, line }; every other function is
+-- { host = true, fn, source, line, name }.
+local function collectFrames(limit, thread, start)
 	local frames, count = {}, 0
 	local pendingLine = nil -- line of the innermost script closure since the last frame
 	local inRun = false -- between a `run` frame and the entry function it belongs to
 	local unwound = false -- passed finishProtected: the failing frames are gone
-	local i = 3 -- 1 is this function and 2 the stand-in that called it
+	local i = if thread then 0 else start or 3 -- 1 is this function and 2 the stand-in that called it
 	while count < limit do
-		local fn = info(i, "f")
+		local fn = if thread then info(thread, i, "f") else info(i, "f")
 		if fn == nil then
 			break
 		end
@@ -1560,13 +1566,57 @@ local function collectFrames(limit)
 		elseif kind == KIND_FINISH then
 			unwound = true
 		elseif not inRun then
-			local line, name = info(i, "ln")
+			local line, name
+			if thread then
+				line, name = info(thread, i, "ln")
+			else
+				line, name = info(i, "ln")
+			end
 			count += 1
 			frames[count] = { host = true, fn = fn, source = kind, line = line, name = name }
 		end
 		i += 1
 	end
 	return frames, count
+end
+
+-- Called by the error handler, locateError: when nothing on this thread
+-- will catch the error, the thread dies with it. Native Luau keeps a dead
+-- thread's frames where the error happened, for debug.traceback(thread) and
+-- debug.info(thread, ...), but here they unwind to the outermost script call
+-- first, so they are listed now. A caught error costs a walk up to the
+-- pcall that catches it.
+noteFatalError = function()
+	-- 1 is this function, 2 locateError and 3 the function that raised the error.
+	if info(3, "f") == error and info(4, "f") == finishProtected then
+		return -- the error raised again on its way out: listed when first raised
+	end
+	local i, protecting = 4, false
+	while true do
+		local fn = info(i, "f")
+		if fn == nil then
+			break
+		elseif protecting then
+			if fn ~= protect then
+				return -- a pcall or xpcall of the script's or the host's catches it
+			end
+			protecting = false
+		end
+		if fn == pcall or fn == xpcall then
+			protecting = true -- unless it is this module's own, called by protect
+		end
+		i += 1
+	end
+	DEAD_FRAMES[coroutine.running()] = (collectFrames(math.huge, nil, 3))
+end
+
+-- The frames of `thread`, another coroutine, as collectFrames lists them.
+local function threadFrames(thread, limit)
+	local dead = DEAD_FRAMES[thread]
+	if dead and coroutine.status(thread) == "dead" then
+		return dead, #dead
+	end
+	return collectFrames(limit, thread)
 end
 
 -- Finds the frame `level` frames above the stand-in that called this,
@@ -1684,18 +1734,32 @@ end
 
 local function tracebackStandIn(native)
 	return function(message, level, ...)
+		-- debug.traceback(thread, message, level) describes that thread. The
+		-- current one is the same as leaving it out; another one counts from
+		-- its innermost frame, level 0, as native Luau does.
+		local thread, arg = nil, 1
 		if type(message) == "thread" then
-			return native(message, level, ...)
-		elseif type(message) == "number" then
+			if message ~= coroutine.running() then
+				thread = message
+			end
+			message, level, arg = level, ..., 2
+		end
+		if type(message) == "number" then
 			message = tostring(message)
 		elseif message ~= nil and type(message) ~= "string" then
-			error("invalid argument #1 to 'traceback' (string expected, got " .. typeof(message) .. ")", 2)
+			error(format("invalid argument #%d to 'traceback' (string expected, got %s)", arg, typeof(message)), 2)
 		end
-		level = if level == nil then 1 else wholeLevel(level)
+		level = if level == nil then (if thread then 0 else 1) else wholeLevel(level)
 		if level == nil or level < 0 then
-			error("invalid argument #2 to 'traceback' (number expected)", 2)
+			error(format("invalid argument #%d to 'traceback' (number expected)", arg + 1), 2)
 		end
-		local frames, count = collectFrames(math.huge)
+		local frames, count
+		if thread then
+			frames, count = threadFrames(thread, math.huge)
+			level += 1 -- frames[1] is the thread's level 0
+		else
+			frames, count = collectFrames(math.huge)
+		end
 		local lines, n = {}, 0
 		if message then
 			n = 1
@@ -1771,8 +1835,22 @@ local function infoStandIn(native)
 	end
 
 	self = function(target, options, ...)
+		-- debug.info(thread, level, options): a level of that thread. The
+		-- running thread is the same as leaving it out; another one counts
+		-- from its innermost frame, level 0, as native Luau does.
+		local thread = nil
 		if type(target) == "thread" then
-			return native(target, options, ...)
+			if target ~= coroutine.running() then
+				thread = target
+			end
+			target, options = options, ...
+			if type(target) ~= "number" then
+				error("invalid argument #2 to 'info' (function or level expected)", 2)
+			elseif type(options) ~= "string" then
+				error("missing argument #3 to 'info' (string expected)", 2)
+			elseif target < 0 then
+				error("invalid argument #2 to 'info' (level can't be negative)", 2)
+			end
 		elseif type(options) ~= "string" then
 			if type(target) ~= "function" and type(target) ~= "number" then
 				error("invalid argument #1 to 'info' (function or level expected)", 2)
@@ -1795,12 +1873,26 @@ local function infoStandIn(native)
 			error("invalid argument #1 to 'info' (level can't be negative)", 2)
 		end
 		local level = wholeLevel(target)
+		local fn, source, line, index
 		if level == nil then
 			return
+		elseif thread then
+			local frame = (threadFrames(thread, level + 1))[level + 1]
+			if frame == nil then
+				return
+			elseif frame.host then
+				local arity, isVararg
+				if find(options, "a", 1, true) then
+					arity, isVararg = info(frame.fn, "a")
+				end
+				return describe(options, frame.source, frame.line, frame.name, arity, isVararg, frame.fn)
+			end
+			fn, line = frame.fn, frame.line
 		elseif level == 0 then
 			return describe(options, "[C]", -1, "info", 0, true, self)
+		else
+			fn, source, line, index = findFrame(level)
 		end
-		local fn, source, line, index = findFrame(level)
 		if fn == nil then
 			return
 		elseif options == "l" then

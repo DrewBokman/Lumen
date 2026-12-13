@@ -203,9 +203,8 @@ lune run tests/corpus/run --loader LumenLite.luau    # LumenLite
 The first run downloads the samples listed in `tests/corpus/samples.txt`
 (about 76 MB, from a fixed commit of that repository) into
 `tests/corpus/samples/`; a full run takes a few minutes. It fails only on
-differences not listed in `tests/corpus/known.txt`. The "Obfuscated
-scripts" workflow runs it on GitHub Actions when started from the Actions
-tab.
+differences not listed in `tests/corpus/known.txt`. It is not part of
+GitHub Actions: run it locally.
 
 ## Limits
 

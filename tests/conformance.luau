@@ -124,11 +124,51 @@ for _, build in builds do
 	end
 end
 
+-- A coroutine that dies from an error keeps its frames for
+-- debug.traceback(co), but must still be freed when nothing refers to it,
+-- even if its function refers back to it.
+local ERRORED_THREADS = [[
+	local alive = setmetatable({}, { __mode = "k" })
+	local listed = true
+	for i = 1, 1000 do
+		local co
+		co = coroutine.create(function() local _ = co error("x") end)
+		coroutine.resume(co)
+		alive[co] = true
+		listed = listed and debug.traceback(co) ~= ""
+	end
+	return alive, listed
+]]
+local threadChecks = {}
+for _, build in builds do
+	if build.module then
+		local ok, alive, listed = pcall(build.module.run, ERRORED_THREADS)
+		threadChecks[build] = { alive = if ok then alive else nil, listed = ok and listed == true }
+	end
+end
+for _ = 1, 30 do -- Luau's collectgarbage cannot force a collection: make garbage until one runs
+	for i = 1, 200000 do
+		local _ = { i }
+	end
+end
+for build, check in threadChecks do
+	local left = 0
+	for _ in check.alive or {} do
+		left += 1
+	end
+	build.freed = check.alive ~= nil and check.listed and left == 0
+	if not build.freed then
+		anyFailed = true
+		print(("FAIL errored threads (%s): frames listed %s, %d of 1000 threads still alive"):format(build.name, tostring(check.listed), left))
+	end
+end
+
 print(("%-14s %-9s %s"):format("build", "from", "result"))
 for _, build in builds do
 	local failedList = if #build.failed > 0 then "  failed: " .. table.concat(build.failed, ", ") else ""
 	local isolation = if build.module == nil then "" elseif build.isolated then ", scripts isolated" else ", NOT isolated"
-	print(("%-14s %-9s %d/%d passed%s%s"):format(build.name, build.mode, build.passed, #CASES, isolation, failedList))
+	local threads = if build.module == nil then "" elseif build.freed then ", threads freed" else ", threads NOT freed"
+	print(("%-14s %-9s %d/%d passed%s%s%s"):format(build.name, build.mode, build.passed, #CASES, isolation, threads, failedList))
 end
 if anyFailed then
 	process.exit(1)

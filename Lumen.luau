@@ -1300,7 +1300,12 @@ local function siteLine(site)
 	return line
 end
 
-local DEAD_FRAMES = setmetatable({}, { __mode = "k" }) -- thread -> its frames when an error ended it
+-- thread -> its frames when an error ended it. The key is weak, but Luau
+-- keeps a weak key alive while its own value leads back to it, and a
+-- script function often does (`co = coroutine.create(function() ... co ...)`).
+-- So the saved frames hold only names, sources and lines; their functions
+-- are in a weak-valued table, `fns`.
+local DEAD_FRAMES = setmetatable({}, { __mode = "k" })
 local noteFatalError -- set with the stand-ins below
 
 local function locateError(message)
@@ -1588,45 +1593,6 @@ local function collectFrames(limit, thread, start)
 	return frames, count
 end
 
--- Called by the error handler, locateError: when nothing on this thread
--- will catch the error, the thread dies with it. Native Luau keeps a dead
--- thread's frames where the error happened, for debug.traceback(thread) and
--- debug.info(thread, ...), but here they unwind to the outermost script call
--- first, so they are listed now. A caught error costs a walk up to the
--- pcall that catches it.
-noteFatalError = function()
-	-- 1 is this function, 2 locateError and 3 the function that raised the error.
-	if info(3, "f") == error and info(4, "f") == finishProtected then
-		return -- the error raised again on its way out: listed when first raised
-	end
-	local i, protecting = 4, false
-	while true do
-		local fn = info(i, "f")
-		if fn == nil then
-			break
-		elseif protecting then
-			if fn ~= protect then
-				return -- a pcall or xpcall of the script's or the host's catches it
-			end
-			protecting = false
-		end
-		if fn == pcall or fn == xpcall then
-			protecting = true -- unless it is this module's own, called by protect
-		end
-		i += 1
-	end
-	DEAD_FRAMES[coroutine.running()] = (collectFrames(math.huge, nil, 3))
-end
-
--- The frames of `thread`, another coroutine, as collectFrames lists them.
-local function threadFrames(thread, limit)
-	local dead = DEAD_FRAMES[thread]
-	if dead and coroutine.status(thread) == "dead" then
-		return dead, #dead
-	end
-	return collectFrames(limit, thread)
-end
-
 -- Finds the frame `level` frames above the stand-in that called this,
 -- counting as collectFrames does, without building a list. Returns its
 -- function, its source if it is not a script function (nil if it is), its
@@ -1688,6 +1654,61 @@ local function scriptNameAndSource(fn)
 	return name, source
 end
 
+-- Called by the error handler, locateError: when nothing on this thread
+-- will catch the error, the thread dies with it. Native Luau keeps a dead
+-- thread's frames where the error happened, for debug.traceback(thread) and
+-- debug.info(thread, ...), but here they unwind to the outermost script call
+-- first, so they are listed now. A caught error costs a walk up to the
+-- pcall that catches it.
+noteFatalError = function()
+	-- 1 is this function, 2 locateError and 3 the function that raised the error.
+	if info(3, "f") == error and info(4, "f") == finishProtected then
+		return -- the error raised again on its way out: listed when first raised
+	end
+	local i, protecting = 4, false
+	while true do
+		local fn = info(i, "f")
+		if fn == nil then
+			break
+		elseif protecting then
+			if fn ~= protect then
+				return -- a pcall or xpcall of the script's or the host's catches it
+			end
+			protecting = false
+		end
+		if fn == pcall or fn == xpcall then
+			protecting = true -- unless it is this module's own, called by protect
+		end
+		i += 1
+	end
+	local frames, count = collectFrames(math.huge, nil, 3)
+	local fns = setmetatable({}, { __mode = "v" })
+	for k = 1, count do
+		local frame = frames[k]
+		local fn = frame.fn
+		fns[k], frame.fn = fn, nil
+		if frame.host then
+			frame.arity, frame.isVararg = info(fn, "a")
+		else
+			local name, _, arity, isVararg, chunkName = scriptInfo(fn)
+			frame.name, frame.arity, frame.isVararg, frame.chunkName = name, arity, isVararg, chunkName
+		end
+	end
+	frames.fns = fns
+	DEAD_FRAMES[coroutine.running()] = frames
+end
+
+-- The frames of `thread`, another coroutine, as collectFrames lists them.
+-- For a thread an error ended, the third result holds the frames' functions,
+-- which may have been collected since.
+local function threadFrames(thread, limit)
+	local dead = DEAD_FRAMES[thread]
+	if dead and coroutine.status(thread) == "dead" then
+		return dead, #dead, dead.fns
+	end
+	return collectFrames(limit, thread)
+end
+
 -- "source:line" of a frame, or nil for a built-in function. `source` is nil
 -- for a script function.
 local function positionOf(fn, source, line)
@@ -1704,9 +1725,14 @@ end
 -- function, and the frame's name.
 local function framePosition(frame)
 	if frame.host then
-		return positionOf(frame.fn, frame.source, frame.line), frame.name
+		return positionOf(nil, frame.source, frame.line), frame.name
 	end
-	return positionOf(frame.fn, nil, frame.line), (scriptNameAndSource(frame.fn))
+	local name, chunkName = frame.name, frame.chunkName
+	if chunkName == nil then
+		name, chunkName = scriptNameAndSource(frame.fn)
+	end
+	local line = frame.line
+	return if line > 0 then chunkName .. ":" .. line else chunkName, name
 end
 
 local function wholeLevel(level)
@@ -1885,17 +1911,24 @@ local function infoStandIn(native)
 		if level == nil then
 			return
 		elseif thread then
-			local frame = (threadFrames(thread, level + 1))[level + 1]
+			local frames, _, fns = threadFrames(thread, level + 1)
+			local frame = frames[level + 1]
 			if frame == nil then
 				return
-			elseif frame.host then
-				local arity, isVararg
-				if find(options, "a", 1, true) then
-					arity, isVararg = info(frame.fn, "a")
-				end
-				return describe(options, frame.source, frame.line, frame.name, arity, isVararg, frame.fn)
 			end
-			fn, line = frame.fn, frame.line
+			fn = frame.fn or (fns and fns[level + 1])
+			local name, arity, isVararg = frame.name, frame.arity, frame.isVararg
+			if frame.host then
+				if arity == nil and fn and find(options, "a", 1, true) then
+					arity, isVararg = info(fn, "a")
+				end
+				return describe(options, frame.source, frame.line, name, arity, isVararg, fn)
+			end
+			local chunkName = frame.chunkName
+			if chunkName == nil then
+				name, _, arity, isVararg, chunkName = scriptInfo(fn)
+			end
+			return describe(options, chunkName, frame.line, name, arity, isVararg, fn)
 		elseif level == 0 then
 			return describe(options, "[C]", -1, "info", 0, true, self)
 		else

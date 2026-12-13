@@ -115,17 +115,17 @@ Running a script just calls those closures.
 <!-- benchmark:start -->
 |  | Native | **Lumen** | **LumenLite** | Adonis (Yueliang + FiOne) | LuauVM | vLuau |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Compile a 1,050-line script | 3.6 | 19 (13 from bytecode) | 20 | 63 | 1,373 | 912 |
-| Closures and method calls | 18 | 198 | 200 | 1,107 | 1,475 | 1,264 |
-| Recursive fib(24) | 4.7 | 57 | 65 | 367 | 484 | 435 |
-| Tight arithmetic loop | 36 | 247 | 249 | 1,421 | 2,289 | 2,296 |
-| Strings | 26 | 66 | 69 | 238 | 419 | 421 |
-| Tables | 25 | 160 | 160 | 597 | 855 | 869 |
-| Module-level table used in a function | 8.9 | 145 | 143 | 1,026 | 1,437 | 1,266 |
-| Large code: compile `Lumen.luau` (5,251 lines of modern Luau) | 12 | 45 | 56 | can't parse | 3,448 | 2,481 |
-| Large code: that `Lumen.luau` compiling the 1,050-line script | 19 | 174 | 186 | – | 697 | failed |
-| Large code: that `Lumen.luau` running fib(18) | 3.1 | 50 | 47 | – | 224 | failed |
-| Cost to `require` the module (time, memory allocated) | – | 13 ms, ~953 KB | 11 ms, ~474 KB | 17 ms, ~-109 KB | 326 ms, ~25 MB | 352 ms, ~30 MB |
+| Compile a 1,050-line script | 4.2 | 20 (13 from bytecode) | 20 | 61 | 1,371 | 900 |
+| Closures and method calls | 20 | 204 | 209 | 1,099 | 1,403 | 1,238 |
+| Recursive fib(24) | 4.9 | 58 | 57 | 377 | 469 | 410 |
+| Tight arithmetic loop | 39 | 249 | 246 | 1,323 | 2,250 | 2,236 |
+| Strings | 32 | 65 | 67 | 264 | 407 | 409 |
+| Tables | 26 | 155 | 156 | 591 | 861 | 853 |
+| Module-level table used in a function | 9.4 | 143 | 148 | 1,005 | 1,429 | 1,302 |
+| Large code: compile `Lumen.luau` (5,284 lines of modern Luau) | 13 | 45 | 45 | can't parse | 3,389 | 2,490 |
+| Large code: that `Lumen.luau` compiling the 1,050-line script | 19 | 175 | 176 | – | 671 | failed |
+| Large code: that `Lumen.luau` running fib(18) | 3.3 | 49 | 47 | – | 221 | failed |
+| Cost to `require` the module (time, memory allocated) | – | 14 ms, ~958 KB | 14 ms, ~477 KB | 19 ms, ~-116 KB | 344 ms, ~25 MB | 391 ms, ~30 MB |
 | Tests passed (out of 102) | – | 102 | 102 | 75 | 89 | 90 |
 | Deepest recursion | 19,994 | 9,991 | 9,991 | 6,662 | 6,663 | 19,993 |
 

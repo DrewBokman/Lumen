@@ -1292,35 +1292,6 @@ i+=1
 end
 return frames,count
 end
-noteFatalError=function()
-if info(3,"f")==error and info(4,"f")==finishProtected then
-return
-end
-local i,protecting=4,false
-while true do
-local fn=info(i,"f")
-if fn==nil then
-break
-elseif protecting then
-if fn~=protect then
-return
-end
-protecting=false
-end
-if fn==pcall or fn==xpcall then
-protecting=true
-end
-i+=1
-end
-DEAD_FRAMES[coroutine.running()]=(collectFrames(math.huge,nil,3))
-end
-local function threadFrames(thread,limit)
-local dead=DEAD_FRAMES[thread]
-if dead and coroutine.status(thread)=="dead"then
-return dead,#dead
-end
-return collectFrames(limit,thread)
-end
 local function findFrame(level)
 local count=0
 local pendingLine=nil
@@ -1371,6 +1342,49 @@ local function scriptNameAndSource(fn)
 local name,_,_,_,source=scriptInfo(fn)
 return name,source
 end
+noteFatalError=function()
+if info(3,"f")==error and info(4,"f")==finishProtected then
+return
+end
+local i,protecting=4,false
+while true do
+local fn=info(i,"f")
+if fn==nil then
+break
+elseif protecting then
+if fn~=protect then
+return
+end
+protecting=false
+end
+if fn==pcall or fn==xpcall then
+protecting=true
+end
+i+=1
+end
+local frames,count=collectFrames(math.huge,nil,3)
+local fns=setmetatable({},{__mode="v"})
+for k=1,count do
+local frame=frames[k]
+local fn=frame.fn
+fns[k],frame.fn=fn,nil
+if frame.host then
+frame.arity,frame.isVararg=info(fn,"a")
+else
+local name,_,arity,isVararg,chunkName=scriptInfo(fn)
+frame.name,frame.arity,frame.isVararg,frame.chunkName=name,arity,isVararg,chunkName
+end
+end
+frames.fns=fns
+DEAD_FRAMES[coroutine.running()]=frames
+end
+local function threadFrames(thread,limit)
+local dead=DEAD_FRAMES[thread]
+if dead and coroutine.status(thread)=="dead"then
+return dead,#dead,dead.fns
+end
+return collectFrames(limit,thread)
+end
 local function positionOf(fn,source,line)
 if source==nil then
 local _,chunkName=scriptNameAndSource(fn)
@@ -1382,9 +1396,14 @@ return source..":"..line
 end
 local function framePosition(frame)
 if frame.host then
-return positionOf(frame.fn,frame.source,frame.line),frame.name
+return positionOf(nil,frame.source,frame.line),frame.name
 end
-return positionOf(frame.fn,nil,frame.line),(scriptNameAndSource(frame.fn))
+local name,chunkName=frame.name,frame.chunkName
+if chunkName==nil then
+name,chunkName=scriptNameAndSource(frame.fn)
+end
+local line=frame.line
+return if line>0 then chunkName..":"..line else chunkName,name
 end
 local function wholeLevel(level)
 level=tonumber(level)
@@ -1548,17 +1567,24 @@ local fn,source,line,index
 if level==nil then
 return
 elseif thread then
-local frame=(threadFrames(thread,level+1))[level+1]
+local frames,_,fns=threadFrames(thread,level+1)
+local frame=frames[level+1]
 if frame==nil then
 return
-elseif frame.host then
-local arity,isVararg
-if find(options,"a",1,true)then
-arity,isVararg=info(frame.fn,"a")
 end
-return describe(options,frame.source,frame.line,frame.name,arity,isVararg,frame.fn)
+fn=frame.fn or(fns and fns[level+1])
+local name,arity,isVararg=frame.name,frame.arity,frame.isVararg
+if frame.host then
+if arity==nil and fn and find(options,"a",1,true)then
+arity,isVararg=info(fn,"a")
 end
-fn,line=frame.fn,frame.line
+return describe(options,frame.source,frame.line,name,arity,isVararg,fn)
+end
+local chunkName=frame.chunkName
+if chunkName==nil then
+name,_,arity,isVararg,chunkName=scriptInfo(fn)
+end
+return describe(options,chunkName,frame.line,name,arity,isVararg,fn)
 elseif level==0 then
 return describe(options,"[C]",-1,"info",0,true,self)
 else

@@ -200,6 +200,9 @@ deeper than Lumen allows (see Limits).
   `_G.getfenv` or walking the table finds the right ones. A script that
   reaches the built-ins some other way (through `__index` and a computed
   name, say) gets the real ones, which describe this module.
+- On a coroutine that died from an error, `debug.info(co, level, "f")`
+  returns nil once nothing else holds that function; native Luau keeps it
+  for as long as the coroutine exists. Names, sources and lines are kept.
 - Types are read and thrown away, exactly as when Roblox runs a script: type
   checking only happens in the editor.
 

@@ -286,7 +286,9 @@ end
 local native = loaders[1]
 local expected = {}
 for i, src in CASES do
-	expected[i] = runAll(compile(native, src))
+	-- Compiled as tests/conformance does (no inlining), so that cases about
+	-- stack traces and function names have their functions on the stack.
+	expected[i] = runAll(luau.load(luau.compile(src)))
 end
 local expectedWork = {}
 

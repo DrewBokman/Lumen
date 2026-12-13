@@ -3,10 +3,12 @@
 --   Lumen      from source
 --   Lumen      from bytecode (Lumen.toBytecode, then loaded back)
 --   LumenLite  from source
+--   Lumen.min and LumenLite.min, the minified files, from source
 --
 -- Run from the repository root with Lune (https://github.com/lune-org/lune):
 --   lune run tests/conformance
 
+local fs = require("@lune/fs")
 local luau = require("@lune/luau")
 local process = require("@lune/process")
 local Lumen = require("../Lumen")
@@ -59,6 +61,15 @@ local builds = {
 	{ name = "LumenLite", mode = "source", load = function(src) return LumenLite(src, env(), "Case") end },
 }
 
+-- The minified files (made by `lune run tools/minify`) are tested too.
+for _, name in { "Lumen", "LumenLite" } do
+	local file = name .. ".min.luau"
+	if fs.isFile(file) then
+		local module = luau.load(luau.compile(fs.readFile(file), { optimizationLevel = 2 }), { debugName = name .. ".min" })()
+		table.insert(builds, { name = name .. ".min", mode = "source", load = function(src) return module(src, env(), "Case") end })
+	end
+end
+
 local anyFailed = false
 for _, build in builds do
 	build.passed, build.failed = 0, {}
@@ -78,10 +89,10 @@ for index, src in CASES do
 	end
 end
 
-print(("%-10s %-9s %s"):format("build", "from", "result"))
+print(("%-14s %-9s %s"):format("build", "from", "result"))
 for _, build in builds do
 	local failedList = if #build.failed > 0 then "  failed: " .. table.concat(build.failed, ", ") else ""
-	print(("%-10s %-9s %d/%d passed%s"):format(build.name, build.mode, build.passed, #CASES, failedList))
+	print(("%-14s %-9s %d/%d passed%s"):format(build.name, build.mode, build.passed, #CASES, failedList))
 end
 if anyFailed then
 	process.exit(1)

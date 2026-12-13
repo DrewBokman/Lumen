@@ -59,7 +59,7 @@
 	------
 	  * getfenv/setfenv work on the script's own functions and levels. With
 	    no environment passed, they cannot reach the host's environments.
-	  * Runtime errors name the script's line ("MyScript:12: attempt to ..."):
+	  * Runtime errors name the script's line (`[string "MyScript"]:12: attempt to ...`):
 	    the line of the operator, call, index or statement that failed.
 	  * Recursion goes about 10,000 calls deep (native Luau: about 20,000).
 	  * Types are read and thrown away, exactly as Roblox does when it runs
@@ -70,15 +70,16 @@ local Lumen = {}
 
 local byte, sub, find, gsub, char, format = string.byte, string.sub, string.find, string.gsub, string.char, string.format
 local concat = table.concat
+local match = string.match
 local unpack = table.unpack or unpack
 local pack = table.pack or function(...)
 	return { n = select("#", ...), ... }
 end
 local clone = table.clone
+local clear = table.clear
 local create = table.create or function()
 	return {}
 end
-local clone = table.clone
 local floor = math.floor
 
 --------------------------------------------------------------------------------
@@ -235,7 +236,12 @@ local function lex(src: string, chunkName: string)
 				parts[n] = ""
 				p = spaceEnd + 1
 			else
-				fail("invalid escape sequence", "\\" .. e)
+				if e == "" then
+					fail("unfinished string", "<eof>")
+				end
+				-- Luau keeps the character of an escape it does not know: "\(" is "(".
+				parts[n] = e
+				p = s + 2
 			end
 		end
 	end
@@ -395,9 +401,48 @@ end
 local UPVALUES, VARARGS, RESULT = 1, 2, 3
 local FIRST_SLOT_OFFSET = 3
 
+local ARITHMETIC_OPS = { ["+"] = true, ["-"] = true, ["*"] = true, ["/"] = true, ["//"] = true, ["%"] = true, ["^"] = true }
+
+-- An empty table with room for `arrayCount` array items and `hashCount`
+-- keyed ones (rounded up as Luau does). table.clear keeps a table's capacity
+-- and table.clone copies it, so clones of this fill up without regrowing.
+local function sizedTable(arrayCount, hashCount)
+	local t = create(arrayCount)
+	for i = 1, arrayCount do
+		t[i] = true
+	end
+	if hashCount > 0 then
+		local size = 1
+		while size < hashCount do
+			size *= 2
+		end
+		for i = 1, size do
+			t[i + 0.5] = true -- never an array index
+		end
+	end
+	clear(t)
+	return t
+end
+
 local function isMultiValue(node)
 	local k = node.k
 	return k == "Call" or k == "Method" or k == "Vararg"
+end
+
+-- True if evaluating every node can neither fail nor change anything.
+local function allSimple(nodes)
+	for _, node in nodes do
+		local k = node.k
+		if not (k == "Const" or k == "LocalVar" or k == "Upvalue" or k == "Vararg") then
+			return false
+		end
+	end
+	return true
+end
+
+-- o:name(...) once the object and the arguments have been evaluated.
+local function invoke(o, name, ...)
+	return o[name](o, ...)
 end
 
 local function parse(src: string, chunkName: string)
@@ -744,7 +789,11 @@ local function parse(src: string, chunkName: string)
 			elseif K[p] == "name" and K[p + 1] == "=" then
 				local key = { k = "Const", value = V[p] }
 				p += 2
-				items[#items + 1] = { key = key, value = expr() }
+				local value = expr()
+				if value.k == "Function" and value.name == nil then
+					value.name = key.value -- { update = function() end } is named "update"
+				end
+				items[#items + 1] = { key = key, value = value }
 			else
 				items[#items + 1] = { value = expr() }
 			end
@@ -798,11 +847,18 @@ local function parse(src: string, chunkName: string)
 				e = { k = "Index", obj = e, key = { k = "Const", value = expectName() }, line = line }
 			elseif k == "[" then
 				p += 1
+				-- Luau reports a failed t[key] on the key's line, or on the line
+				-- of the call that produced the key.
+				local keyLine = L[p]
 				local key = expr()
 				expect("]")
-				e = { k = "Index", obj = e, key = key, line = line }
+				if key.k == "Call" or key.k == "Method" then
+					keyLine = key.line
+				end
+				e = { k = "Index", obj = e, key = key, line = keyLine }
 			elseif k == ":" then
 				p += 1
+				line = L[p] -- the method name's line
 				local name = expectName()
 				e = { k = "Method", obj = e, name = name, args = callArgs(), line = line }
 			elseif k == "(" or k == "string" or k == "{" then
@@ -884,6 +940,7 @@ local function parse(src: string, chunkName: string)
 	local function subExpr(limit)
 		local e
 		local k = K[p]
+		local startLine = L[p]
 		if k == "not" or k == "-" or k == "#" then
 			p += 1
 			local line = L[p] -- the operand's line, as native Luau reports it
@@ -908,7 +965,11 @@ local function parse(src: string, chunkName: string)
 			end
 			p += 1
 			local line = L[p] -- where the right operand starts: closest to native Luau's error lines
-			e = { k = "Binary", op = op, left = e, right = subExpr(priority[2]), line = line }
+			local right = subExpr(priority[2])
+			if right.k == "Const" and type(right.value) == "number" and ARITHMETIC_OPS[op] then
+				line = startLine -- `x + 1` is one instruction, reported where the expression starts
+			end
+			e = { k = "Binary", op = op, left = e, right = right, line = line }
 		end
 		return e
 	end
@@ -987,9 +1048,11 @@ local function parse(src: string, chunkName: string)
 			if #names == 1 and accept("=") then
 				local start = expr()
 				expect(",")
+				local errorLine = L[p] -- Luau reports a bad bound on the last bound's line
 				local limit = expr()
 				local step = nil
 				if accept(",") then
+					errorLine = L[p]
 					step = expr()
 				end
 				expect("do")
@@ -999,9 +1062,10 @@ local function parse(src: string, chunkName: string)
 				local body = loopBody()
 				fs.nactive = saved
 				expectClosing("end", "for", line)
-				return { k = "NumericFor", var = vars[1], start = start, limit = limit, step = step, body = body }
+				return { k = "NumericFor", var = vars[1], start = start, limit = limit, step = step, body = body, errorLine = errorLine }
 			end
 			expect("in")
+			local errorLine = L[p] -- "attempt to iterate over a nil value" names this line
 			local exprs = exprList()
 			expect("do")
 			local saved = fs.nactive
@@ -1010,7 +1074,7 @@ local function parse(src: string, chunkName: string)
 			local body = loopBody()
 			fs.nactive = saved
 			expectClosing("end", "for", line)
-			return { k = "GenericFor", vars = vars, exprs = exprs, body = body }
+			return { k = "GenericFor", vars = vars, exprs = exprs, body = body, errorLine = errorLine }
 		elseif k == "repeat" then
 			p += 1
 			local saved = fs.nactive
@@ -1137,7 +1201,7 @@ local function parse(src: string, chunkName: string)
 			end
 			local s = statement()
 			if s then
-				s.line = line -- used to put the script's line in runtime errors
+				s.line = s.errorLine or line -- used to put the script's line in runtime errors
 				list[#list + 1] = s
 			end
 		end
@@ -1199,6 +1263,12 @@ local SITES = setmetatable({}, { __mode = "k" })
 local info = debug.info
 local MODULE_SOURCE = info(1, "s")
 
+local lastErrorLine = nil -- script line of the most recent error
+
+local function siteLine(site)
+	return tonumber(match(site, ":(%d+)$"))
+end
+
 local function locateError(message)
 	if type(message) ~= "string" or sub(message, 1, #MODULE_SOURCE + 1) ~= MODULE_SOURCE .. ":" then
 		return message
@@ -1215,6 +1285,7 @@ local function locateError(message)
 			if not prefixEnd then
 				return message
 			end
+			lastErrorLine = siteLine(site)
 			return site .. ": " .. sub(message, prefixEnd + 1)
 		end
 		level += 1
@@ -1231,6 +1302,8 @@ end
 local function protect(run, ...)
 	return finishProtected(xpcall(run, locateError, ...))
 end
+
+local FINISH_LINE = info(finishProtected, "l")
 
 --[[
 	getfenv / setfenv
@@ -1305,10 +1378,10 @@ end
 
 local function levelOf(target, name)
 	local level = if target == nil then 1 else tonumber(target)
-	if level == nil or level < 0 or level % 1 ~= 0 then
-		error(format("bad argument #1 to '%s' (invalid level)", name), 3)
+	if level == nil or level < 0 or level ~= level then
+		error(format("invalid argument #1 to '%s' (invalid level)", name), 3)
 	end
-	return level
+	return level - level % 1 -- 1.5 means 1, as in Luau
 end
 
 local standIns = setmetatable({}, { __mode = "k" })
@@ -1333,7 +1406,7 @@ local function getfenvStandIn(native)
 		end
 		local fn, isScript = functionAtLevel(level)
 		if fn == nil then
-			error("bad argument #1 to 'getfenv' (invalid level)", 2)
+			error("invalid argument #1 to 'getfenv' (invalid level)", 2)
 		elseif isScript then
 			return fn(ENV_SENTINEL)
 		elseif native then
@@ -1346,7 +1419,7 @@ end
 local function setfenvStandIn(native)
 	return function(target, env)
 		if type(env) ~= "table" then
-			error("bad argument #2 to 'setfenv' (table expected, got " .. type(env) .. ")", 2)
+			error("invalid argument #2 to 'setfenv' (table expected, got " .. typeof(env) .. ")", 2)
 		end
 		if type(target) == "function" then
 			if isScriptFunction(target) then
@@ -1366,7 +1439,7 @@ local function setfenvStandIn(native)
 		end
 		local fn, isScript = functionAtLevel(level)
 		if fn == nil then
-			error("bad argument #1 to 'setfenv' (invalid level)", 2)
+			error("invalid argument #1 to 'setfenv' (invalid level)", 2)
 		elseif isScript then
 			fn(ENV_SENTINEL, env)
 			return fn
@@ -1377,21 +1450,282 @@ local function setfenvStandIn(native)
 	end
 end
 
--- What a script gets when it reads the global `name` ("getfenv" or "setfenv")
--- and the environment holds `value`.
-local function adaptFenv(name, value)
-	if type(value) ~= "function" or info(value, "s") ~= "[C]" or info(value, "n") ~= name then
-		return value -- not the built-in: a stand-in already, or the host's own choice
+--[[
+	error, debug.traceback, debug.info
+	----------------------------------
+	The real ones would describe this module's closures. Scripts get stand-ins
+	that describe the script instead: its own functions, names and lines,
+	with the host's frames below them, as native Luau would show.
+]]
+local INFO_SENTINEL = {}
+local STANDIN_NAMES = setmetatable({}, { __mode = "k" }) -- stand-in -> name of the built-in it replaces
+
+-- Lists the frames above the stand-in that called this, innermost first, up
+-- to `limit` of them. A script function call is one frame, { fn, line };
+-- every other function is { host = true, fn, source, line, name }.
+local function collectFrames(limit)
+	local frames, count = {}, 0
+	local pendingLine = nil -- line of the innermost script closure since the last frame
+	local inRun = false -- between a `run` frame and the entry function it belongs to
+	local unwound = false -- passed finishProtected: the failing frames are gone
+	local i = 3 -- 1 is this function and 2 the stand-in that called it
+	while count < limit do
+		local fn = info(i, "f")
+		if fn == nil then
+			break
+		end
+		local source = info(i, "s")
+		if source == MODULE_SOURCE then
+			local defined = info(fn, "l")
+			if defined == ENTRY_LINE then
+				count += 1
+				frames[count] = { fn = fn, line = pendingLine or (unwound and lastErrorLine) or -1 }
+				pendingLine, inRun, unwound = nil, false, false
+			elseif defined == RUN_LINE then
+				inRun = true
+			elseif defined == FINISH_LINE then
+				unwound = true
+			elseif pendingLine == nil then
+				local site = SITES[fn]
+				if site and site ~= true then
+					pendingLine = siteLine(site)
+				end
+			end
+		elseif not inRun then
+			count += 1
+			frames[count] = { host = true, fn = fn, source = source, line = info(i, "l"), name = info(i, "n") }
+		end
+		i += 1
 	end
-	local cache = standIns[value]
-	if cache == nil then
-		cache = if name == "getfenv" then getfenvStandIn(value) else setfenvStandIn(value)
-		standIns[value] = cache
-	end
-	return cache
+	return frames, count
 end
 
-local FENV_NAMES = { getfenv = true, setfenv = true }
+-- "source:line" of a frame, or nil for a built-in function.
+local function framePosition(frame)
+	if frame.host then
+		if frame.source == "[C]" then
+			return nil
+		end
+		return frame.source .. ":" .. frame.line
+	end
+	local _, _, _, _, source = frame.fn(INFO_SENTINEL)
+	return if frame.line > 0 then source .. ":" .. frame.line else source
+end
+
+local function wholeLevel(level)
+	level = tonumber(level)
+	if level == nil or level ~= level then
+		return nil
+	end
+	return level - level % 1
+end
+
+local function errorStandIn(native)
+	return function(message, level)
+		level = if level == nil then 1 else wholeLevel(level)
+		local kind = type(message)
+		if level and level > 0 and (kind == "string" or kind == "number") then
+			local frames = collectFrames(level)
+			local frame = frames[level]
+			local position = frame and framePosition(frame)
+			if position then
+				message = position .. ": " .. message
+			end
+			local first = frames[1]
+			if first and not first.host then
+				lastErrorLine = first.line
+			end
+		end
+		native(message, 0)
+	end
+end
+
+local function tracebackStandIn(native)
+	return function(message, level, ...)
+		if type(message) == "thread" then
+			return native(message, level, ...)
+		elseif type(message) == "number" then
+			message = tostring(message)
+		elseif message ~= nil and type(message) ~= "string" then
+			error("invalid argument #1 to 'traceback' (string expected, got " .. typeof(message) .. ")", 2)
+		end
+		level = if level == nil then 1 else wholeLevel(level)
+		if level == nil or level < 0 then
+			error("invalid argument #2 to 'traceback' (number expected)", 2)
+		end
+		local frames, count = collectFrames(math.huge)
+		local lines, n = {}, 0
+		if message then
+			n = 1
+			lines[1] = message
+		end
+		for i = math.max(level, 1), count do
+			local frame = frames[i]
+			local position = framePosition(frame)
+			if position then
+				local name = if frame.host then frame.name else (frame.fn(INFO_SENTINEL))
+				n += 1
+				lines[n] = if name ~= "" then position .. " function " .. name else position
+			end
+		end
+		lines[n + 1] = ""
+		return concat(lines, "\n")
+	end
+end
+
+local function infoStandIn(native)
+	local self
+	local function describe(options, source, line, name, arity, isVararg, fn)
+		local results, n = {}, 0
+		local seen = {}
+		for i = 1, #options do
+			local option = sub(options, i, i)
+			if seen[option] then
+				error("invalid argument #2 to 'info' (duplicate option)", 3)
+			end
+			seen[option] = true
+			n += 1
+			if option == "s" then
+				results[n] = source
+			elseif option == "l" then
+				results[n] = line
+			elseif option == "n" then
+				results[n] = name
+			elseif option == "f" then
+				results[n] = fn
+			elseif option == "a" then
+				results[n] = arity
+				n += 1
+				results[n] = isVararg
+			else
+				error("invalid argument #2 to 'info' (invalid option)", 3)
+			end
+		end
+		return unpack(results, 1, n)
+	end
+
+	self = function(target, options, ...)
+		if type(target) == "thread" then
+			return native(target, options, ...)
+		elseif type(options) ~= "string" then
+			if type(target) ~= "function" and type(target) ~= "number" then
+				error("invalid argument #1 to 'info' (function or level expected)", 2)
+			end
+			error("missing argument #2 to 'info' (string expected)", 2)
+		end
+		if type(target) == "function" then
+			if isScriptFunction(target) then
+				local name, line, arity, isVararg, source = target(INFO_SENTINEL)
+				return describe(options, source, line, name, arity, isVararg, target)
+			end
+			local standInFor = STANDIN_NAMES[target]
+			if standInFor then
+				return describe(options, "[C]", -1, standInFor, 0, true, target)
+			end
+			return native(target, options)
+		elseif type(target) ~= "number" then
+			error("invalid argument #1 to 'info' (function or level expected)", 2)
+		elseif target < 0 then
+			error("invalid argument #1 to 'info' (level can't be negative)", 2)
+		end
+		local level = wholeLevel(target)
+		if level == nil then
+			return
+		elseif level == 0 then
+			return describe(options, "[C]", -1, "info", 0, true, self)
+		end
+		local frames, count = collectFrames(level)
+		if count < level then
+			return
+		end
+		local frame = frames[level]
+		if frame.host then
+			local arity, isVararg = info(frame.fn, "a")
+			return describe(options, frame.source, frame.line, frame.name, arity, isVararg, frame.fn)
+		end
+		local name, _, arity, isVararg, source = frame.fn(INFO_SENTINEL)
+		return describe(options, source, frame.line, name, arity, isVararg, frame.fn)
+	end
+	return self
+end
+
+local function isBuiltin(value, name)
+	return type(value) == "function" and info(value, "s") == "[C]" and info(value, "n") == name
+end
+
+local STANDIN_MAKERS = {
+	getfenv = getfenvStandIn,
+	setfenv = setfenvStandIn,
+	error = errorStandIn,
+	traceback = tracebackStandIn,
+	info = infoStandIn,
+}
+
+local function standInFor(name, builtin)
+	local standIn = standIns[builtin]
+	if standIn == nil then
+		standIn = STANDIN_MAKERS[name](builtin)
+		standIns[builtin] = standIn
+		STANDIN_NAMES[standIn] = name
+	end
+	return standIn
+end
+
+-- What a script gets when it reads the global `name` ("getfenv", "setfenv",
+-- "error" or "debug") and the environment holds `value`.
+local function adaptFenv(name, value)
+	local known = standIns[value]
+	if known ~= nil then
+		return known
+	elseif name == "debug" then
+		if type(value) ~= "table" then
+			return value
+		end
+		local traceback, getInfo = rawget(value, "traceback"), rawget(value, "info")
+		local swapTraceback, swapInfo = isBuiltin(traceback, "traceback"), isBuiltin(getInfo, "info")
+		if not swapTraceback and not swapInfo then
+			return value -- the host's own choice, or stand-ins already
+		end
+		local copy = {}
+		for key, field in value do
+			copy[key] = field
+		end
+		if swapTraceback then
+			copy.traceback = standInFor("traceback", traceback)
+		end
+		if swapInfo then
+			copy.info = standInFor("info", getInfo)
+		end
+		standIns[value] = copy
+		return copy
+	elseif not isBuiltin(value, name) then
+		return value -- not the built-in: a stand-in already, or the host's own choice
+	end
+	return standInFor(name, value)
+end
+
+local FENV_NAMES = { getfenv = true, setfenv = true, error = true, debug = true }
+
+-- Scripts do not only name getfenv, setfenv, error and debug: interpreters
+-- written in Luau often fetch them out of the environment table
+-- (`_G.getfenv`, or by walking the table). So when an environment table
+-- itself holds the built-ins, they are swapped for the stand-ins there. A table that reaches them through
+-- __index, or a frozen one, is left as it is.
+local function adoptEnvironment(env)
+	if type(env) ~= "table" or table.isfrozen(env) then
+		return env
+	end
+	for name in FENV_NAMES do
+		local value = rawget(env, name)
+		if value ~= nil then
+			local standIn = adaptFenv(name, value)
+			if standIn ~= value then
+				rawset(env, name, standIn)
+			end
+		end
+	end
+	return env
+end
 
 local ARITHMETIC = {
 	["+"] = function(a, b) return a + b end,
@@ -1788,6 +2122,90 @@ local function newCompiler(chunkName)
 		if node.k == "Method" then
 			local name = node.name
 			local objSlot = localSlot(node.obj)
+			-- Luau evaluates the arguments before it looks the method up, so
+			-- `missing:method(f())` calls f and then fails. When an argument can
+			-- do something, the lookup has to wait for it.
+			if n >= 1 and n <= 3 and not allSimple(argNodes) then
+				local spread = isMultiValue(argNodes[n])
+				if objSlot then
+					if spread then
+						if n == 1 then
+							return function(r)
+								return invoke(r[objSlot], name, a1(r))
+							end
+						elseif n == 2 then
+							return function(r)
+								return invoke(r[objSlot], name, a1(r), a2(r))
+							end
+						elseif n == 3 then
+							return function(r)
+								return invoke(r[objSlot], name, a1(r), a2(r), a3(r))
+							end
+						end
+					end
+					if n == 1 then
+						return function(r)
+							local o = r[objSlot]
+							local v1 = a1(r)
+							return o[name](o, v1)
+						end
+					elseif n == 2 then
+						return function(r)
+							local o = r[objSlot]
+							local v1 = a1(r)
+							local v2 = a2(r)
+							return o[name](o, v1, v2)
+						end
+					elseif n == 3 then
+						return function(r)
+							local o = r[objSlot]
+							local v1 = a1(r)
+							local v2 = a2(r)
+							local v3 = a3(r)
+							return o[name](o, v1, v2, v3)
+						end
+					end
+				else
+					local obj = compileExpr(node.obj)
+					if spread then
+						if n == 1 then
+							return function(r)
+								return invoke(obj(r), name, a1(r))
+							end
+						elseif n == 2 then
+							return function(r)
+								return invoke(obj(r), name, a1(r), a2(r))
+							end
+						elseif n == 3 then
+							return function(r)
+								return invoke(obj(r), name, a1(r), a2(r), a3(r))
+							end
+						end
+					end
+					if n == 1 then
+						return function(r)
+							local o = obj(r)
+							local v1 = a1(r)
+							return o[name](o, v1)
+						end
+					elseif n == 2 then
+						return function(r)
+							local o = obj(r)
+							local v1 = a1(r)
+							local v2 = a2(r)
+							return o[name](o, v1, v2)
+						end
+					elseif n == 3 then
+						return function(r)
+							local o = obj(r)
+							local v1 = a1(r)
+							local v2 = a2(r)
+							local v3 = a3(r)
+							return o[name](o, v1, v2, v3)
+						end
+					end
+				end
+			end
 			if objSlot and n <= 3 then
 				if n == 0 then
 					return function(r)
@@ -1833,11 +2251,16 @@ local function newCompiler(chunkName)
 				end
 			end
 			if objSlot and n <= 12 then
-				local slots = {}
+				local slots, allLocals = {}, true
 				for i, arg in argNodes do
-					slots[i] = localSlot(arg)
+					local slot = localSlot(arg)
+					if not slot then
+						allLocals = false
+						break
+					end
+					slots[i] = slot
 				end
-				if #slots == n then
+				if allLocals then
 					local s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12 = unpack(slots, 1, 12)
 					if n == 4 then
 						return function(r)
@@ -1890,16 +2313,14 @@ local function newCompiler(chunkName)
 			if objSlot then
 				return function(r)
 					local o = r[objSlot]
-					local f = o[name]
 					local values, count = collect(r)
-					return f(o, unpack(values, 1, count))
+					return o[name](o, unpack(values, 1, count))
 				end
 			end
 			return function(r)
 				local o = obj(r)
-				local f = o[name]
 				local values, count = collect(r)
-				return f(o, unpack(values, 1, count))
+				return o[name](o, unpack(values, 1, count))
 			end
 		end
 
@@ -2274,13 +2695,35 @@ local function newCompiler(chunkName)
 		end
 		local lastSpreads = not items[count].key and isMultiValue(items[count].value)
 
-		-- { x = ..., y = ... }: clone a table that already has every key, so
-		-- the hash part is allocated once at the right size.
-		if allConstKeys and clone then
-			local template = {}
-			for i = 1, count do
-				template[constKeys[i]] = true
+		-- Tables with keys start as a copy of an empty table that already has
+		-- room for every item, as Luau's own constructor does. Besides saving
+		-- the regrowing, that makes `pairs` and `next` visit the keys in the
+		-- order they do in native Luau, which some scripts rely on.
+		local template = nil
+		if not allPositional and clone and clear then
+			local arrayCount, hashCount, sequence = 0, 0, 0
+			for i, item in items do
+				if not item.key then
+					arrayCount += 1
+				else
+					hashCount += 1
+					if constKeys[i] == sequence + 1 then
+						sequence += 1 -- { [1] = a, [2] = b } goes to the array part
+					end
+				end
 			end
+			if lastSpreads then
+				arrayCount -= 1
+			end
+			if arrayCount == 0 and sequence > 0 then
+				arrayCount, hashCount = sequence, hashCount - sequence
+			end
+			if hashCount <= 4096 then
+				template = sizedTable(arrayCount, hashCount)
+			end
+		end
+
+		if allConstKeys and template then
 			return function(r)
 				local t = clone(template)
 				for i = 1, count do
@@ -2301,7 +2744,7 @@ local function newCompiler(chunkName)
 		end
 
 		return function(r)
-			local t = {}
+			local t = if template then clone(template) else {}
 			local index = 0
 			for i = 1, count do
 				local constKey, key = constKeys[i], keys[i]
@@ -2798,16 +3241,17 @@ local function newCompiler(chunkName)
 		local slot, captured = node.var.slot, node.var.captured
 
 		local function bounds(r)
-			local a, b, c = tonumber(start(r)), tonumber(limit(r)), 1
+			local a0, b0, c0 = start(r), limit(r), 1
 			if step then
-				c = tonumber(step(r))
+				c0 = step(r)
 			end
+			local a, b, c = tonumber(a0), tonumber(b0), tonumber(c0)
 			if not a then
-				error("invalid 'for' initial value (number expected)", 0)
+				error("invalid 'for' initial value (number expected, got " .. typeof(a0) .. ")")
 			elseif not b then
-				error("invalid 'for' limit (number expected)", 0)
+				error("invalid 'for' limit (number expected, got " .. typeof(b0) .. ")")
 			elseif not c then
-				error("invalid 'for' step (number expected)", 0)
+				error("invalid 'for' step (number expected, got " .. typeof(c0) .. ")")
 			end
 			return a, b, c
 		end
@@ -3164,7 +3608,12 @@ local function newCompiler(chunkName)
 				elseif #args == 2 then
 					a1, a2 = compileExpr(args[1]), compileMulti(args[2])
 				end
-				if callNode.k == "Method" then
+				if callNode.k == "Method" and not allSimple(args) then
+					local call = compileExpr(callNode)
+					return function(r)
+						call(r)
+					end
+				elseif callNode.k == "Method" then
 					local obj, name = compileExpr(callNode.obj), callNode.name
 					if #args == 0 then
 						return mark(function(r)
@@ -3597,6 +4046,9 @@ local function newCompiler(chunkName)
 		envIndex = parentEnvIndex
 		local paramCount = #proto.params
 		local isVararg = proto.isVararg
+		-- What debug.info reports: `function a.b:c()` is named "c", the main chunk "".
+		local shortName = if proto.name == nil or proto.name == "main chunk" then "" else match(proto.name, "[^.:]*$")
+		local definedLine = if proto.line and proto.line > 0 then proto.line else 1
 
 		local capturedParams = {}
 		for _, var in proto.params do
@@ -3692,10 +4144,13 @@ local function newCompiler(chunkName)
 					end
 					return
 				end
+				if (...) == INFO_SENTINEL then -- debug.info / debug.traceback asking about this function
+					return shortName, definedLine, paramCount, isVararg, chunkName
+				end
 				if (...) == ENV_SENTINEL then -- getfenv/setfenv on this function
 					local _, newEnv = ...
 					if newEnv ~= nil then
-						upvalues[myEnvIndex] = newEnv
+						upvalues[myEnvIndex] = adoptEnvironment(newEnv)
 					end
 					return upvalues[myEnvIndex]
 				end
@@ -3762,18 +4217,36 @@ end
 -- 5. Public API
 --------------------------------------------------------------------------------
 
+-- The name error messages use for a chunk, built the way Luau builds it:
+-- "=name" and "@name" give `name`, anything else gives `[string "name"]`
+-- (first line only, shortened if long). Scripts that read their own error
+-- messages rely on this shape.
+local function chunkId(name: string): string
+	local first = string.sub(name, 1, 1)
+	if first == "=" or first == "@" then
+		return string.sub(name, 2)
+	end
+	local line = string.match(name, "^[^\r\n]*")
+	if #line > 241 then
+		line = string.sub(line, 1, 241)
+	end
+	return '[string "' .. line .. (if #line < #name then '..."]' else '"]')
+end
+
 --[[
 	Lumen.compile(source, chunkName?) -> proto | nil, errorMessage
 
 	Parses `source` and returns a reusable "proto". Nothing runs yet.
 	On a syntax error it returns nil and a message such as
-	"MyScript:3: 'end' expected (to close 'if' at line 1) near '<eof>'".
+	`[string "MyScript"]:3: 'end' expected (to close 'if' at line 1) near '<eof>'`.
+	`chunkName` works as it does for loadstring: it defaults to the source,
+	and "=MyScript" gives the bare name, `MyScript:3: ...`.
 ]]
 function Lumen.compile(source: string, chunkName: string?)
 	if type(source) ~= "string" then
 		return nil, "source must be a string, got " .. type(source)
 	end
-	local ok, result = pcall(parse, source, chunkName or "Lumen")
+	local ok, result = pcall(parse, source, chunkId(chunkName or source))
 	if ok then
 		return result
 	end
@@ -3790,7 +4263,7 @@ function Lumen.load(proto, env: { [any]: any }?)
 	local compileFunction = newCompiler(proto.source or "Lumen")
 	local make = compileFunction(proto)
 	-- The main chunk inherits `env` from this root "parent frame".
-	return make({ { env or newDefaultEnvironment() } })
+	return make({ { adoptEnvironment(env or newDefaultEnvironment()) } })
 end
 
 --[[

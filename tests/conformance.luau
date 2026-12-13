@@ -275,10 +275,20 @@ for _, build in builds do
 			results[#results + 1] = ok1 and fn1 == nil and string.find(tostring(err1), "unknown operator", 1, true) ~= nil
 			results[#results + 1] = ok2 and fn2 == nil and type(err2) == "string"
 		end
+		-- break and continue moved out of their loop, to the function's top level.
+		for _, statement in { "break", "continue" } do
+			local outside = build.module.compile("for i = 1, 2 do " .. statement .. " end", "Bad")
+			outside.body = outside.body[1].body
+			local fn, err = build.module.load(build.module.toBytecode(outside))
+			results[#results + 1] = fn == nil and string.find(tostring(err), statement .. " outside a loop", 1, true) ~= nil
+		end
+		-- ...but kept inside a loop, even in a function nested in one, they load.
+		local nested = build.module.toBytecode("while true do local f = function() for i = 1, 2 do continue end end break end return 1")
+		results[#results + 1] = build.module.load(nested) ~= nil
 		build.loadErrors = proto ~= nil and not table.find(results, false)
 		if not build.loadErrors then
 			anyFailed = true
-			print(("FAIL load errors (%s): an unusable proto or bytecode raised an error or was accepted"):format(build.name))
+			print(("FAIL load errors (%s): an unusable proto or bytecode raised an error or was accepted, or usable bytecode was refused"):format(build.name))
 		end
 	end
 end

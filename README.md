@@ -115,17 +115,18 @@ Running a script just calls those closures.
 <!-- benchmark:start -->
 |  | Native | **Lumen** | **LumenLite** | Adonis (Yueliang + FiOne) | LuauVM | vLuau |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Compile a 1,050-line script | 3.6 | 19 (13 from bytecode) | 20 | 58 | 1,327 | 887 |
-| Closures and method calls | 18 | 185 | 185 | 1,053 | 1,369 | 1,230 |
-| Recursive fib(24) | 4.7 | 63 | 60 | 339 | 465 | 412 |
-| Tight arithmetic loop | 37 | 234 | 236 | 1,204 | 2,219 | 2,226 |
-| Strings | 24 | 62 | 62 | 218 | 402 | 397 |
-| Tables | 22 | 149 | 152 | 565 | 850 | 842 |
-| Module-level table used in a function | 8.7 | 140 | 144 | 978 | 1,367 | 1,246 |
-| Large code: compile `Lumen.luau` (5,406 lines of modern Luau) | 12 | 45 | 44 | can't parse | 3,439 | 2,501 |
-| Large code: that `Lumen.luau` compiling the 1,050-line script | 16 | 176 | 184 | – | 690 | failed |
-| Large code: that `Lumen.luau` running fib(18) | 3.0 | 44 | 46 | – | 218 | failed |
-| Cost to `require` the module (time, memory allocated) | – | 14 ms, ~977 KB | 12 ms, ~486 KB | 17 ms, ~-145 KB | 318 ms, ~25 MB | 330 ms, ~30 MB |
+| Compile a 1,050-line script | 3.7 | 20 (14 from bytecode) | 19 | 61 | 1,361 | 864 |
+| Closures and method calls | 19 | 200 | 204 | 1,085 | 1,396 | 1,216 |
+| Recursive fib(24) | 4.8 | 58 | 66 | 356 | 486 | 414 |
+| Caught errors | 194 | 469 | 468 | 2,514 | 2,627 | 453 |
+| Tight arithmetic loop | 37 | 248 | 250 | 1,261 | 2,226 | 2,166 |
+| Strings | 26 | 65 | 65 | 228 | 391 | 392 |
+| Tables | 22 | 161 | 157 | 584 | 850 | 842 |
+| Module-level table used in a function | 9.1 | 147 | 145 | 996 | 1,365 | 1,241 |
+| Large code: compile `Lumen.luau` (5,423 lines of modern Luau) | 13 | 47 | 47 | can't parse | 3,437 | 2,340 |
+| Large code: that `Lumen.luau` compiling the 1,050-line script | 17 | 182 | 181 | – | 680 | failed |
+| Large code: that `Lumen.luau` running fib(18) | 3.2 | 48 | 47 | – | 218 | failed |
+| Cost to `require` the module (time, memory allocated) | – | 14 ms, ~979 KB | 12 ms, ~485 KB | 17 ms, ~-145 KB | 322 ms, ~25 MB | 339 ms, ~30 MB |
 | Tests passed (out of 103) | – | 103 | 103 | 75 | 89 | 90 |
 | Deepest recursion | 19,994 | 9,991 | 9,991 | 6,662 | 6,663 | 19,993 |
 
@@ -222,6 +223,10 @@ GitHub Actions: run it locally.
 - On a coroutine that died from an error, `debug.info(co, level, "f")`
   returns nil once nothing else holds that function; native Luau keeps it
   for as long as the coroutine exists. Names, sources and lines are kept.
+- Code that native Luau accepts can still be too deeply nested for Lumen to
+  load, such as ten nested `(function() ... end)` each followed by hundreds
+  of calls `()()...`: building it runs out of Luau stack, and Lumen returns
+  nil and "stack overflow".
 - Native Luau also refuses a function that needs more than 255 registers,
   which very deeply nested calls, tables or interpolated strings can reach
   (about 125 levels of `f(1, f(1, ...))`). Lumen has no registers and

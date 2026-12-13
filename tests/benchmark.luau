@@ -181,6 +181,16 @@ local WORKLOADS = {
 		local function fib(n) if n < 2 then return n end return fib(n - 1) + fib(n - 2) end
 		return fib(24)
 	]] },
+	{ "Caught errors", [[
+		local function nearby() error("x") end
+		local function deep(n) if n == 0 then local t = nil return t.x end return deep(n - 1) + 1 end
+		local caught = 0
+		for i = 1, 5000 do
+			if not pcall(nearby) then caught = caught + 1 end
+			if not pcall(deep, 20) then caught = caught + 1 end
+		end
+		return caught
+	]] },
 	{ "Tight arithmetic loop", [[
 		local s = 0
 		for i = 1, 2000000 do s = s + i % 7 * 2 end

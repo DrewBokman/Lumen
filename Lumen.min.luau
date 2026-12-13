@@ -4191,6 +4191,7 @@ local NODE_KINDS={
 {"Continue","line:line"},
 }
 local KIND_NUMBER,KIND_INFO={},{}
+local LOOP_KINDS={While=true,Repeat=true,NumericFor=true,GenericFor=true}
 local OPERATORS={Binary=BINARY_PRIORITY,Unary={["not"]=true,["-"]=true,["#"]=true},CompoundAssign={}}
 for _,op in COMPOUND_OPS do
 OPERATORS.CompoundAssign[op]=true
@@ -4527,6 +4528,7 @@ return items
 end
 fail("unknown field type "..fieldType)
 end
+local inLoop=false
 readNode=function(required)
 local number=uint()
 if number==0 then
@@ -4540,9 +4542,20 @@ if not info then
 fail("unknown node kind "..number)
 end
 local node={k=info.kind}
+local kind=info.kind
+if(kind=="Break"or kind=="Continue")and not inLoop then
+fail(string.lower(kind).." outside a loop")
+end
+local outerInLoop=inLoop
+if LOOP_KINDS[kind]then
+inLoop=true
+elseif kind=="Function"then
+inLoop=false
+end
 for _,field in info.fields do
 node[field.name]=readField(field.type)
 end
+inLoop=outerInLoop
 local known=OPERATORS[node.k]
 if known and not known[node.op]then
 fail("unknown operator "..tostring(node.op))

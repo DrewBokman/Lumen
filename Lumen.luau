@@ -4820,6 +4820,9 @@ local NODE_KINDS = {
 -- Lookups built from NODE_KINDS: kind name -> number, number -> fields.
 local KIND_NUMBER, KIND_INFO = {}, {}
 
+-- Nodes whose body may hold break and continue.
+local LOOP_KINDS = { While = true, Repeat = true, NumericFor = true, GenericFor = true }
+
 -- The operators each kind of node may hold; the decoder refuses others.
 local OPERATORS = { Binary = BINARY_PRIORITY, Unary = { ["not"] = true, ["-"] = true, ["#"] = true }, CompoundAssign = {} }
 for _, op in COMPOUND_OPS do
@@ -5185,6 +5188,7 @@ local function decode(data: string)
 		fail("unknown field type " .. fieldType)
 	end
 
+	local inLoop = false
 	readNode = function(required)
 		local number = uint()
 		if number == 0 then
@@ -5198,9 +5202,22 @@ local function decode(data: string)
 			fail("unknown node kind " .. number)
 		end
 		local node = { k = info.kind }
+		local kind = info.kind
+		if (kind == "Break" or kind == "Continue") and not inLoop then
+			fail(string.lower(kind) .. " outside a loop")
+		end
+		-- A loop's body may hold break and continue; a function's body only
+		-- inside a loop of its own.
+		local outerInLoop = inLoop
+		if LOOP_KINDS[kind] then
+			inLoop = true
+		elseif kind == "Function" then
+			inLoop = false
+		end
 		for _, field in info.fields do
 			node[field.name] = readField(field.type)
 		end
+		inLoop = outerInLoop
 		local known = OPERATORS[node.k]
 		if known and not known[node.op] then
 			fail("unknown operator " .. tostring(node.op))

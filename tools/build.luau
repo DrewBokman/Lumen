@@ -1,10 +1,16 @@
--- Writes Lumen.min.luau and LumenLite.min.luau: the same code with comments,
--- indentation and optional spaces removed. Names and line breaks are kept,
--- so the files stay readable enough to debug and errors still point at
--- sensible lines.
+-- Makes every generated file from Lumen.luau, the only file to edit by hand:
+--   LumenLite.luau      Lumen.luau without the bytecode encoder and decoder
+--   Lumen.min.luau      both, minified: comments, indentation and optional
+--   LumenLite.min.luau  spaces removed. Names and line breaks are kept, so
+--                       errors still point at sensible lines.
 --
 -- Run from the repository root with Lune (https://github.com/lune-org/lune):
---   lune run tools/minify
+--   lune run tools/build
+--
+-- In Lumen.luau, lines between `--#if FULL` and `--#end` are left out of
+-- LumenLite.luau, and LITE_TEXT below rewrites the documentation that
+-- mentions bytecode. Each of those must match exactly, or the build stops,
+-- so the two files cannot drift apart silently.
 
 local fs = require("@lune/fs")
 
@@ -191,9 +197,92 @@ local function minify(source: string, title: string)
 	return result
 end
 
-for _, name in { "Lumen", "LumenLite" } do
-	local source = fs.readFile(name .. ".luau")
+-- Documentation in Lumen.luau and its LumenLite.luau version.
+local LITE_TEXT = {
+	{
+		"\tLumen\n\t=====\n",
+		"\tLumen Lite\n\t==========\n\tThe same compiler as Lumen.luau, without the bytecode encoder and decoder.\n\tUse it when you never save or send bytecode.\n\n",
+	},
+	{
+		"\t  3. Bytecode  syntax tree <-> a compact binary string (optional). Save it,\n"
+			.. "\t                               or send it to a client, and load it later\n"
+			.. "\t                               without parsing the source again.\n"
+			.. "\t  4. Compiler  syntax tree  -> a tree of plain Luau closures.\n",
+		"\t  3. Compiler  syntax tree  -> a tree of plain Luau closures.\n",
+	},
+	{
+		"\n\t  -- Bytecode: compile on the server, run on a client.\n"
+			.. "\t  local bytecode = Lumen.toBytecode(source, \"ClientCode\")  -- server\n"
+			.. "\t  remote:FireClient(player, bytecode)\n"
+			.. "\t  local fn, err = Lumen(bytecode, env)                     -- client\n"
+			.. "\n"
+			.. "\t  -- Or explicitly:\n"
+			.. "\t  local proto, err = Lumen.fromBytecode(bytecode)\n",
+		"",
+	},
+	{ "-- 6. Public API", "-- 5. Public API" },
+	{
+		"\tLumen.load(protoOrBytecode, env?) -> function | nil, errorMessage\n\n\tTurns a proto or a bytecode string into a function you can call.\n",
+		"\tLumen.load(proto, env?) -> function\n\n\tTurns a proto from Lumen.compile into a function you can call.\n",
+	},
+	{ "function Lumen.load(protoOrBytecode, env", "function Lumen.load(proto, env" },
+	{
+		"\tLumen(sourceOrBytecode, env?, chunkName?) -> function | nil, errorMessage\n\n"
+			.. "\tCompiles and loads in one step, like the built-in loadstring. Bytecode\n"
+			.. "\tstrings from Lumen.toBytecode are recognised and loaded directly.\n",
+		"\tLumen(source, env?, chunkName?) -> function | nil, errorMessage\n\n"
+			.. "\tCompiles and loads in one step, like the built-in loadstring.\n",
+	},
+	{ "\tLumen.run(sourceOrBytecode, env?, ...)", "\tLumen.run(source, env?, ...)" },
+}
+
+local function makeLite(source: string): string
+	-- Drop the bytecode-only lines.
+	local kept, skipping = {}, false
+	local lineNumber = 0
+	for line in string.gmatch(source, "([^\n]*)\n") do
+		lineNumber += 1
+		local marker = string.match(line, "^%s*%-%-#(%a+)")
+		if marker == "if" then
+			assert(not skipping, `nested --#if FULL at line {lineNumber}`)
+			assert(string.find(line, "^%s*%-%-#if FULL"), `unknown condition at line {lineNumber}`)
+			skipping = true
+		elseif marker == "end" then
+			assert(skipping, `--#end without --#if FULL at line {lineNumber}`)
+			skipping = false
+		elseif marker ~= nil then
+			error(`unknown marker --#{marker} at line {lineNumber}`)
+		elseif not skipping then
+			table.insert(kept, line)
+		end
+	end
+	assert(not skipping, "--#if FULL without --#end")
+	local lite = table.concat(kept, "\n") .. "\n"
+
+	-- Rewrite the documentation.
+	for _, pair in LITE_TEXT do
+		local from, to = pair[1], pair[2]
+		local first = string.find(lite, from, 1, true)
+		assert(first, "LumenLite text not found in Lumen.luau: " .. string.sub(from, 1, 60))
+		assert(not string.find(lite, from, first + 1, true), "LumenLite text found twice: " .. string.sub(from, 1, 60))
+		lite = string.sub(lite, 1, first - 1) .. to .. string.sub(lite, first + #from)
+	end
+
+	-- Nothing about bytecode may be left.
+	for _, word in { "Bytecode", "isBytecode", "encode(", "decode(" } do
+		assert(not string.find(lite, word, 1, true), "LumenLite.luau still mentions " .. word)
+	end
+	return lite
+end
+
+local full = fs.readFile("Lumen.luau")
+local lite = makeLite(full)
+fs.writeFile("LumenLite.luau", lite)
+print(("%-10s %7d lines (%d fewer than Lumen.luau)"):format("LumenLite", select(2, string.gsub(lite, "\n", "")), select(2, string.gsub(full, "\n", "")) - select(2, string.gsub(lite, "\n", ""))))
+
+for _, file in { { "Lumen", full }, { "LumenLite", lite } } do
+	local name, source = file[1], file[2]
 	local result = minify(source, name)
 	fs.writeFile(name .. ".min.luau", result)
-	print(("%-10s %7d -> %7d bytes (%d%%)"):format(name, #source, #result, math.floor(#result / #source * 100 + 0.5)))
+	print(("%-10s %7d -> %7d bytes minified (%d%%)"):format(name, #source, #result, math.floor(#result / #source * 100 + 0.5)))
 end

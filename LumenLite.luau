@@ -29,8 +29,8 @@
 	  3. Compiler  syntax tree  -> a tree of plain Luau closures.
 
 	Running the script just calls those closures. Unlike FiOne, there is no
-	bytecode loop that decodes every instruction at run time. That is where
-	most of the speed comes from.
+	loop that decodes every instruction at run time. That is where most of
+	the speed comes from.
 
 	Usage
 	-----
@@ -53,7 +53,9 @@
 	If you pass no environment, the script gets a fresh table whose missing
 	keys fall back to the standard library and the Roblox globals (game,
 	workspace, Instance, task, ...). Globals the script sets stay in its own
-	table and never leak into yours.
+	table and never leak into yours or another script's: the shared fallback
+	table is frozen and the metatable is locked. `_G` and `shared` are the
+	host's, shared on purpose as in Roblox.
 
 	Limits
 	------
@@ -1868,6 +1870,9 @@ local function adaptFenv(name, value)
 		if swapInfo then
 			copy.info = standInFor("info", getInfo)
 		end
+		-- Every script reading this `debug` gets this copy: frozen, so one
+		-- script cannot change it for the others.
+		table.freeze(copy)
 		standIns[value] = copy
 		return copy
 	elseif not isBuiltin(value, name) then
@@ -4513,9 +4518,13 @@ local DEFAULT_GLOBALS = {
 	getfenv = getfenvStandIn(nil),
 	setfenv = setfenvStandIn(nil),
 }
+-- Every script loaded without an environment reads through this one table,
+-- so it is frozen and hidden: otherwise one script could replace `print`
+-- (or the stand-ins) for every script loaded after it.
+table.freeze(DEFAULT_GLOBALS)
 
 local function newDefaultEnvironment()
-	return setmetatable({}, { __index = DEFAULT_GLOBALS })
+	return setmetatable({}, { __index = DEFAULT_GLOBALS, __metatable = "The metatable is locked" })
 end
 
 --------------------------------------------------------------------------------

@@ -56,17 +56,17 @@ local function run(fn)
 end
 
 local builds = {
-	{ name = "Lumen", mode = "source", load = function(src) return Lumen(src, env(), "Case") end },
+	{ name = "Lumen", mode = "source", module = Lumen, load = function(src) return Lumen(src, env(), "Case") end },
 	{ name = "Lumen", mode = "bytecode", load = function(src) return Lumen(assert(Lumen.toBytecode(src, "Case")), env()) end },
-	{ name = "LumenLite", mode = "source", load = function(src) return LumenLite(src, env(), "Case") end },
+	{ name = "LumenLite", mode = "source", module = LumenLite, load = function(src) return LumenLite(src, env(), "Case") end },
 }
 
--- The minified files (made by `lune run tools/minify`) are tested too.
+-- The minified files (made by `lune run tools/build`) are tested too.
 for _, name in { "Lumen", "LumenLite" } do
 	local file = name .. ".min.luau"
 	if fs.isFile(file) then
 		local module = luau.load(luau.compile(fs.readFile(file), { optimizationLevel = 2 }), { debugName = name .. ".min" })()
-		table.insert(builds, { name = name .. ".min", mode = "source", load = function(src) return module(src, env(), "Case") end })
+		table.insert(builds, { name = name .. ".min", mode = "source", module = module, load = function(src) return module(src, env(), "Case") end })
 	end
 end
 
@@ -89,10 +89,46 @@ for index, src in CASES do
 	end
 end
 
+-- Scripts loaded without an environment share the default built-ins: one
+-- must not be able to change what the next one sees.
+local TAMPER = [[
+	leaked = true
+	local blocked = {}
+	local function try(f) blocked[#blocked + 1] = not pcall(f) end
+	try(function() getmetatable(getfenv()).__index.print = 1 end)
+	try(function() setmetatable(getfenv(), { __index = { print = 1 } }) end)
+	try(function() debug.info = 1 end)
+	try(function() debug.traceback = 1 end)
+	try(function() getfenv(print).print = 1 end)
+	print = 1 -- only this script's own table
+	for _, ok in blocked do
+		if not ok then
+			return false
+		end
+	end
+	return true
+]]
+local CHECK = [[
+	return type(print) == "function" and type(getfenv) == "function" and type(debug.info) == "function"
+		and type(debug.traceback) == "function" and leaked == nil
+]]
+for _, build in builds do
+	if build.module then
+		local _, blocked = pcall(build.module.run, TAMPER)
+		local _, intact = pcall(build.module.run, CHECK)
+		build.isolated = blocked == true and intact == true
+		if not build.isolated then
+			anyFailed = true
+			print(("FAIL isolation (%s): tampering blocked %s, next script intact %s"):format(build.name, tostring(blocked), tostring(intact)))
+		end
+	end
+end
+
 print(("%-14s %-9s %s"):format("build", "from", "result"))
 for _, build in builds do
 	local failedList = if #build.failed > 0 then "  failed: " .. table.concat(build.failed, ", ") else ""
-	print(("%-14s %-9s %d/%d passed%s"):format(build.name, build.mode, build.passed, #CASES, failedList))
+	local isolation = if build.module == nil then "" elseif build.isolated then ", scripts isolated" else ", NOT isolated"
+	print(("%-14s %-9s %d/%d passed%s%s"):format(build.name, build.mode, build.passed, #CASES, isolation, failedList))
 end
 if anyFailed then
 	process.exit(1)

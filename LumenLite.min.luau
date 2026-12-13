@@ -1553,6 +1553,7 @@ end
 if swapInfo then
 copy.info=standInFor("info",getInfo)
 end
+table.freeze(copy)
 standIns[value]=copy
 return copy
 elseif not isBuiltin(value,name)then
@@ -3973,8 +3974,9 @@ SecurityCapabilities=SecurityCapabilities,
 getfenv=getfenvStandIn(nil),
 setfenv=setfenvStandIn(nil),
 }
+table.freeze(DEFAULT_GLOBALS)
 local function newDefaultEnvironment()
-return setmetatable({},{__index=DEFAULT_GLOBALS})
+return setmetatable({},{__index=DEFAULT_GLOBALS,__metatable="The metatable is locked"})
 end
 local function chunkId(name:string):string
 local first=string.sub(name,1,1)

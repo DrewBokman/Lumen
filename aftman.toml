@@ -1,0 +1,5 @@
+# Tools this repository uses, pinned so everyone runs the same versions.
+# Works with Aftman and with Rokit (which reads this file too):
+#   aftman install    or    rokit install
+[tools]
+lune = "lune-org/lune@0.11.2"

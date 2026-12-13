@@ -27,7 +27,10 @@ if fn then fn() else warn(err) end
   operator, call or index that failed. That also holds inside the script's
   own `pcall`, in callbacks and for scripts loaded from bytecode.
 - **Sandboxed globals.** Each script gets its own environment; globals it
-  sets never leak into yours.
+  sets never leak into yours or another script's. Without an environment of
+  yours, scripts share a frozen table of built-ins behind a locked
+  metatable, so one script cannot replace `print` for the next. `_G` and
+  `shared` are shared on purpose, as in Roblox.
 - **Real `getfenv`/`setfenv`.** They work on the script's own functions and
   stack levels, per function, as in native Luau. With the default
   environment they cannot reach the host's environments.
@@ -48,13 +51,15 @@ if fn then fn() else warn(err) end
 | File | What it is |
 |---|---|
 | `Lumen.luau` | The full module, with bytecode support. |
-| `LumenLite.luau` | The same compiler without the bytecode encoder and decoder (about 500 lines smaller). Use it when you never save or send bytecode. |
-| `Lumen.min.luau`, `LumenLite.min.luau` | The same two modules minified: no comments or indentation, about a third smaller. Names and line breaks are kept. |
-| `tools/minify.luau` | Makes the minified files (`lune run tools/minify`). |
+| `LumenLite.luau` | The same compiler without the bytecode encoder and decoder (about 500 lines smaller). Use it when you never save or send bytecode. Generated from `Lumen.luau`. |
+| `Lumen.min.luau`, `LumenLite.min.luau` | The same two modules minified: no comments or indentation, about a third smaller. Names and line breaks are kept. Generated. |
+| `tools/build.luau` | Makes `LumenLite.luau` and the minified files from `Lumen.luau` (`lune run tools/build`). |
 | `tests/cases.luau` | The test snippets. |
 | `tests/conformance.luau` | Checks both builds, and the minified files, against native Luau on those snippets. |
 | `tests/benchmark.luau` | Times both builds against native Luau and other loaders, and rewrites the table below. |
 | `tests/fetch-competitors.luau` | Downloads the other loaders for the benchmark into `tests/vendor/` (not committed). |
+| `tests/studio-debug-check.luau` | Paste into the Roblox Studio command bar: compares `debug.traceback`, `debug.info` and `error(message, level)` in Lumen with native Luau. |
+| `aftman.toml` | The Lune version the tools and tests use. |
 
 Put either module in your game as a ModuleScript. Both have the same API,
 except that `toBytecode`, `fromBytecode` and loading bytecode strings exist
@@ -142,18 +147,38 @@ lune run tests/benchmark --native                      # with native code genera
 
 ## Tests
 
+The tools and tests run on [Lune](https://github.com/lune-org/lune), at the
+version pinned in `aftman.toml`. Install it with
+[Aftman](https://github.com/LPGhatguy/aftman) or
+[Rokit](https://github.com/rojo-rbx/rokit), which both read that file:
+
+```sh
+aftman install
+```
+
+Then, from the repository root:
+
 ```sh
 lune run tests/conformance
 ```
 
 ```
 build          from      result
-Lumen          source    101/101 passed
+Lumen          source    101/101 passed, scripts isolated
 Lumen          bytecode  101/101 passed
-LumenLite      source    101/101 passed
-Lumen.min      source    101/101 passed
-LumenLite.min  source    101/101 passed
+LumenLite      source    101/101 passed, scripts isolated
+Lumen.min      source    101/101 passed, scripts isolated
+LumenLite.min  source    101/101 passed, scripts isolated
 ```
+
+"Scripts isolated" means a script loaded without an environment could not
+change what the next one sees.
+
+Only `Lumen.luau` is edited by hand. After changing it, run
+`lune run tools/build` to regenerate `LumenLite.luau` and the minified
+files: lines between `--#if FULL` and `--#end` are left out of LumenLite.
+GitHub Actions runs the tests on every push and pull request, and fails if
+the generated files are out of date.
 
 Lumen is also checked against real obfuscated scripts: 259 samples from
 [terrorlua/obfuscator-samples](https://github.com/terrorlua/obfuscator-samples),

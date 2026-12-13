@@ -61,7 +61,9 @@
 	If you pass no environment, the script gets a fresh table whose missing
 	keys fall back to the standard library and the Roblox globals (game,
 	workspace, Instance, task, ...). Globals the script sets stay in its own
-	table and never leak into yours.
+	table and never leak into yours or another script's: the shared fallback
+	table is frozen and the metatable is locked. `_G` and `shared` are the
+	host's, shared on purpose as in Roblox.
 
 	Limits
 	------
@@ -1876,6 +1878,9 @@ local function adaptFenv(name, value)
 		if swapInfo then
 			copy.info = standInFor("info", getInfo)
 		end
+		-- Every script reading this `debug` gets this copy: frozen, so one
+		-- script cannot change it for the others.
+		table.freeze(copy)
 		standIns[value] = copy
 		return copy
 	elseif not isBuiltin(value, name) then
@@ -4521,11 +4526,16 @@ local DEFAULT_GLOBALS = {
 	getfenv = getfenvStandIn(nil),
 	setfenv = setfenvStandIn(nil),
 }
+-- Every script loaded without an environment reads through this one table,
+-- so it is frozen and hidden: otherwise one script could replace `print`
+-- (or the stand-ins) for every script loaded after it.
+table.freeze(DEFAULT_GLOBALS)
 
 local function newDefaultEnvironment()
-	return setmetatable({}, { __index = DEFAULT_GLOBALS })
+	return setmetatable({}, { __index = DEFAULT_GLOBALS, __metatable = "The metatable is locked" })
 end
 
+--#if FULL (tools/build.luau leaves everything up to the matching --#end out of LumenLite.luau)
 --------------------------------------------------------------------------------
 -- 5. Bytecode: save a compiled script as a string, and read it back
 --------------------------------------------------------------------------------
@@ -4979,6 +4989,7 @@ local function isBytecode(value)
 	return type(value) == "string" and sub(value, 1, #BYTECODE_SIGNATURE) == BYTECODE_SIGNATURE
 end
 
+--#end
 --------------------------------------------------------------------------------
 -- 6. Public API
 --------------------------------------------------------------------------------
@@ -5019,6 +5030,7 @@ function Lumen.compile(source: string, chunkName: string?)
 	return nil, tostring(result)
 end
 
+--#if FULL
 --[[
 	Lumen.toBytecode(sourceOrProto, chunkName?) -> bytecode | nil, errorMessage
 
@@ -5058,6 +5070,7 @@ function Lumen.fromBytecode(bytecode: string)
 	return nil, tostring(result)
 end
 
+--#end
 --[[
 	Lumen.load(protoOrBytecode, env?) -> function | nil, errorMessage
 
@@ -5065,6 +5078,7 @@ end
 	Global reads and writes inside the script go to `env`.
 ]]
 function Lumen.load(protoOrBytecode, env: { [any]: any }?)
+	--#if FULL
 	local proto = protoOrBytecode
 	if type(protoOrBytecode) == "string" then
 		local err
@@ -5073,6 +5087,7 @@ function Lumen.load(protoOrBytecode, env: { [any]: any }?)
 			return nil, err
 		end
 	end
+	--#end
 	local compileFunction = newCompiler(proto.source or "Lumen")
 	local make = compileFunction(proto)
 	-- The main chunk inherits `env` from this root "parent frame".
@@ -5086,9 +5101,11 @@ end
 	strings from Lumen.toBytecode are recognised and loaded directly.
 ]]
 function Lumen.loadstring(source: string, env: { [any]: any }?, chunkName: string?)
+	--#if FULL
 	if isBytecode(source) then
 		return Lumen.load(source, env)
 	end
+	--#end
 	local proto, err = Lumen.compile(source, chunkName)
 	if not proto then
 		return nil, err

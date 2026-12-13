@@ -164,11 +164,11 @@ lune run tests/conformance
 
 ```
 build          from      result
-Lumen          source    102/102 passed, scripts isolated
+Lumen          source    102/102 passed, scripts isolated, threads freed
 Lumen          bytecode  102/102 passed
-LumenLite      source    102/102 passed, scripts isolated
-Lumen.min      source    102/102 passed, scripts isolated
-LumenLite.min  source    102/102 passed, scripts isolated
+LumenLite      source    102/102 passed, scripts isolated, threads freed
+Lumen.min      source    102/102 passed, scripts isolated, threads freed
+LumenLite.min  source    102/102 passed, scripts isolated, threads freed
 ```
 
 "Scripts isolated" means a script loaded without an environment could not

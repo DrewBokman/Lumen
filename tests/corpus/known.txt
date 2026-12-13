@@ -1,0 +1,3 @@
+# Samples that behave differently in Lumen for a reason listed under Limits
+# in README.md. One path per line, then the reason.
+LPS/v1/2e6ec7938d1b25c0.lua  recurses until the stack overflows: native Luau goes about twice as deep

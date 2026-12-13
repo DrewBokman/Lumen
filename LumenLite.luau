@@ -481,6 +481,17 @@ local function parse(src: string, chunkName: string)
 		error(format("%s:%d: %s near '%s'", chunkName, L[p], message, describe(p)), 0)
 	end
 
+	-- Native Luau refuses code nested more than 1,000 levels deep, counting
+	-- as its parser recurses: each statement being parsed, each expression,
+	-- each binary operator and each suffix (.x, [k], (...)) in a chain.
+	local depth = 0
+	local function deeper(what)
+		depth += 1
+		if depth > 1000 then
+			error(format("%s:%d: Exceeded allowed recursion depth; simplify your %s to make the code compile", chunkName, L[p], what), 0)
+		end
+	end
+
 	local function accept(kind)
 		if K[p] == kind then
 			p += 1
@@ -850,6 +861,7 @@ local function parse(src: string, chunkName: string)
 
 	local function suffixedExpr()
 		local e = primaryExpr()
+		local outerDepth = depth
 		while true do
 			local k = K[p]
 			local line = L[p]
@@ -875,23 +887,29 @@ local function parse(src: string, chunkName: string)
 			elseif k == "(" or k == "string" or k == "{" then
 				e = { k = "Call", fn = e, args = callArgs(), line = line }
 			else
+				depth = outerDepth
 				return e
 			end
+			deeper("expression")
 		end
 	end
 
 	local function ifExpr()
 		p += 1 -- 'if'
+		local outerDepth = depth
 		local conds, values = { expr() }, {}
 		expect("then")
 		values[1] = expr()
 		while accept("elseif") do
+			deeper("expression")
 			conds[#conds + 1] = expr()
 			expect("then")
 			values[#values + 1] = expr()
 		end
 		expect("else")
-		return { k = "IfExpr", conds = conds, values = values, elseValue = expr() }
+		local node = { k = "IfExpr", conds = conds, values = values, elseValue = expr() }
+		depth = outerDepth
+		return node
 	end
 
 	local function interpolatedString()
@@ -949,6 +967,8 @@ local function parse(src: string, chunkName: string)
 	end
 
 	local function subExpr(limit)
+		local outerDepth = depth
+		deeper("expression")
 		local e
 		local k = K[p]
 		local startLine = L[p]
@@ -981,7 +1001,9 @@ local function parse(src: string, chunkName: string)
 				line = startLine -- `x + 1` is one instruction, reported where the expression starts
 			end
 			e = { k = "Binary", op = op, left = e, right = right, line = line }
+			deeper("expression")
 		end
+		depth = outerDepth
 		return e
 	end
 
@@ -1195,8 +1217,11 @@ local function parse(src: string, chunkName: string)
 
 	statements = function()
 		local list = {}
+		local outerDepth = depth
 		while not BLOCK_END[K[p]] do
 			local line = L[p]
+			depth = outerDepth
+			deeper("block")
 			if K[p] == "return" then
 				p += 1
 				local exprs = {}
@@ -1216,6 +1241,7 @@ local function parse(src: string, chunkName: string)
 				list[#list + 1] = s
 			end
 		end
+		depth = outerDepth
 		return list
 	end
 
@@ -2911,6 +2937,74 @@ local function newCompiler(chunkName)
 	-- Binary operators are specialised on their operands: a plain local is
 	-- read straight from the frame and a constant is inlined, so `i % 7`,
 	-- `s + x` and `n <= 10` each run as one closure with no nested calls.
+	-- `a .. b .. c ...`: native Luau evaluates every part, left to right, then
+	-- joins them in one step, from the right. Joining pair by pair instead
+	-- would copy each partial string again, which grows with the square of
+	-- the chain's length. A closure that writes out up to six parts is joined
+	-- by Luau in one step; up to 48 parts, the last of those six is a closure
+	-- for the rest of the chain, which gives the same result, __concat calls
+	-- included, as joining from the right is what native Luau does. Longer
+	-- chains are joined with table.concat when every part is a string or
+	-- number, and otherwise pair by pair from the right.
+	local function joinParts(parts, from, n)
+		local count = n - from + 1
+		local a, b, c, d, e, f = parts[from], parts[from + 1], parts[from + 2], parts[from + 3], parts[from + 4], parts[from + 5]
+		if count == 2 then
+			return function(r) return a(r) .. b(r) end
+		elseif count == 3 then
+			return function(r) return a(r) .. b(r) .. c(r) end
+		elseif count == 4 then
+			return function(r) return a(r) .. b(r) .. c(r) .. d(r) end
+		elseif count == 5 then
+			return function(r) return a(r) .. b(r) .. c(r) .. d(r) .. e(r) end
+		elseif count == 6 then
+			return function(r) return a(r) .. b(r) .. c(r) .. d(r) .. e(r) .. f(r) end
+		end
+		local rest = joinParts(parts, from + 5, n)
+		return function(r) return a(r) .. b(r) .. c(r) .. d(r) .. e(r) .. rest(r) end
+	end
+
+	local function compileConcatChain(node)
+		local parts, n = {}, 0
+		local last = node
+		while node.k == "Binary" and node.op == ".." do
+			n += 1
+			parts[n] = compileExpr(node.left)
+			last = node
+			node = node.right
+		end
+		n += 1
+		parts[n] = compileExpr(node)
+		local fn
+		if n <= 48 then
+			fn = joinParts(parts, 1, n)
+		else
+			fn = function(r)
+				local values, plain = table.create(n), true
+				for i = 1, n do
+					local value = parts[i](r)
+					values[i] = value
+					if plain then
+						local kind = type(value)
+						plain = kind == "string" or kind == "number"
+					end
+				end
+				if plain then
+					return concat(values, "", 1, n)
+				end
+				local joined = values[n]
+				for i = n - 1, 1, -1 do
+					joined = values[i] .. joined
+				end
+				return joined
+			end
+		end
+		-- An error is reported on the line of the last part, as native Luau
+		-- does. The inner closures of a long chain need no line of their own:
+		-- the outermost marked closure on the stack names it.
+		return mark(fn, last.line)
+	end
+
 	local function compileBinary(node)
 		local op, left, right = node.op, node.left, node.right
 
@@ -2924,6 +3018,8 @@ local function newCompiler(chunkName)
 			return function(r)
 				return a(r) or b(r)
 			end
+		elseif op == ".." and right.k == "Binary" and right.op == ".." then
+			return compileConcatChain(node)
 		end
 
 		-- One side is a call such as `fib(n - 1)` or `f(x)`: the operator closure
@@ -3247,10 +3343,12 @@ local function newCompiler(chunkName)
 				return function(r)
 					return -e(r)
 				end
+			elseif node.op == "#" then
+				return function(r)
+					return #e(r)
+				end
 			end
-			return function(r)
-				return #e(r)
-			end
+			error("unknown operator " .. tostring(node.op))
 		elseif k == "Table" then
 			return compileTable(node)
 		elseif k == "IfExpr" then
@@ -4699,10 +4797,24 @@ end
 	Global reads and writes inside the script go to `env`.
 ]]
 function Lumen.load(proto, env: { [any]: any }?)
-	local compileFunction = newCompiler(proto.source or "Lumen")
-	local make = compileFunction(proto)
-	-- The main chunk inherits `env` from this root "parent frame".
-	return make({ { adoptEnvironment(env or newDefaultEnvironment()) } })
+	-- Building the closures can still fail on a hand-made proto, or on code
+	-- nested deeply enough to run out of stack: report it, as for a parse error.
+	local ok, result = pcall(function()
+		local compileFunction = newCompiler(proto.source or "Lumen")
+		local make = compileFunction(proto)
+		-- The main chunk inherits `env` from this root "parent frame".
+		return make({ { adoptEnvironment(env or newDefaultEnvironment()) } })
+	end)
+	if ok then
+		return result
+	end
+	-- Not "Lumen:123: unknown operator": the position is this module's.
+	local message = tostring(result)
+	local prefix = MODULE_SOURCE .. ":"
+	if sub(message, 1, #prefix) == prefix then
+		message = gsub(sub(message, #prefix + 1), "^%d+: ", "")
+	end
+	return nil, message
 end
 
 --[[

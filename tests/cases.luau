@@ -123,6 +123,21 @@ lvl3() end))) return a, b, select(2, pcall(lvl2)), select(2, pcall(error, "d1"))
 	local e1 = coroutine.create(function() local x = nil; x() end) coroutine.resume(e1) add(debug.traceback(e1, "e1")) for l = 0, 2 do add(l, debug.info(e1, l, "sl")) end
 	local function deep(n) if n == 0 then error("boom") end deep(n - 1) end local e2 = coroutine.create(function() deep(2) end) coroutine.resume(e2) add(debug.traceback(e2)) for l = 0, 5 do add(l, debug.info(e2, l, "sln")) end
 	return table.concat(out, "|")]===],
+	-- concatenation chains: short and long, numbers, __concat in the middle, errors and their lines
+	[===[local strip = function(s) return (tostring(s):gsub('^%[string "[^"]*"%]:(%d+):', "line %1:")) end local a, n = "a", 1.5
+	local M = setmetatable({}, { __concat = function(x, y) return "<" .. (type(x) == "table" and "M" or tostring(x)) .. "|" .. (type(y) == "table" and "M" or tostring(y)) .. ">" end })
+	local order = {} local function v(x) order[#order + 1] = tostring(x) return x end
+	return a .. n .. a, a .. 1 .. 2 .. a .. n, a .. a .. a .. a .. a .. a, a .. a .. a .. a .. a .. a .. a .. 0.1 .. -0 .. 2^53 .. a,
+		v("x") .. v(1) .. v("y") .. v(2) .. v("z") .. v(3) .. v("w") .. v(4), table.concat(order, ","),
+		a .. M .. "b" .. "c", "a" .. "b" .. M .. "c" .. "d" .. "e" .. "f" .. "g", M .. M .. a .. a .. a .. a .. a .. a .. M,
+		a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. n .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a,
+		a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. M .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a,
+		strip(select(2, pcall(function() local b = true return a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a .. a ..
+			b .. a .. a .. a .. a .. a .. a .. a .. a .. a end))),
+		strip(select(2, pcall(function() local b = nil return a .. a ..
+			b ..
+			a end))), strip(select(2, pcall(function() local b = {} return a .. a .. a .. a .. a .. a .. a ..
+			b .. a end))), strip(select(2, pcall(function() return a .. a .. a .. a .. a .. a .. a .. a .. setmetatable({}, { __concat = function() error("in mm") end }) .. a end)))]===],
 	-- getfenv / setfenv
 	[===[marker = "main" local function f() return marker end setfenv(f, { marker = "sandbox" }) return f(), marker]===],
 	[===[local function maker() return function() return tag end end setfenv(maker, { tag = "made" }) tag = "outer" return maker()(), tag]===],

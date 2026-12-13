@@ -337,6 +337,13 @@ end
 local function fail(message)
 error(format("%s:%d: %s near '%s'",chunkName,L[p],message,describe(p)),0)
 end
+local depth=0
+local function deeper(what)
+depth+=1
+if depth>1000 then
+error(format("%s:%d: Exceeded allowed recursion depth; simplify your %s to make the code compile",chunkName,L[p],what),0)
+end
+end
 local function accept(kind)
 if K[p]==kind then
 p+=1
@@ -675,6 +682,7 @@ fail("unexpected symbol")
 end
 local function suffixedExpr()
 local e=primaryExpr()
+local outerDepth=depth
 while true do
 local k=K[p]
 local line=L[p]
@@ -698,22 +706,28 @@ e={k="Method",obj=e,name=name,args=callArgs(),line=line}
 elseif k=="("or k=="string"or k=="{"then
 e={k="Call",fn=e,args=callArgs(),line=line}
 else
+depth=outerDepth
 return e
 end
+deeper("expression")
 end
 end
 local function ifExpr()
 p+=1
+local outerDepth=depth
 local conds,values={expr()},{}
 expect("then")
 values[1]=expr()
 while accept("elseif")do
+deeper("expression")
 conds[ #conds+1]=expr()
 expect("then")
 values[ #values+1]=expr()
 end
 expect("else")
-return{k="IfExpr",conds=conds,values=values,elseValue=expr()}
+local node={k="IfExpr",conds=conds,values=values,elseValue=expr()}
+depth=outerDepth
+return node
 end
 local function interpolatedString()
 local strings,exprs={V[p]},{}
@@ -768,6 +782,8 @@ end
 return suffixedExpr()
 end
 local function subExpr(limit)
+local outerDepth=depth
+deeper("expression")
 local e
 local k=K[p]
 local startLine=L[p]
@@ -799,7 +815,9 @@ if right.k=="Const"and type(right.value)=="number"and ARITHMETIC_OPS[op]then
 line=startLine
 end
 e={k="Binary",op=op,left=e,right=right,line=line}
+deeper("expression")
 end
+depth=outerDepth
 return e
 end
 expr=function()
@@ -1000,8 +1018,11 @@ return{k="CallStatement",call=e}
 end
 statements=function()
 local list={}
+local outerDepth=depth
 while not BLOCK_END[K[p]]do
 local line=L[p]
+depth=outerDepth
+deeper("block")
 if K[p]=="return"then
 p+=1
 local exprs={}
@@ -1021,6 +1042,7 @@ s.line=s.errorLine or line
 list[ #list+1]=s
 end
 end
+depth=outerDepth
 return list
 end
 block=function()
@@ -2496,6 +2518,60 @@ CALLEE=f
 return f(unpack(values,1,count))
 end
 end
+local function joinParts(parts,from,n)
+local count=n-from+1
+local a,b,c,d,e,f=parts[from],parts[from+1],parts[from+2],parts[from+3],parts[from+4],parts[from+5]
+if count==2 then
+return function(r)return a(r)..b(r)end
+elseif count==3 then
+return function(r)return a(r)..b(r)..c(r)end
+elseif count==4 then
+return function(r)return a(r)..b(r)..c(r)..d(r)end
+elseif count==5 then
+return function(r)return a(r)..b(r)..c(r)..d(r)..e(r)end
+elseif count==6 then
+return function(r)return a(r)..b(r)..c(r)..d(r)..e(r)..f(r)end
+end
+local rest=joinParts(parts,from+5,n)
+return function(r)return a(r)..b(r)..c(r)..d(r)..e(r)..rest(r)end
+end
+local function compileConcatChain(node)
+local parts,n={},0
+local last=node
+while node.k=="Binary"and node.op==".."do
+n+=1
+parts[n]=compileExpr(node.left)
+last=node
+node=node.right
+end
+n+=1
+parts[n]=compileExpr(node)
+local fn
+if n<=48 then
+fn=joinParts(parts,1,n)
+else
+fn=function(r)
+local values,plain=table.create(n),true
+for i=1,n do
+local value=parts[i](r)
+values[i]=value
+if plain then
+local kind=type(value)
+plain=kind=="string"or kind=="number"
+end
+end
+if plain then
+return concat(values,"",1,n)
+end
+local joined=values[n]
+for i=n-1,1,-1 do
+joined=values[i]..joined
+end
+return joined
+end
+end
+return mark(fn,last.line)
+end
 local function compileBinary(node)
 local op,left,right=node.op,node.left,node.right
 if op=="and"then
@@ -2508,6 +2584,8 @@ local a,b=compileExpr(left),compileExpr(right)
 return function(r)
 return a(r)or b(r)
 end
+elseif op==".."and right.k=="Binary"and right.op==".."then
+return compileConcatChain(node)
 end
 local callNode,callOnRight=nil,false
 if right.k=="Call"and#right.args>=1 and#right.args<=2 then
@@ -2810,10 +2888,12 @@ elseif node.op=="-"then
 return function(r)
 return-e(r)
 end
-end
+elseif node.op=="#"then
 return function(r)
 return#e(r)
 end
+end
+error("unknown operator "..tostring(node.op))
 elseif k=="Table"then
 return compileTable(node)
 elseif k=="IfExpr"then
@@ -4111,6 +4191,10 @@ local NODE_KINDS={
 {"Continue","line:line"},
 }
 local KIND_NUMBER,KIND_INFO={},{}
+local OPERATORS={Binary=BINARY_PRIORITY,Unary={["not"]=true,["-"]=true,["#"]=true},CompoundAssign={}}
+for _,op in COMPOUND_OPS do
+OPERATORS.CompoundAssign[op]=true
+end
 for number,entry in NODE_KINDS do
 local fields={}
 for name,fieldType in string.gmatch(entry[2],"(%w+):([%w?]+)")do
@@ -4155,7 +4239,7 @@ uint(1)
 elseif value==true then
 uint(2)
 elseif t=="number"then
-if value==floor(value)and value>=0 and value<2^53 then
+if value==floor(value)and value>=0 and value<2^53 and 1/value>0 then
 uint(3)
 uint(value)
 elseif value==floor(value)and value<0 and value> -2^53 then
@@ -4459,6 +4543,10 @@ local node={k=info.kind}
 for _,field in info.fields do
 node[field.name]=readField(field.type)
 end
+local known=OPERATORS[node.k]
+if known and not known[node.op]then
+fail("unknown operator "..tostring(node.op))
+end
 return node
 end
 local proto=readNode(true)
@@ -4527,9 +4615,20 @@ if not proto then
 return nil,err
 end
 end
+local ok,result=pcall(function()
 local compileFunction=newCompiler(proto.source or"Lumen")
 local make=compileFunction(proto)
 return make({{adoptEnvironment(env or newDefaultEnvironment())}})
+end)
+if ok then
+return result
+end
+local message=tostring(result)
+local prefix=MODULE_SOURCE..":"
+if sub(message,1,#prefix)==prefix then
+message=gsub(sub(message,#prefix+1),"^%d+: ","")
+end
+return nil,message
 end
 function Lumen.loadstring(source:string,env:{[any]:any}?,chunkName:string?)
 if isBytecode(source)then

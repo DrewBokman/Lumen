@@ -89,6 +89,42 @@ for index, src in CASES do
 	end
 end
 
+-- Roblox freezes its library tables (string, table, math, ...) and locks
+-- the metatable of a script's environment. Every case runs again in such an
+-- environment, in native Luau and in Lumen and LumenLite from source.
+local ROBLOX_GLOBALS = {}
+local hostGlobals = getmetatable(getfenv()) -- Lune keeps its built-ins behind __index
+for _, source in { if hostGlobals then hostGlobals.__index else {}, getfenv() } do
+	for name, value in source do
+		if type(value) == "table" and name ~= "_G" and name ~= "shared" then
+			value = if table.isfrozen(value) then value else table.freeze(table.clone(value))
+		end
+		ROBLOX_GLOBALS[name] = value
+	end
+end
+table.freeze(ROBLOX_GLOBALS)
+local function robloxEnv()
+	return setmetatable({}, { __index = ROBLOX_GLOBALS, __metatable = "The metatable is locked" })
+end
+local robloxBuilds = {
+	{ name = "Lumen", module = Lumen, passed = 0, failed = {} },
+	{ name = "LumenLite", module = LumenLite, passed = 0, failed = {} },
+}
+for index, src in CASES do
+	local expected = run(luau.load(luau.compile(src), { environment = robloxEnv() }))
+	for _, build in robloxBuilds do
+		local fn, err = build.module(src, robloxEnv(), "Case")
+		local got = if fn then run(fn) else "compile error: " .. tostring(err)
+		if got == expected then
+			build.passed += 1
+		else
+			anyFailed = true
+			table.insert(build.failed, index)
+			print(("FAIL case %d (%s, Roblox-like environment)\n  expected: %s\n  got:      %s"):format(index, build.name, expected, got))
+		end
+	end
+end
+
 -- Scripts loaded without an environment share the default built-ins: one
 -- must not be able to change what the next one sees.
 local TAMPER = [[
@@ -163,12 +199,101 @@ for build, check in threadChecks do
 	end
 end
 
+-- Native Luau refuses code nested more than 1,000 levels deep; Lumen must
+-- refuse exactly the same code, and accept the code one level shallower.
+local NESTING = {
+	function(n) return "return " .. string.rep("(", n) .. "1" .. string.rep(")", n) end,
+	function(n) return string.rep("do ", n) .. string.rep("end ", n) end,
+	function(n) return string.rep("if true then ", n) .. string.rep("end ", n) end,
+	function(n) return string.rep("local f = function() ", n) .. string.rep("end ", n) end,
+	function(n) return "local a = 'x' return a" .. string.rep(" .. a", n) end,
+	function(n) return "local a = 1 return a" .. string.rep(" + a", n) end,
+	function(n) return "return " .. string.rep("not ", n) .. "1" end,
+	function(n) return "local t = {} return t" .. string.rep(".x", n) end,
+	function(n) return "return " .. string.rep("if true then 1 else ", n) .. "2" end,
+	function(n) return "return if false then 1 " .. string.rep("elseif false then 1 ", n) .. "else 2" end,
+}
+local nestingLimits = {}
+for i, make in NESTING do
+	local lo, hi = 1, 2000 -- the deepest nesting native Luau accepts
+	while lo < hi do
+		local mid = (lo + hi + 1) // 2
+		if pcall(luau.compile, make(mid)) then
+			lo = mid
+		else
+			hi = mid - 1
+		end
+	end
+	nestingLimits[i] = lo
+end
+for _, build in builds do
+	if build.module then
+		build.nesting = true
+		for i, make in NESTING do
+			local limit = nestingLimits[i]
+			local okAt = build.module.compile(make(limit), "Deep") ~= nil
+			local refused, err = build.module.compile(make(limit + 1), "Deep")
+			if not okAt or refused ~= nil or not string.find(tostring(err), "Exceeded allowed recursion depth", 1, true) then
+				build.nesting = false
+				anyFailed = true
+				print(("FAIL nesting (%s): shape %d, native limit %d, accepted at limit %s, error past it: %s"):format(build.name, i, limit, tostring(okAt), tostring(err)))
+			end
+		end
+	end
+end
+
+-- Lumen.load and Lumen() return nil and a message for bytecode or protos
+-- the compiler cannot use, instead of raising an error.
+for _, build in builds do
+	if build.module and build.module.toBytecode then
+		local proto = build.module.compile("local a = 1 return a + a + -a, not a", "Bad")
+		local function withOp(kind, op)
+			local function visit(node)
+				if type(node) ~= "table" then
+					return false
+				elseif node.k == kind then
+					node.op = op
+					return true
+				end
+				for _, child in node do
+					if visit(child) then
+						return true
+					end
+				end
+				return false
+			end
+			local copy = build.module.compile("local a = 1 return a + a + -a, not a", "Bad")
+			visit(copy)
+			return copy
+		end
+		local results = {}
+		for _, kind in { "Binary", "Unary" } do
+			local bad = withOp(kind, "foo")
+			local bytecode = build.module.toBytecode(bad)
+			local ok1, fn1, err1 = pcall(build.module.load, bytecode)
+			local ok2, fn2, err2 = pcall(build.module.load, bad)
+			results[#results + 1] = ok1 and fn1 == nil and string.find(tostring(err1), "unknown operator", 1, true) ~= nil
+			results[#results + 1] = ok2 and fn2 == nil and type(err2) == "string"
+		end
+		build.loadErrors = proto ~= nil and not table.find(results, false)
+		if not build.loadErrors then
+			anyFailed = true
+			print(("FAIL load errors (%s): an unusable proto or bytecode raised an error or was accepted"):format(build.name))
+		end
+	end
+end
+
 print(("%-14s %-9s %s"):format("build", "from", "result"))
 for _, build in builds do
 	local failedList = if #build.failed > 0 then "  failed: " .. table.concat(build.failed, ", ") else ""
 	local isolation = if build.module == nil then "" elseif build.isolated then ", scripts isolated" else ", NOT isolated"
 	local threads = if build.module == nil then "" elseif build.freed then ", threads freed" else ", threads NOT freed"
-	print(("%-14s %-9s %d/%d passed%s%s%s"):format(build.name, build.mode, build.passed, #CASES, isolation, threads, failedList))
+	local nesting = if build.module == nil then "" elseif build.nesting then ", nesting as native" else ", nesting DIFFERS"
+	print(("%-14s %-9s %d/%d passed%s%s%s%s"):format(build.name, build.mode, build.passed, #CASES, isolation, threads, nesting, failedList))
+end
+for _, build in robloxBuilds do
+	local failedList = if #build.failed > 0 then "  failed: " .. table.concat(build.failed, ", ") else ""
+	print(("%-14s %-9s %d/%d passed in a Roblox-like environment%s"):format(build.name, "source", build.passed, #CASES, failedList))
 end
 if anyFailed then
 	process.exit(1)

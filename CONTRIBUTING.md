@@ -47,15 +47,26 @@ documentation that mentions bytecode, `tools/build.luau` may need its
      table addresses;
    - when it compares error messages, strips the chunk name first, as the
      existing cases do with
-     `gsub('%[string "[^"]*"%]', "C")`.
+     `gsub('%[string "[^"]*"%]', "C")`. The test ignores a position at the
+     start of a returned message; to compare its line too, rewrite it as
+     `line N:` with `gsub('^%[string "[^"]*"%]:(%d+):', "line %1:")`.
 2. **Check that the test fails** with `lune run tests/conformance`.
 3. **Change `Lumen.luau`.**
 4. **Regenerate** with `lune run tools/build`.
 5. **Run the tests** with `lune run tests/conformance`. Every build must
-   pass every case, and no build may report "NOT isolated".
+   pass every case, in the plain and the Roblox-like environment, and no
+   build may report "NOT isolated", "threads NOT freed" or "nesting
+   DIFFERS".
 6. **For anything that could change speed**, compare before and after with
    `lune run tests/benchmark --no-readme` (run it a few times; timings
    vary by about 10% between runs). Include the numbers in the pull request.
+
+7. **For changes to how scripts run** (calls, errors, `debug`, environments,
+   coroutines), also run `lune run tests/corpus/run`. It runs 259 real
+   obfuscated scripts in native Luau and in Lumen and lists any that behave
+   differently; the first run downloads them (about 76 MB) into
+   `tests/corpus/samples/`. Add `--loader LumenLite.luau` for LumenLite, or
+   `--only Luraph` for one obfuscator.
 
 To check `debug.traceback`, `debug.info` and `error(message, level)` in
 Roblox itself, paste `tests/studio-debug-check.luau` into the Studio

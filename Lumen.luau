@@ -82,6 +82,7 @@ local unpack = table.unpack or unpack
 local pack = table.pack or function(...)
 	return { n = select("#", ...), ... }
 end
+local clone = table.clone
 local create = table.create or function()
 	return {}
 end
@@ -1458,7 +1459,7 @@ local function newCompiler(chunkName)
 
 	-- Compiles a list of expressions where the last one may expand to many
 	-- values (as in call arguments, `return a, f()` or `local a, b = f()`).
-	-- The result returns a table of values with its length in `.n`.
+	-- The result returns a table of the values, and how many there are.
 	local function compileList(nodes)
 		local n = #nodes
 		local items = {}
@@ -1467,17 +1468,110 @@ local function newCompiler(chunkName)
 		end
 		if n > 0 and isMultiValue(nodes[n]) then
 			local last = items[n]
+			if n == 1 then
+				return function(r)
+					local values = pack(last(r))
+					return values, values.n
+				end
+			end
+			local fixed = n - 1
 			return function(r)
-				local values = {}
-				for i = 1, n - 1 do
+				local values = create(n)
+				for i = 1, fixed do
 					values[i] = items[i](r)
 				end
 				local rest = pack(last(r))
-				for j = 1, rest.n do
-					values[n - 1 + j] = rest[j]
+				local restCount = rest.n
+				for j = 1, restCount do
+					values[fixed + j] = rest[j]
 				end
-				values.n = n - 1 + rest.n
-				return values
+				return values, fixed + restCount
+			end
+		end
+		if n == 0 then
+			return function()
+				return NO_VALUES, 0
+			end
+		end
+
+		-- Plain locals and constants are copied in without a closure call
+		-- each: constants come with a copy of `template`, locals are read
+		-- from the frame. (No expression in the list can assign to a plain
+		-- local, so reading those first changes nothing.)
+		local template = create(n, false)
+		local localIndex, localSlots, exprIndex, exprs = {}, {}, {}, {}
+		for i, node in nodes do
+			local slot = localSlot(node)
+			if slot then
+				localIndex[#localIndex + 1], localSlots[#localSlots + 1] = i, slot
+			elseif node.k == "Const" then
+				template[i] = node.value
+			else
+				exprIndex[#exprIndex + 1], exprs[#exprs + 1] = i, items[i]
+			end
+		end
+		local localCount, exprCount = #localIndex, #exprs
+		if exprCount == 0 and localCount == n then
+			return function(r)
+				local values = create(n)
+				for i = 1, n do
+					values[i] = r[localSlots[i]]
+				end
+				return values, n
+			end
+		elseif exprCount == 0 then
+			return function(r)
+				local values = clone(template)
+				for j = 1, localCount do
+					values[localIndex[j]] = r[localSlots[j]]
+				end
+				return values, n
+			end
+		elseif exprCount < n then
+			return function(r)
+				local values = clone(template)
+				for j = 1, localCount do
+					values[localIndex[j]] = r[localSlots[j]]
+				end
+				for j = 1, exprCount do
+					values[exprIndex[j]] = exprs[j](r)
+				end
+				return values, n
+			end
+		end
+
+		local i1, i2, i3, i4, i5, i6, i7, i8 = unpack(items, 1, 8)
+		if n == 1 then
+			return function(r)
+				return { (i1(r)) }, 1
+			end
+		elseif n == 2 then
+			return function(r)
+				return { i1(r), i2(r) }, 2
+			end
+		elseif n == 3 then
+			return function(r)
+				return { i1(r), i2(r), i3(r) }, 3
+			end
+		elseif n == 4 then
+			return function(r)
+				return { i1(r), i2(r), i3(r), i4(r) }, 4
+			end
+		elseif n == 5 then
+			return function(r)
+				return { i1(r), i2(r), i3(r), i4(r), i5(r) }, 5
+			end
+		elseif n == 6 then
+			return function(r)
+				return { i1(r), i2(r), i3(r), i4(r), i5(r), i6(r) }, 6
+			end
+		elseif n == 7 then
+			return function(r)
+				return { i1(r), i2(r), i3(r), i4(r), i5(r), i6(r), i7(r) }, 7
+			end
+		elseif n == 8 then
+			return function(r)
+				return { i1(r), i2(r), i3(r), i4(r), i5(r), i6(r), i7(r), i8(r) }, 8
 			end
 		end
 		return function(r)
@@ -1485,12 +1579,129 @@ local function newCompiler(chunkName)
 			for i = 1, n do
 				values[i] = items[i](r)
 			end
-			values.n = n
-			return values
+			return values, n
 		end
 	end
 
+	-- Returns f(r) that stores the values of `e` (a call or `...`) in the
+	-- plain local slots `slots`, without building a table when there are few.
+	local function storeMulti(slots, e)
+		local count = #slots
+		local s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12 = unpack(slots, 1, 12)
+		if count == 2 then
+			return function(r)
+				r[s1], r[s2] = e(r)
+			end
+		elseif count == 3 then
+			return function(r)
+				r[s1], r[s2], r[s3] = e(r)
+			end
+		elseif count == 4 then
+			return function(r)
+				r[s1], r[s2], r[s3], r[s4] = e(r)
+			end
+		elseif count == 5 then
+			return function(r)
+				r[s1], r[s2], r[s3], r[s4], r[s5] = e(r)
+			end
+		elseif count == 6 then
+			return function(r)
+				r[s1], r[s2], r[s3], r[s4], r[s5], r[s6] = e(r)
+			end
+		elseif count == 7 then
+			return function(r)
+				r[s1], r[s2], r[s3], r[s4], r[s5], r[s6], r[s7] = e(r)
+			end
+		elseif count == 8 then
+			return function(r)
+				r[s1], r[s2], r[s3], r[s4], r[s5], r[s6], r[s7], r[s8] = e(r)
+			end
+		elseif count == 9 then
+			return function(r)
+				r[s1], r[s2], r[s3], r[s4], r[s5], r[s6], r[s7], r[s8], r[s9] = e(r)
+			end
+		elseif count == 10 then
+			return function(r)
+				r[s1], r[s2], r[s3], r[s4], r[s5], r[s6], r[s7], r[s8], r[s9], r[s10] = e(r)
+			end
+		elseif count == 11 then
+			return function(r)
+				r[s1], r[s2], r[s3], r[s4], r[s5], r[s6], r[s7], r[s8], r[s9], r[s10], r[s11] = e(r)
+			end
+		elseif count == 12 then
+			return function(r)
+				r[s1], r[s2], r[s3], r[s4], r[s5], r[s6], r[s7], r[s8], r[s9], r[s10], r[s11], r[s12] = e(r)
+			end
+		end
+		return function(r)
+			local values = { e(r) }
+			for i = 1, count do
+				r[slots[i]] = values[i]
+			end
+		end
+	end
+
+	-- Like storeMulti, for one expression per slot (2 to 6 of them). Every
+	-- expression is evaluated before any slot is written.
+	local function storeEach(slots, exprs)
+		local count = #slots
+		local s1, s2, s3, s4, s5, s6 = unpack(slots, 1, 6)
+		local e1, e2, e3, e4, e5, e6 = unpack(exprs, 1, 6)
+		if count == 2 then
+			return function(r)
+				r[s1], r[s2] = e1(r), (e2(r))
+			end
+		elseif count == 3 then
+			return function(r)
+				r[s1], r[s2], r[s3] = e1(r), e2(r), (e3(r))
+			end
+		elseif count == 4 then
+			return function(r)
+				r[s1], r[s2], r[s3], r[s4] = e1(r), e2(r), e3(r), (e4(r))
+			end
+		elseif count == 5 then
+			return function(r)
+				r[s1], r[s2], r[s3], r[s4], r[s5] = e1(r), e2(r), e3(r), e4(r), (e5(r))
+			end
+		end
+		return function(r)
+			r[s1], r[s2], r[s3], r[s4], r[s5], r[s6] = e1(r), e2(r), e3(r), e4(r), e5(r), (e6(r))
+		end
+	end
+
+	-- The frame slots of `vars` if none of them is captured, else nil.
+	local function plainSlots(vars)
+		local slots = {}
+		for i, var in vars do
+			if var.captured then
+				return nil
+			end
+			slots[i] = var.slot
+		end
+		return slots
+	end
+
 	---------------------------------------------------------------- expressions
+
+	-- Describes `t[k]` when it can be read without calling a closure:
+	--   1, tableSlot, keySlot     plain local indexed by a plain local
+	--   2, tableSlot, constant    plain local indexed by a constant
+	--   3, upvalueIndex, keySlot  upvalue indexed by a plain local
+	-- Returns nil for anything else.
+	local function simpleIndex(node)
+		if node.k ~= "Index" then
+			return nil
+		end
+		local tableSlot, keySlot = localSlot(node.obj), localSlot(node.key)
+		if tableSlot and keySlot then
+			return 1, tableSlot, keySlot
+		elseif tableSlot and node.key.k == "Const" then
+			return 2, tableSlot, node.key.value
+		elseif node.obj.k == "Upvalue" and keySlot then
+			return 3, node.obj.index, keySlot
+		end
+		return nil
+	end
 
 	local function compileIndex(node)
 		local objNode, keyNode = node.obj, node.key
@@ -1528,9 +1739,35 @@ local function newCompiler(chunkName)
 				return r[objSlot][r[keySlot]]
 			end
 		elseif objSlot then
+			-- registers[code[pc]], as interpreters written in Luau do.
+			local kind, a, b = simpleIndex(keyNode)
+			if kind == 1 then
+				return function(r)
+					return r[objSlot][r[a][r[b]]]
+				end
+			elseif kind == 2 then
+				return function(r)
+					return r[objSlot][r[a][b]]
+				end
+			elseif kind == 3 then
+				return function(r)
+					return r[objSlot][r[UPVALUES][a][1][r[b]]]
+				end
+			end
 			local key = compileExpr(keyNode)
 			return function(r)
 				return r[objSlot][key(r)]
+			end
+		elseif objNode.k == "Upvalue" then
+			local index = objNode.index
+			if keySlot then
+				return function(r)
+					return r[UPVALUES][index][1][r[keySlot]]
+				end
+			end
+			local key = compileExpr(keyNode)
+			return function(r)
+				return r[UPVALUES][index][1][key(r)]
 			end
 		end
 		local obj, key = compileExpr(objNode), compileExpr(keyNode)
@@ -1603,11 +1840,74 @@ local function newCompiler(chunkName)
 					return o[name](o, a1(r), a2(r), a3(r))
 				end
 			end
+			if objSlot and n <= 12 then
+				local slots = {}
+				for i, arg in argNodes do
+					slots[i] = localSlot(arg)
+				end
+				if #slots == n then
+					local s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12 = unpack(slots, 1, 12)
+					if n == 4 then
+						return function(r)
+							local o = r[objSlot]
+							return o[name](o, r[s1], r[s2], r[s3], r[s4])
+						end
+					elseif n == 5 then
+						return function(r)
+							local o = r[objSlot]
+							return o[name](o, r[s1], r[s2], r[s3], r[s4], r[s5])
+						end
+					elseif n == 6 then
+						return function(r)
+							local o = r[objSlot]
+							return o[name](o, r[s1], r[s2], r[s3], r[s4], r[s5], r[s6])
+						end
+					elseif n == 7 then
+						return function(r)
+							local o = r[objSlot]
+							return o[name](o, r[s1], r[s2], r[s3], r[s4], r[s5], r[s6], r[s7])
+						end
+					elseif n == 8 then
+						return function(r)
+							local o = r[objSlot]
+							return o[name](o, r[s1], r[s2], r[s3], r[s4], r[s5], r[s6], r[s7], r[s8])
+						end
+					elseif n == 9 then
+						return function(r)
+							local o = r[objSlot]
+							return o[name](o, r[s1], r[s2], r[s3], r[s4], r[s5], r[s6], r[s7], r[s8], r[s9])
+						end
+					elseif n == 10 then
+						return function(r)
+							local o = r[objSlot]
+							return o[name](o, r[s1], r[s2], r[s3], r[s4], r[s5], r[s6], r[s7], r[s8], r[s9], r[s10])
+						end
+					elseif n == 11 then
+						return function(r)
+							local o = r[objSlot]
+							return o[name](o, r[s1], r[s2], r[s3], r[s4], r[s5], r[s6], r[s7], r[s8], r[s9], r[s10], r[s11])
+						end
+					elseif n == 12 then
+						return function(r)
+							local o = r[objSlot]
+							return o[name](o, r[s1], r[s2], r[s3], r[s4], r[s5], r[s6], r[s7], r[s8], r[s9], r[s10], r[s11], r[s12])
+						end
+					end
+				end
+			end
+			if objSlot then
+				return function(r)
+					local o = r[objSlot]
+					local f = o[name]
+					local values, count = collect(r)
+					return f(o, unpack(values, 1, count))
+				end
+			end
 			return function(r)
 				local o = obj(r)
 				local f = o[name]
-				local values = collect(r)
-				return f(o, unpack(values, 1, values.n))
+				local values, count = collect(r)
+				return f(o, unpack(values, 1, count))
 			end
 		end
 
@@ -1651,6 +1951,110 @@ local function newCompiler(chunkName)
 			end
 		end
 
+		-- Callee is an upvalue (a function local to an enclosing function).
+		if fnNode.k == "Upvalue" and n <= 3 then
+			local index = fnNode.index
+			if n == 0 then
+				return function(r)
+					return r[UPVALUES][index][1]()
+				end
+			elseif n == 1 then
+				local s1 = localSlot(argNodes[1])
+				if s1 then
+					return function(r)
+						return r[UPVALUES][index][1](r[s1])
+					end
+				end
+				return function(r)
+					return r[UPVALUES][index][1](a1(r))
+				end
+			elseif n == 2 then
+				-- bit32.band(x, 255)-style calls: plain locals and constants
+				-- are passed without a closure call each.
+				local s1, s2 = localSlot(argNodes[1]), localSlot(argNodes[2])
+				local second = argNodes[2]
+				if second.k == "Const" then
+					local c = second.value
+					if s1 then
+						return function(r)
+							return r[UPVALUES][index][1](r[s1], c)
+						end
+					end
+					return function(r)
+						return r[UPVALUES][index][1](a1(r), c)
+					end
+				elseif s1 and s2 then
+					return function(r)
+						return r[UPVALUES][index][1](r[s1], r[s2])
+					end
+				elseif s1 then
+					return function(r)
+						return r[UPVALUES][index][1](r[s1], a2(r))
+					end
+				elseif s2 then
+					return function(r)
+						return r[UPVALUES][index][1](a1(r), r[s2])
+					end
+				end
+				return function(r)
+					return r[UPVALUES][index][1](a1(r), a2(r))
+				end
+			end
+			return function(r)
+				return r[UPVALUES][index][1](a1(r), a2(r), a3(r))
+			end
+		end
+
+		-- Callee is a constant field of a local or upvalue table: lib.f(x), t[1](x).
+		if fnNode.k == "Index" and fnNode.key.k == "Const" and n >= 1 and n <= 3 then
+			local key = fnNode.key.value
+			local tableSlot = localSlot(fnNode.obj)
+			if tableSlot then
+				local s1 = localSlot(argNodes[1])
+				if n == 1 then
+					if s1 then
+						return function(r)
+							return r[tableSlot][key](r[s1])
+						end
+					end
+					return function(r)
+						return r[tableSlot][key](a1(r))
+					end
+				elseif n == 2 then
+					local s2 = localSlot(argNodes[2])
+					if s1 and s2 then
+						return function(r)
+							return r[tableSlot][key](r[s1], r[s2])
+						end
+					elseif s1 then
+						return function(r)
+							return r[tableSlot][key](r[s1], a2(r))
+						end
+					end
+					return function(r)
+						return r[tableSlot][key](a1(r), a2(r))
+					end
+				end
+				return function(r)
+					return r[tableSlot][key](a1(r), a2(r), a3(r))
+				end
+			elseif fnNode.obj.k == "Upvalue" then
+				local index = fnNode.obj.index
+				if n == 1 then
+					return function(r)
+						return r[UPVALUES][index][1][key](a1(r))
+					end
+				elseif n == 2 then
+					return function(r)
+						return r[UPVALUES][index][1][key](a1(r), a2(r))
+					end
+				end
+				return function(r)
+					return r[UPVALUES][index][1][key](a1(r), a2(r), a3(r))
+				end
+			end
+		end
+
 		local fn = compileExpr(fnNode)
 		if n == 0 then
 			return function(r)
@@ -1671,8 +2075,8 @@ local function newCompiler(chunkName)
 		end
 		return function(r)
 			local f = fn(r)
-			local values = collect(r)
-			return f(unpack(values, 1, values.n))
+			local values, count = collect(r)
+			return f(unpack(values, 1, count))
 		end
 	end
 
@@ -2142,17 +2546,46 @@ local function newCompiler(chunkName)
 					r[slot] = { (e(r)) }
 				end
 			end
+			local kind, a, b = simpleIndex(valueNode)
+			if kind == 1 then
+				return mark(function(r) r[slot] = r[a][r[b]] end, valueNode.line)
+			elseif kind == 2 then
+				return mark(function(r) r[slot] = r[a][b] end, valueNode.line)
+			elseif kind == 3 then
+				return mark(function(r) r[slot] = r[UPVALUES][a][1][r[b]] end, valueNode.line)
+			end
 			return function(r)
 				r[slot] = e(r)
 			end
 		end
 
+		-- local a, b = f() and local a, b = x, y with plain locals: store
+		-- straight into the frame.
+		local count = #vars
+		local slots = plainSlots(vars)
+		if slots and #exprs == 1 and isMultiValue(exprs[1]) then
+			return mark(storeMulti(slots, compileMulti(exprs[1])), exprs[1].line)
+		elseif slots and #exprs == count and count <= 6 and not isMultiValue(exprs[count]) then
+			local each = {}
+			for i, e in exprs do
+				each[i] = compileExpr(e)
+			end
+			return storeEach(slots, each)
+		end
+
 		local list = compileList(exprs)
+		if slots then
+			return function(r)
+				local values = list(r)
+				for i = 1, count do
+					r[slots[i]] = values[i]
+				end
+			end
+		end
 		local declarers = {}
 		for i, var in vars do
 			declarers[i] = localDeclarer(var)
 		end
-		local count = #vars
 		return function(r)
 			local values = list(r)
 			for i = 1, count do
@@ -2179,6 +2612,20 @@ local function newCompiler(chunkName)
 						r[objSlot][r[keySlot]] = value(r)
 					end
 				elseif objSlot then
+					local kind, a, b = simpleIndex(target.key)
+					if kind == 1 then
+						return function(r)
+							r[objSlot][r[a][r[b]]] = value(r)
+						end
+					elseif kind == 2 then
+						return function(r)
+							r[objSlot][r[a][b]] = value(r)
+						end
+					elseif kind == 3 then
+						return function(r)
+							r[objSlot][r[UPVALUES][a][1][r[b]]] = value(r)
+						end
+					end
 					local key = compileExpr(target.key)
 					return function(r)
 						r[objSlot][key(r)] = value(r)
@@ -2221,6 +2668,14 @@ local function newCompiler(chunkName)
 					end
 					return mark(function(r) r[slot] = r[leftSlot] .. b(r) end, valueNode.line)
 				end
+				local kind, a, b = simpleIndex(valueNode)
+				if kind == 1 then
+					return mark(function(r) r[slot] = r[a][r[b]] end, valueNode.line)
+				elseif kind == 2 then
+					return mark(function(r) r[slot] = r[a][b] end, valueNode.line)
+				elseif kind == 3 then
+					return mark(function(r) r[slot] = r[UPVALUES][a][1][r[b]] end, valueNode.line)
+				end
 				return function(r)
 					r[slot] = value(r)
 				end
@@ -2238,9 +2693,33 @@ local function newCompiler(chunkName)
 
 		-- a, t[i] = x, y: work out the targets, then the values, then assign.
 		local count = #targets
+
+		-- a, b = f() and a, b = x, y with plain locals: store straight into
+		-- the frame.
+		local slots = {}
+		for i, target in targets do
+			local slot = localSlot(target)
+			if slot == nil or table.find(slots, slot) then
+				slots = nil
+				break
+			end
+			slots[i] = slot
+		end
+		if slots and #exprs == 1 and isMultiValue(exprs[1]) then
+			return mark(storeMulti(slots, compileMulti(exprs[1])), exprs[1].line)
+		elseif slots and #exprs == count and count <= 6 and not isMultiValue(exprs[count]) then
+			local each = {}
+			for i, e in exprs do
+				each[i] = compileExpr(e)
+			end
+			return storeEach(slots, each)
+		end
+
 		local objs, keys, assigners = {}, {}, {}
+		local anyIndex = false
 		for i, target in targets do
 			if target.k == "Index" then
+				anyIndex = true
 				objs[i] = compileExpr(target.obj)
 				keys[i] = compileExpr(target.key)
 			else
@@ -2248,6 +2727,21 @@ local function newCompiler(chunkName)
 			end
 		end
 		local list = compileList(exprs)
+		if slots then
+			return function(r)
+				local values = list(r)
+				for i = 1, count do
+					r[slots[i]] = values[i]
+				end
+			end
+		elseif not anyIndex then
+			return function(r)
+				local values = list(r)
+				for i = 1, count do
+					assigners[i](r, values[i])
+				end
+			end
+		end
 		return function(r)
 			local objValues, keyValues = {}, {}
 			for i = 1, count do
@@ -2369,7 +2863,7 @@ local function newCompiler(chunkName)
 			local list = compileList(exprs)
 			first3 = function(r)
 				local values = list(r)
-				return values[1], values[2], values[3]
+				return values[1], values[2], values[3] -- (list's count is dropped)
 			end
 		end
 
@@ -2448,9 +2942,186 @@ local function newCompiler(chunkName)
 		end
 		local list = compileList(exprs)
 		return function(r)
-			r[RESULT] = list(r)
+			local values, count = list(r)
+			values.n = count
+			r[RESULT] = values
 			return RETURN_MANY
 		end
+	end
+
+	-- `if <cond> then return thenFn(r) else return elseFn(r) end` (elseFn may
+	-- be nil). Comparing a plain local with a constant, or testing a plain
+	-- local, happens in the same closure instead of in one of its own.
+	local function compileIf(condNode, thenFn, elseFn)
+		local s = localSlot(condNode)
+		if s then
+			if elseFn then
+				return function(r) if r[s] then return thenFn(r) end return elseFn(r) end
+			end
+			return function(r) if r[s] then return thenFn(r) end return end
+		end
+		s = condNode.k == "Binary" and condNode.right.k == "Const" and localSlot(condNode.left)
+		if s then
+			local op, c = condNode.op, condNode.right.value
+			local fn
+			if elseFn then
+				if op == "<=" then fn = function(r) if r[s] <= c then return thenFn(r) end return elseFn(r) end
+				elseif op == "<" then fn = function(r) if r[s] < c then return thenFn(r) end return elseFn(r) end
+				elseif op == ">=" then fn = function(r) if r[s] >= c then return thenFn(r) end return elseFn(r) end
+				elseif op == ">" then fn = function(r) if r[s] > c then return thenFn(r) end return elseFn(r) end
+				elseif op == "==" then fn = function(r) if r[s] == c then return thenFn(r) end return elseFn(r) end
+				elseif op == "~=" then fn = function(r) if r[s] ~= c then return thenFn(r) end return elseFn(r) end
+				end
+			else
+				if op == "<=" then fn = function(r) if r[s] <= c then return thenFn(r) end return end
+				elseif op == "<" then fn = function(r) if r[s] < c then return thenFn(r) end return end
+				elseif op == ">=" then fn = function(r) if r[s] >= c then return thenFn(r) end return end
+				elseif op == ">" then fn = function(r) if r[s] > c then return thenFn(r) end return end
+				elseif op == "==" then fn = function(r) if r[s] == c then return thenFn(r) end return end
+				elseif op == "~=" then fn = function(r) if r[s] ~= c then return thenFn(r) end return end
+				end
+			end
+			if fn then
+				return mark(fn, condNode.line)
+			end
+		end
+		local cond = compileExpr(condNode)
+		if elseFn then
+			return function(r)
+				if cond(r) then
+					return thenFn(r)
+				end
+				return elseFn(r)
+			end
+		end
+		return function(r)
+			if cond(r) then
+				return thenFn(r)
+			end
+			return
+		end
+	end
+
+	-- Decision trees. In
+	--     if op <= 40 then if op <= 20 then A else B end elseif op <= 60 then C else D end
+	-- every condition compares the same plain local with a constant and
+	-- nothing runs between the tests, so the branch reached depends only on
+	-- that local's value. Such a tree becomes one closure that walks the tree
+	-- for a value the first time and remembers the branch, so later runs
+	-- cost one table lookup however deep the tree is.
+	local DECISION_OPS = { ["<="] = 1, ["<"] = 2, [">="] = 3, [">"] = 4, ["=="] = 5, ["~="] = 6 }
+	local DECISION_MEMORY = 512 -- values remembered per tree
+
+	local function decisionSlot(ifNode)
+		local first = ifNode.conds[1]
+		return first.k == "Binary" and DECISION_OPS[first.op] and first.right.k == "Const" and localSlot(first.left) or nil
+	end
+
+	-- Returns a tree node for `ifNode`, or nil if a condition does not fit.
+	-- `compileBranch` compiles the blocks at the leaves. `counter[1]` counts
+	-- the conditions.
+	local function decisionNode(ifNode, s, compileBranch, counter)
+		local n = #ifNode.conds
+		for _, cond in ifNode.conds do
+			local op = cond.k == "Binary" and DECISION_OPS[cond.op]
+			if not op or cond.right.k ~= "Const" or localSlot(cond.left) ~= s then
+				return nil
+			elseif op <= 4 and type(cond.right.value) ~= "number" then
+				return nil
+			end
+		end
+		local function branch(nodes)
+			if nodes == nil then
+				return function()
+					return
+				end
+			elseif #nodes == 1 and nodes[1].k == "If" then
+				local inner = decisionNode(nodes[1], s, compileBranch, counter)
+				if inner then
+					return inner
+				end
+			end
+			return compileBranch(nodes)
+		end
+		local node = { n = n, ops = create(n), consts = create(n), branches = create(n), line = ifNode.line }
+		for i, cond in ifNode.conds do
+			node.ops[i] = DECISION_OPS[cond.op]
+			node.consts[i] = cond.right.value
+			node.branches[i] = branch(ifNode.blocks[i])
+		end
+		node.elseBranch = branch(ifNode.elseBlock)
+		counter[1] += n
+		return node
+	end
+
+	-- Walks the tree for value `v` and returns the leaf closure.
+	local function decide(node, v)
+		while true do
+			local ops, consts = node.ops, node.consts
+			local nextNode = node.elseBranch
+			for i = 1, node.n do
+				local op, c = ops[i], consts[i]
+				local hit
+				if op == 1 then
+					hit = v <= c
+				elseif op == 2 then
+					hit = v < c
+				elseif op == 3 then
+					hit = v >= c
+				elseif op == 4 then
+					hit = v > c
+				elseif op == 5 then
+					hit = v == c
+				else
+					hit = v ~= c
+				end
+				if hit then
+					nextNode = node.branches[i]
+					break
+				end
+			end
+			if type(nextNode) == "function" then
+				return nextNode
+			end
+			node = nextNode
+		end
+	end
+
+	-- Returns the closure for a decision tree rooted at `ifNode`, or nil if
+	-- it is not one (or has fewer than two conditions).
+	local function compileDecision(ifNode, compileBranch)
+		local s = decisionSlot(ifNode)
+		if not s then
+			return nil
+		end
+		-- Cheap check before compiling anything: two conditions at least.
+		if #ifNode.conds < 2 then
+			local function nested(nodes)
+				return nodes ~= nil and #nodes == 1 and nodes[1].k == "If" and decisionSlot(nodes[1]) == s
+			end
+			if not nested(ifNode.blocks[1]) and not nested(ifNode.elseBlock) then
+				return nil
+			end
+		end
+		local counter = { 0 }
+		local root = decisionNode(ifNode, s, compileBranch, counter)
+		if not root then
+			return nil
+		end
+		local memory, remembered = {}, 0
+		return mark(function(r)
+			local v = r[s]
+			local leaf = memory[v]
+			if leaf == nil then
+				leaf = decide(root, v)
+				local kind = type(v)
+				if (kind == "number" and v == v or kind == "string") and remembered < DECISION_MEMORY then
+					remembered += 1
+					memory[v] = leaf
+				end
+			end
+			return leaf(r)
+		end, ifNode.line)
 	end
 
 	-- Every statement closure returns nil, or one of the signals above.
@@ -2541,6 +3212,34 @@ local function newCompiler(chunkName)
 			return compileBlock(node.body)
 		elseif k == "While" then
 			local cond, body = compileExpr(node.cond), compileBlock(node.body)
+			local condSlot = localSlot(node.cond)
+			if node.cond.k == "Const" and node.cond.value then -- while true do
+				return function(r)
+					while true do
+						local signal = body(r)
+						if signal and signal ~= CONTINUE then
+							if signal == BREAK then
+								break
+							end
+							return signal
+						end
+					end
+					return nil
+				end
+			elseif condSlot then
+				return function(r)
+					while r[condSlot] do
+						local signal = body(r)
+						if signal and signal ~= CONTINUE then
+							if signal == BREAK then
+								break
+							end
+							return signal
+						end
+					end
+					return nil
+				end
+			end
 			return function(r)
 				while cond(r) do
 					local signal = body(r)
@@ -2568,6 +3267,15 @@ local function newCompiler(chunkName)
 				return nil
 			end
 		elseif k == "If" then
+			-- A lone `if c then return x [else return y] end` keeps its own
+			-- path below (it saves a stack frame for recursive calls).
+			local simple = #node.conds == 1 and (branchReturn(node.blocks[1]) or branchReturn(node.elseBlock))
+			if not simple then
+				local decision = compileDecision(node, compileBlock)
+				if decision then
+					return decision
+				end
+			end
 			local conds, blocks = {}, {}
 			for i, cond in node.conds do
 				conds[i] = compileExpr(cond)
@@ -2604,20 +3312,7 @@ local function newCompiler(chunkName)
 						return nil
 					end
 				end
-				if elseBlock then
-					return function(r)
-						if cond(r) then
-							return thenBlock(r)
-						end
-						return elseBlock(r)
-					end
-				end
-				return function(r)
-					if cond(r) then
-						return thenBlock(r)
-					end
-					return nil
-				end
+				return compileIf(node.conds[1], thenBlock, elseBlock)
 			end
 			local n = #conds
 			return function(r)
@@ -2746,6 +3441,136 @@ local function newCompiler(chunkName)
 		end
 	end
 
+	-- `return a, b, c` as a closure that returns the values themselves.
+	local function compileReturnValues(node)
+		local exprs = node.exprs
+		local n = #exprs
+		if n > 6 then
+			local list = compileList(exprs)
+			return function(r)
+				local values, count = list(r)
+				return unpack(values, 1, count)
+			end
+		end
+		local items = {}
+		for i, e in exprs do
+			items[i] = if i == n then compileMulti(e) else compileExpr(e)
+		end
+		local e1, e2, e3, e4, e5, e6 = unpack(items, 1, 6)
+		if n == 0 then
+			return function()
+				return
+			end
+		elseif n == 1 then
+			return e1
+		elseif n == 2 then
+			return function(r)
+				return e1(r), e2(r)
+			end
+		elseif n == 3 then
+			return function(r)
+				return e1(r), e2(r), e3(r)
+			end
+		elseif n == 4 then
+			return function(r)
+				return e1(r), e2(r), e3(r), e4(r)
+			end
+		elseif n == 5 then
+			return function(r)
+				return e1(r), e2(r), e3(r), e4(r), e5(r)
+			end
+		elseif n == 6 then
+			return function(r)
+				return e1(r), e2(r), e3(r), e4(r), e5(r), e6(r)
+			end
+		end
+		return nil
+	end
+
+	-- Compiles a block that is the last thing its function does (the
+	-- function's final statement, or a branch of a final `if`). Unlike a
+	-- statement closure, the result returns the function's return values
+	-- directly, so `if a then return x, y else return z end` at the end of a
+	-- function builds no table of results.
+	local compileTail
+	compileTail = function(nodes)
+		local count = #nodes
+		local last = nodes[count]
+		local final
+		if last and last.k == "Return" then
+			final = mark(compileReturnValues(last), last.line)
+		elseif last and last.k == "If" then
+			final = compileDecision(last, compileTail)
+		end
+		if final then
+			-- done
+		elseif last and last.k == "If" then
+			local elseTail = last.elseBlock and compileTail(last.elseBlock)
+			if #last.conds == 1 then
+				final = compileIf(last.conds[1], compileTail(last.blocks[1]), elseTail)
+			else
+				local conds, tails = {}, {}
+				for i, cond in last.conds do
+					conds[i] = compileExpr(cond)
+					tails[i] = compileTail(last.blocks[i])
+				end
+				local n = #conds
+				final = function(r)
+					for i = 1, n do
+						if conds[i](r) then
+							return tails[i](r)
+						end
+					end
+					if elseTail then
+						return elseTail(r)
+					end
+					return
+				end
+			end
+		elseif last and last.k == "Do" then
+			final = compileTail(last.body)
+		end
+
+		local n = if final then count - 1 else count
+		if n == 0 then
+			return final or function()
+				return
+			end
+		end
+		local list = {}
+		for i = 1, n do
+			list[i] = compileStatement(nodes[i])
+		end
+		if n == 1 and final then
+			local first = list[1]
+			return function(r)
+				local signal = first(r)
+				if signal == RETURN_ONE then
+					return r[RESULT]
+				elseif signal == RETURN_MANY then
+					local values = r[RESULT]
+					return unpack(values, 1, values.n)
+				end
+				return final(r)
+			end
+		end
+		return function(r)
+			for i = 1, n do
+				local signal = list[i](r)
+				if signal == RETURN_ONE then
+					return r[RESULT]
+				elseif signal == RETURN_MANY then
+					local values = r[RESULT]
+					return unpack(values, 1, values.n)
+				end
+			end
+			if final then
+				return final(r)
+			end
+			return
+		end
+	end
+
 	-- Returns make(parentFrame), which creates the real Luau function. Each
 	-- call of that function gets a fresh frame table `r`.
 	compileFunction = function(proto)
@@ -2769,6 +3594,10 @@ local function newCompiler(chunkName)
 			tailCond = compileExpr(last.conds[1])
 			thenValue = select(2, branchReturn(last.blocks[1]))
 			elseValue = select(2, branchReturn(last.elseBlock))
+		elseif last and (last.k == "Return" or last.k == "If" or last.k == "Do") then
+			-- Any other final return or `if`: see compileTail.
+			statementCount -= 1
+			tail = compileTail({ last })
 		end
 		for i = 1, statementCount do
 			statements[i] = compileStatement(proto.body[i])

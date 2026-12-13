@@ -312,8 +312,11 @@ end
 end
 return true
 end
+local CALLEE=nil
 local function invoke(o,name,...)
-return o[name](o,...)
+local f=o[name]
+CALLEE=f
+return f(o,...)
 end
 local function parse(src:string,chunkName:string)
 local K,V,L=lex(src,chunkName)
@@ -1050,10 +1053,22 @@ local SITES=setmetatable({},{__mode="k"})
 local info=debug.info
 local MODULE_SOURCE=info(1,"s")
 local lastErrorLine=nil
+local SITE_LINES,siteLineCount={},0
 local function siteLine(site)
-return tonumber(match(site,":(%d+)$"))
+local line=SITE_LINES[site]
+if line==nil then
+line=tonumber(match(site,":(%d+)$"))
+if siteLineCount>=50000 then
+clear(SITE_LINES)
+siteLineCount=0
+end
+SITE_LINES[site]=line
+siteLineCount+=1
+end
+return line
 end
 local function locateError(message)
+CALLEE=nil
 if type(message)~="string"or sub(message,1,#MODULE_SOURCE+1)~=MODULE_SOURCE..":"then
 return message
 end
@@ -1087,8 +1102,31 @@ end
 local FINISH_LINE=info(finishProtected,"l")
 local ENV_SENTINEL={}
 local ENTRY_LINE,RUN_LINE
+local KIND_OTHER,KIND_ENTRY,KIND_RUN,KIND_FINISH=0,1,2,3
+local FRAME_KINDS=setmetatable({},{__mode="k"})
+local function frameKind(fn)
+local kind=FRAME_KINDS[fn]
+if kind==nil then
+local source,defined=info(fn,"sl")
+if source~=MODULE_SOURCE then
+kind=source
+elseif defined==ENTRY_LINE then
+kind=KIND_ENTRY
+elseif defined==RUN_LINE then
+kind=KIND_RUN
+elseif defined==FINISH_LINE then
+kind=KIND_FINISH
+else
+kind=KIND_OTHER
+end
+if ENTRY_LINE~=nil then
+FRAME_KINDS[fn]=kind
+end
+end
+return kind
+end
 local function isScriptFunction(fn)
-return type(fn)=="function"and ENTRY_LINE~=nil and info(fn,"l")==ENTRY_LINE and info(fn,"s")==MODULE_SOURCE
+return type(fn)=="function"and frameKind(fn)==KIND_ENTRY
 end
 local function functionAtLevel(level)
 local count=0
@@ -1099,20 +1137,19 @@ local fn=info(i,"f")
 if fn==nil then
 return nil
 end
-local internal=info(i,"s")==MODULE_SOURCE
+local kind=frameKind(fn)
 if pending then
-if internal and info(fn,"l")==ENTRY_LINE then
+if kind==KIND_ENTRY then
 if pending=="want"then
 return fn,true
 end
 pending=nil
 end
-elseif internal then
-local defined=info(fn,"l")
-if defined==RUN_LINE then
+elseif type(kind)=="number"then
+if kind==KIND_RUN then
 count+=1
 pending=if count==level then"want"else"skip"
-elseif defined==ENTRY_LINE then
+elseif kind==KIND_ENTRY then
 count+=1
 if count==level then
 return fn,true
@@ -1135,13 +1172,22 @@ end
 return level-level%1
 end
 local standIns=setmetatable({},{__mode="k"})
+local STANDIN_BUILTINS=setmetatable({},{__mode="k"})
+local function hostFunction(fn)
+if type(frameKind(fn))=="number"then
+return STANDIN_BUILTINS[fn]
+end
+return fn
+end
 local NO_NATIVE={}
 local function getfenvStandIn(native)
 return function(target)
 if type(target)=="function"then
 if isScriptFunction(target)then
 return target(ENV_SENTINEL)
-elseif native then
+end
+target=hostFunction(target)
+if target and native then
 return native(target)
 end
 error("getfenv: cannot get the environment of a function outside the script",2)
@@ -1173,8 +1219,11 @@ if type(target)=="function"then
 if isScriptFunction(target)then
 target(ENV_SENTINEL,env)
 return target
-elseif native then
-return native(target,env)
+end
+local host=hostFunction(target)
+if host and native then
+native(host,env)
+return target
 end
 error("setfenv: cannot change the environment of a function outside the script",2)
 end
@@ -1210,40 +1259,95 @@ local fn=info(i,"f")
 if fn==nil then
 break
 end
-local source=info(i,"s")
-if source==MODULE_SOURCE then
-local defined=info(fn,"l")
-if defined==ENTRY_LINE then
-count+=1
-frames[count]={fn=fn,line=pendingLine or(unwound and lastErrorLine)or-1}
-pendingLine,inRun,unwound=nil,false,false
-elseif defined==RUN_LINE then
-inRun=true
-elseif defined==FINISH_LINE then
-unwound=true
-elseif pendingLine==nil then
+local kind=frameKind(fn)
+if kind==KIND_OTHER then
+if pendingLine==nil then
 local site=SITES[fn]
 if site and site~=true then
 pendingLine=siteLine(site)
 end
 end
-elseif not inRun then
+elseif kind==KIND_ENTRY then
 count+=1
-frames[count]={host=true,fn=fn,source=source,line=info(i,"l"),name=info(i,"n")}
+frames[count]={fn=fn,line=pendingLine or(unwound and lastErrorLine)or-1}
+pendingLine,inRun,unwound=nil,false,false
+elseif kind==KIND_RUN then
+inRun=true
+elseif kind==KIND_FINISH then
+unwound=true
+elseif not inRun then
+local line,name=info(i,"ln")
+count+=1
+frames[count]={host=true,fn=fn,source=kind,line=line,name=name}
 end
 i+=1
 end
 return frames,count
 end
-local function framePosition(frame)
-if frame.host then
-if frame.source=="[C]"then
+local function findFrame(level)
+local count=0
+local pendingLine=nil
+local inRun,unwound=false,false
+local i=3
+while true do
+local fn=info(i,"f")
+if fn==nil then
 return nil
 end
-return frame.source..":"..frame.line
+local kind=frameKind(fn)
+if kind==KIND_OTHER then
+if pendingLine==nil then
+local site=SITES[fn]
+if site and site~=true then
+pendingLine=siteLine(site)
 end
-local _,_,_,_,source=frame.fn(INFO_SENTINEL)
-return if frame.line>0 then source..":"..frame.line else source
+end
+elseif kind==KIND_ENTRY then
+count+=1
+if count==level then
+return fn,nil,pendingLine or(unwound and lastErrorLine)or-1,i-1
+end
+pendingLine,inRun,unwound=nil,false,false
+elseif kind==KIND_RUN then
+inRun=true
+elseif kind==KIND_FINISH then
+unwound=true
+elseif not inRun then
+count+=1
+if count==level then
+return fn,kind,info(i,"l"),i-1
+end
+end
+i+=1
+end
+end
+local SCRIPT_INFO=setmetatable({},{__mode="k"})
+local function scriptInfo(fn)
+local known=SCRIPT_INFO[fn]
+if known==nil then
+known={fn(INFO_SENTINEL)}
+SCRIPT_INFO[fn]=known
+end
+return known[1],known[2],known[3],known[4],known[5]
+end
+local function scriptNameAndSource(fn)
+local name,_,_,_,source=scriptInfo(fn)
+return name,source
+end
+local function positionOf(fn,source,line)
+if source==nil then
+local _,chunkName=scriptNameAndSource(fn)
+return if line>0 then chunkName..":"..line else chunkName
+elseif source=="[C]"then
+return nil
+end
+return source..":"..line
+end
+local function framePosition(frame)
+if frame.host then
+return positionOf(frame.fn,frame.source,frame.line),frame.name
+end
+return positionOf(frame.fn,nil,frame.line),(scriptNameAndSource(frame.fn))
 end
 local function wholeLevel(level)
 level=tonumber(level)
@@ -1257,15 +1361,16 @@ return function(message,level)
 level=if level==nil then 1 else wholeLevel(level)
 local kind=type(message)
 if level and level>0 and(kind=="string"or kind=="number")then
-local frames=collectFrames(level)
-local frame=frames[level]
-local position=frame and framePosition(frame)
+local fn,source,line=findFrame(level)
+local position=fn and positionOf(fn,source,line)
 if position then
 message=position..": "..message
 end
-local first=frames[1]
-if first and not first.host then
-lastErrorLine=first.line
+if level~=1 then
+fn,source,line=findFrame(1)
+end
+if fn and source==nil then
+lastErrorLine=line
 end
 end
 native(message,0)
@@ -1292,9 +1397,8 @@ lines[1]=message
 end
 for i=math.max(level,1),count do
 local frame=frames[i]
-local position=framePosition(frame)
+local position,name=framePosition(frame)
 if position then
-local name=if frame.host then frame.name else(frame.fn(INFO_SENTINEL))
 n+=1
 lines[n]=if name~=""then position.." function "..name else position
 end
@@ -1305,15 +1409,38 @@ end
 end
 local function infoStandIn(native)
 local self
+local function pick(option,source,line,name,fn)
+if option=="s"then
+return source
+elseif option=="l"then
+return line
+elseif option=="n"then
+return name
+elseif option=="f"then
+return fn
+end
+error("invalid argument #2 to 'info' (invalid option)",4)
+end
 local function describe(options,source,line,name,arity,isVararg,fn)
+local count= #options
+if count<=3 and not find(options,"a",1,true)then
+local o1,o2,o3=byte(options,1,3)
+if o1==o2 or o1==o3 or(o2~=nil and o2==o3)then
+error("invalid argument #2 to 'info' (duplicate option)",3)
+elseif count==1 then
+return pick(options,source,line,name,fn)
+elseif count==2 then
+return pick(char(o1),source,line,name,fn),pick(char(o2),source,line,name,fn)
+elseif count==3 then
+return pick(char(o1),source,line,name,fn),pick(char(o2),source,line,name,fn),pick(char(o3),source,line,name,fn)
+end
+end
 local results,n={},0
-local seen={}
 for i=1,#options do
 local option=sub(options,i,i)
-if seen[option]then
+if find(options,option,i+1,true)then
 error("invalid argument #2 to 'info' (duplicate option)",3)
 end
-seen[option]=true
 n+=1
 if option=="s"then
 results[n]=source
@@ -1344,7 +1471,7 @@ error("missing argument #2 to 'info' (string expected)",2)
 end
 if type(target)=="function"then
 if isScriptFunction(target)then
-local name,line,arity,isVararg,source=target(INFO_SENTINEL)
+local name,line,arity,isVararg,source=scriptInfo(target)
 return describe(options,source,line,name,arity,isVararg,target)
 end
 local standInFor=STANDIN_NAMES[target]
@@ -1363,17 +1490,23 @@ return
 elseif level==0 then
 return describe(options,"[C]",-1,"info",0,true,self)
 end
-local frames,count=collectFrames(level)
-if count<level then
+local fn,source,line,index=findFrame(level)
+if fn==nil then
 return
+elseif options=="l"then
+return line
+elseif options=="f"then
+return fn
+elseif source then
+local name=if find(options,"n",1,true)then info(index,"n")else nil
+local arity,isVararg
+if find(options,"a",1,true)then
+arity,isVararg=info(fn,"a")
 end
-local frame=frames[level]
-if frame.host then
-local arity,isVararg=info(frame.fn,"a")
-return describe(options,frame.source,frame.line,frame.name,arity,isVararg,frame.fn)
+return describe(options,source,line,name,arity,isVararg,fn)
 end
-local name,_,arity,isVararg,source=frame.fn(INFO_SENTINEL)
-return describe(options,source,frame.line,name,arity,isVararg,frame.fn)
+local name,_,arity,isVararg,chunkName=scriptInfo(fn)
+return describe(options,chunkName,line,name,arity,isVararg,fn)
 end
 return self
 end
@@ -1393,6 +1526,7 @@ if standIn==nil then
 standIn=STANDIN_MAKERS[name](builtin)
 standIns[builtin]=standIn
 STANDIN_NAMES[standIn]=name
+STANDIN_BUILTINS[standIn]=builtin
 end
 return standIn
 end
@@ -1813,14 +1947,18 @@ if n==1 then
 return function(r)
 local o=r[objSlot]
 local v1=a1(r)
-return o[name](o,v1)
+local f=o[name]
+CALLEE=f
+return f(o,v1)
 end
 elseif n==2 then
 return function(r)
 local o=r[objSlot]
 local v1=a1(r)
 local v2=a2(r)
-return o[name](o,v1,v2)
+local f=o[name]
+CALLEE=f
+return f(o,v1,v2)
 end
 elseif n==3 then
 return function(r)
@@ -1828,7 +1966,9 @@ local o=r[objSlot]
 local v1=a1(r)
 local v2=a2(r)
 local v3=a3(r)
-return o[name](o,v1,v2,v3)
+local f=o[name]
+CALLEE=f
+return f(o,v1,v2,v3)
 end
 end
 else
@@ -1852,14 +1992,18 @@ if n==1 then
 return function(r)
 local o=obj(r)
 local v1=a1(r)
-return o[name](o,v1)
+local f=o[name]
+CALLEE=f
+return f(o,v1)
 end
 elseif n==2 then
 return function(r)
 local o=obj(r)
 local v1=a1(r)
 local v2=a2(r)
-return o[name](o,v1,v2)
+local f=o[name]
+CALLEE=f
+return f(o,v1,v2)
 end
 elseif n==3 then
 return function(r)
@@ -1867,7 +2011,9 @@ local o=obj(r)
 local v1=a1(r)
 local v2=a2(r)
 local v3=a3(r)
-return o[name](o,v1,v2,v3)
+local f=o[name]
+CALLEE=f
+return f(o,v1,v2,v3)
 end
 end
 end
@@ -1876,44 +2022,60 @@ if objSlot and n<=3 then
 if n==0 then
 return function(r)
 local o=r[objSlot]
-return o[name](o)
+local f=o[name]
+CALLEE=f
+return f(o)
 end
 elseif n==1 then
 return function(r)
 local o=r[objSlot]
-return o[name](o,a1(r))
+local f=o[name]
+CALLEE=f
+return f(o,a1(r))
 end
 elseif n==2 then
 return function(r)
 local o=r[objSlot]
-return o[name](o,a1(r),a2(r))
+local f=o[name]
+CALLEE=f
+return f(o,a1(r),a2(r))
 end
 end
 return function(r)
 local o=r[objSlot]
-return o[name](o,a1(r),a2(r),a3(r))
+local f=o[name]
+CALLEE=f
+return f(o,a1(r),a2(r),a3(r))
 end
 end
 local obj=compileExpr(node.obj)
 if n==0 then
 return function(r)
 local o=obj(r)
-return o[name](o)
+local f=o[name]
+CALLEE=f
+return f(o)
 end
 elseif n==1 then
 return function(r)
 local o=obj(r)
-return o[name](o,a1(r))
+local f=o[name]
+CALLEE=f
+return f(o,a1(r))
 end
 elseif n==2 then
 return function(r)
 local o=obj(r)
-return o[name](o,a1(r),a2(r))
+local f=o[name]
+CALLEE=f
+return f(o,a1(r),a2(r))
 end
 elseif n==3 then
 return function(r)
 local o=obj(r)
-return o[name](o,a1(r),a2(r),a3(r))
+local f=o[name]
+CALLEE=f
+return f(o,a1(r),a2(r),a3(r))
 end
 end
 if objSlot and n<=12 then
@@ -1931,47 +2093,65 @@ local s1,s2,s3,s4,s5,s6,s7,s8,s9,s10,s11,s12=unpack(slots,1,12)
 if n==4 then
 return function(r)
 local o=r[objSlot]
-return o[name](o,r[s1],r[s2],r[s3],r[s4])
+local f=o[name]
+CALLEE=f
+return f(o,r[s1],r[s2],r[s3],r[s4])
 end
 elseif n==5 then
 return function(r)
 local o=r[objSlot]
-return o[name](o,r[s1],r[s2],r[s3],r[s4],r[s5])
+local f=o[name]
+CALLEE=f
+return f(o,r[s1],r[s2],r[s3],r[s4],r[s5])
 end
 elseif n==6 then
 return function(r)
 local o=r[objSlot]
-return o[name](o,r[s1],r[s2],r[s3],r[s4],r[s5],r[s6])
+local f=o[name]
+CALLEE=f
+return f(o,r[s1],r[s2],r[s3],r[s4],r[s5],r[s6])
 end
 elseif n==7 then
 return function(r)
 local o=r[objSlot]
-return o[name](o,r[s1],r[s2],r[s3],r[s4],r[s5],r[s6],r[s7])
+local f=o[name]
+CALLEE=f
+return f(o,r[s1],r[s2],r[s3],r[s4],r[s5],r[s6],r[s7])
 end
 elseif n==8 then
 return function(r)
 local o=r[objSlot]
-return o[name](o,r[s1],r[s2],r[s3],r[s4],r[s5],r[s6],r[s7],r[s8])
+local f=o[name]
+CALLEE=f
+return f(o,r[s1],r[s2],r[s3],r[s4],r[s5],r[s6],r[s7],r[s8])
 end
 elseif n==9 then
 return function(r)
 local o=r[objSlot]
-return o[name](o,r[s1],r[s2],r[s3],r[s4],r[s5],r[s6],r[s7],r[s8],r[s9])
+local f=o[name]
+CALLEE=f
+return f(o,r[s1],r[s2],r[s3],r[s4],r[s5],r[s6],r[s7],r[s8],r[s9])
 end
 elseif n==10 then
 return function(r)
 local o=r[objSlot]
-return o[name](o,r[s1],r[s2],r[s3],r[s4],r[s5],r[s6],r[s7],r[s8],r[s9],r[s10])
+local f=o[name]
+CALLEE=f
+return f(o,r[s1],r[s2],r[s3],r[s4],r[s5],r[s6],r[s7],r[s8],r[s9],r[s10])
 end
 elseif n==11 then
 return function(r)
 local o=r[objSlot]
-return o[name](o,r[s1],r[s2],r[s3],r[s4],r[s5],r[s6],r[s7],r[s8],r[s9],r[s10],r[s11])
+local f=o[name]
+CALLEE=f
+return f(o,r[s1],r[s2],r[s3],r[s4],r[s5],r[s6],r[s7],r[s8],r[s9],r[s10],r[s11])
 end
 elseif n==12 then
 return function(r)
 local o=r[objSlot]
-return o[name](o,r[s1],r[s2],r[s3],r[s4],r[s5],r[s6],r[s7],r[s8],r[s9],r[s10],r[s11],r[s12])
+local f=o[name]
+CALLEE=f
+return f(o,r[s1],r[s2],r[s3],r[s4],r[s5],r[s6],r[s7],r[s8],r[s9],r[s10],r[s11],r[s12])
 end
 end
 end
@@ -1980,13 +2160,17 @@ if objSlot then
 return function(r)
 local o=r[objSlot]
 local values,count=collect(r)
-return o[name](o,unpack(values,1,count))
+local f=o[name]
+CALLEE=f
+return f(o,unpack(values,1,count))
 end
 end
 return function(r)
 local o=obj(r)
 local values,count=collect(r)
-return o[name](o,unpack(values,1,count))
+local f=o[name]
+CALLEE=f
+return f(o,unpack(values,1,count))
 end
 end
 local fnNode=node.fn
@@ -1995,53 +2179,75 @@ if fnNode.k=="Global"and n<=3 and not FENV_NAMES[fnNode.name]then
 local name,ei=fnNode.name,envIndex
 if n==0 then
 return function(r)
-return r[UPVALUES][ei][name]()
+local f=r[UPVALUES][ei][name]
+CALLEE=f
+return f()
 end
 elseif n==1 then
 return function(r)
-return r[UPVALUES][ei][name](a1(r))
+local f=r[UPVALUES][ei][name]
+CALLEE=f
+return f(a1(r))
 end
 elseif n==2 then
 return function(r)
-return r[UPVALUES][ei][name](a1(r),a2(r))
+local f=r[UPVALUES][ei][name]
+CALLEE=f
+return f(a1(r),a2(r))
 end
 end
 return function(r)
-return r[UPVALUES][ei][name](a1(r),a2(r),a3(r))
+local f=r[UPVALUES][ei][name]
+CALLEE=f
+return f(a1(r),a2(r),a3(r))
 end
 elseif fnSlot and n<=3 then
 if n==0 then
 return function(r)
-return r[fnSlot]()
+local f=r[fnSlot]
+CALLEE=f
+return f()
 end
 elseif n==1 then
 return function(r)
-return r[fnSlot](a1(r))
+local f=r[fnSlot]
+CALLEE=f
+return f(a1(r))
 end
 elseif n==2 then
 return function(r)
-return r[fnSlot](a1(r),a2(r))
+local f=r[fnSlot]
+CALLEE=f
+return f(a1(r),a2(r))
 end
 end
 return function(r)
-return r[fnSlot](a1(r),a2(r),a3(r))
+local f=r[fnSlot]
+CALLEE=f
+return f(a1(r),a2(r),a3(r))
 end
 end
 if fnNode.k=="Upvalue"and n<=3 then
 local index=fnNode.index
 if n==0 then
 return function(r)
-return r[UPVALUES][index][1]()
+local f=r[UPVALUES][index][1]
+CALLEE=f
+return f()
 end
 elseif n==1 then
 local s1=localSlot(argNodes[1])
 if s1 then
 return function(r)
-return r[UPVALUES][index][1](r[s1])
+local f=r[UPVALUES][index][1]
+CALLEE=f
+return f(r[s1])
 end
 end
 return function(r)
-return r[UPVALUES][index][1](a1(r))
+local f=r[UPVALUES][index][1]
+CALLEE=f
+return f(a1(r))
 end
 elseif n==2 then
 local s1,s2=localSlot(argNodes[1]),localSlot(argNodes[2])
@@ -2050,31 +2256,45 @@ if second.k=="Const"then
 local c=second.value
 if s1 then
 return function(r)
-return r[UPVALUES][index][1](r[s1],c)
+local f=r[UPVALUES][index][1]
+CALLEE=f
+return f(r[s1],c)
 end
 end
 return function(r)
-return r[UPVALUES][index][1](a1(r),c)
+local f=r[UPVALUES][index][1]
+CALLEE=f
+return f(a1(r),c)
 end
 elseif s1 and s2 then
 return function(r)
-return r[UPVALUES][index][1](r[s1],r[s2])
+local f=r[UPVALUES][index][1]
+CALLEE=f
+return f(r[s1],r[s2])
 end
 elseif s1 then
 return function(r)
-return r[UPVALUES][index][1](r[s1],a2(r))
+local f=r[UPVALUES][index][1]
+CALLEE=f
+return f(r[s1],a2(r))
 end
 elseif s2 then
 return function(r)
-return r[UPVALUES][index][1](a1(r),r[s2])
+local f=r[UPVALUES][index][1]
+CALLEE=f
+return f(a1(r),r[s2])
 end
 end
 return function(r)
-return r[UPVALUES][index][1](a1(r),a2(r))
+local f=r[UPVALUES][index][1]
+CALLEE=f
+return f(a1(r),a2(r))
 end
 end
 return function(r)
-return r[UPVALUES][index][1](a1(r),a2(r),a3(r))
+local f=r[UPVALUES][index][1]
+CALLEE=f
+return f(a1(r),a2(r),a3(r))
 end
 end
 if fnNode.k=="Index"and fnNode.key.k=="Const"and n>=1 and n<=3 then
@@ -2085,67 +2305,94 @@ local s1=localSlot(argNodes[1])
 if n==1 then
 if s1 then
 return function(r)
-return r[tableSlot][key](r[s1])
+local f=r[tableSlot][key]
+CALLEE=f
+return f(r[s1])
 end
 end
 return function(r)
-return r[tableSlot][key](a1(r))
+local f=r[tableSlot][key]
+CALLEE=f
+return f(a1(r))
 end
 elseif n==2 then
 local s2=localSlot(argNodes[2])
 if s1 and s2 then
 return function(r)
-return r[tableSlot][key](r[s1],r[s2])
+local f=r[tableSlot][key]
+CALLEE=f
+return f(r[s1],r[s2])
 end
 elseif s1 then
 return function(r)
-return r[tableSlot][key](r[s1],a2(r))
+local f=r[tableSlot][key]
+CALLEE=f
+return f(r[s1],a2(r))
 end
 end
 return function(r)
-return r[tableSlot][key](a1(r),a2(r))
+local f=r[tableSlot][key]
+CALLEE=f
+return f(a1(r),a2(r))
 end
 end
 return function(r)
-return r[tableSlot][key](a1(r),a2(r),a3(r))
+local f=r[tableSlot][key]
+CALLEE=f
+return f(a1(r),a2(r),a3(r))
 end
 elseif fnNode.obj.k=="Upvalue"then
 local index=fnNode.obj.index
 if n==1 then
 return function(r)
-return r[UPVALUES][index][1][key](a1(r))
+local f=r[UPVALUES][index][1][key]
+CALLEE=f
+return f(a1(r))
 end
 elseif n==2 then
 return function(r)
-return r[UPVALUES][index][1][key](a1(r),a2(r))
+local f=r[UPVALUES][index][1][key]
+CALLEE=f
+return f(a1(r),a2(r))
 end
 end
 return function(r)
-return r[UPVALUES][index][1][key](a1(r),a2(r),a3(r))
+local f=r[UPVALUES][index][1][key]
+CALLEE=f
+return f(a1(r),a2(r),a3(r))
 end
 end
 end
 local fn=compileExpr(fnNode)
 if n==0 then
 return function(r)
-return fn(r)()
+local f=fn(r)
+CALLEE=f
+return f()
 end
 elseif n==1 then
 return function(r)
-return fn(r)(a1(r))
+local f=fn(r)
+CALLEE=f
+return f(a1(r))
 end
 elseif n==2 then
 return function(r)
-return fn(r)(a1(r),a2(r))
+local f=fn(r)
+CALLEE=f
+return f(a1(r),a2(r))
 end
 elseif n==3 then
 return function(r)
-return fn(r)(a1(r),a2(r),a3(r))
+local f=fn(r)
+CALLEE=f
+return f(a1(r),a2(r),a3(r))
 end
 end
 return function(r)
 local f=fn(r)
 local values,count=collect(r)
+CALLEE=f
 return f(unpack(values,1,count))
 end
 end
@@ -2175,34 +2422,34 @@ local args=callNode.args
 if#args==1 then
 local a1=compileMulti(args[1])
 if callOnRight then
-if op=="+"then return function(r)return other(r)+fn(r)(a1(r))end
-elseif op=="-"then return function(r)return other(r)-fn(r)(a1(r))end
-elseif op=="*"then return function(r)return other(r)*fn(r)(a1(r))end
-elseif op=="/"then return function(r)return other(r)/fn(r)(a1(r))end
-elseif op==".."then return function(r)return other(r)..fn(r)(a1(r))end
+if op=="+"then return function(r)local x=other(r)local f=fn(r)CALLEE=f return x+f(a1(r))end
+elseif op=="-"then return function(r)local x=other(r)local f=fn(r)CALLEE=f return x-f(a1(r))end
+elseif op=="*"then return function(r)local x=other(r)local f=fn(r)CALLEE=f return x*f(a1(r))end
+elseif op=="/"then return function(r)local x=other(r)local f=fn(r)CALLEE=f return x/f(a1(r))end
+elseif op==".."then return function(r)local x=other(r)local f=fn(r)CALLEE=f return x..f(a1(r))end
 end
 end
-if op=="+"then return function(r)return fn(r)(a1(r))+other(r)end
-elseif op=="-"then return function(r)return fn(r)(a1(r))-other(r)end
-elseif op=="*"then return function(r)return fn(r)(a1(r))*other(r)end
-elseif op=="/"then return function(r)return fn(r)(a1(r))/other(r)end
-elseif op==".."then return function(r)return fn(r)(a1(r))..other(r)end
+if op=="+"then return function(r)local f=fn(r)CALLEE=f local y=f(a1(r))return y+other(r)end
+elseif op=="-"then return function(r)local f=fn(r)CALLEE=f local y=f(a1(r))return y-other(r)end
+elseif op=="*"then return function(r)local f=fn(r)CALLEE=f local y=f(a1(r))return y*other(r)end
+elseif op=="/"then return function(r)local f=fn(r)CALLEE=f local y=f(a1(r))return y/other(r)end
+elseif op==".."then return function(r)local f=fn(r)CALLEE=f local y=f(a1(r))return y..other(r)end
 end
 end
 local a1,a2=compileExpr(args[1]),compileMulti(args[2])
 if callOnRight then
-if op=="+"then return function(r)return other(r)+fn(r)(a1(r),a2(r))end
-elseif op=="-"then return function(r)return other(r)-fn(r)(a1(r),a2(r))end
-elseif op=="*"then return function(r)return other(r)*fn(r)(a1(r),a2(r))end
-elseif op=="/"then return function(r)return other(r)/fn(r)(a1(r),a2(r))end
-elseif op==".."then return function(r)return other(r)..fn(r)(a1(r),a2(r))end
+if op=="+"then return function(r)local x=other(r)local f=fn(r)CALLEE=f return x+f(a1(r),a2(r))end
+elseif op=="-"then return function(r)local x=other(r)local f=fn(r)CALLEE=f return x-f(a1(r),a2(r))end
+elseif op=="*"then return function(r)local x=other(r)local f=fn(r)CALLEE=f return x*f(a1(r),a2(r))end
+elseif op=="/"then return function(r)local x=other(r)local f=fn(r)CALLEE=f return x/f(a1(r),a2(r))end
+elseif op==".."then return function(r)local x=other(r)local f=fn(r)CALLEE=f return x..f(a1(r),a2(r))end
 end
 end
-if op=="+"then return function(r)return fn(r)(a1(r),a2(r))+other(r)end
-elseif op=="-"then return function(r)return fn(r)(a1(r),a2(r))-other(r)end
-elseif op=="*"then return function(r)return fn(r)(a1(r),a2(r))*other(r)end
-elseif op=="/"then return function(r)return fn(r)(a1(r),a2(r))/other(r)end
-elseif op==".."then return function(r)return fn(r)(a1(r),a2(r))..other(r)end
+if op=="+"then return function(r)local f=fn(r)CALLEE=f local y=f(a1(r),a2(r))return y+other(r)end
+elseif op=="-"then return function(r)local f=fn(r)CALLEE=f local y=f(a1(r),a2(r))return y-other(r)end
+elseif op=="*"then return function(r)local f=fn(r)CALLEE=f local y=f(a1(r),a2(r))return y*other(r)end
+elseif op=="/"then return function(r)local f=fn(r)CALLEE=f local y=f(a1(r),a2(r))return y/other(r)end
+elseif op==".."then return function(r)local f=fn(r)CALLEE=f local y=f(a1(r),a2(r))return y..other(r)end
 end
 end
 local s,t=localSlot(left),localSlot(right)
@@ -2581,17 +2828,23 @@ if not captured and valueNode.k=="Call"and#valueNode.args<=2 then
 local fn,args=compileExpr(valueNode.fn),valueNode.args
 if#args==0 then
 return mark(function(r)
-r[slot]=fn(r)()
+local f=fn(r)
+CALLEE=f
+r[slot]=f()
 end,valueNode.line)
 elseif#args==1 then
 local a1=compileMulti(args[1])
 return mark(function(r)
-r[slot]=fn(r)(a1(r))
+local f=fn(r)
+CALLEE=f
+r[slot]=f(a1(r))
 end,valueNode.line)
 end
 local a1,a2=compileExpr(args[1]),compileMulti(args[2])
 return mark(function(r)
-r[slot]=fn(r)(a1(r),a2(r))
+local f=fn(r)
+CALLEE=f
+r[slot]=f(a1(r),a2(r))
 end,valueNode.line)
 end
 local e=compileExpr(valueNode)
@@ -2930,6 +3183,7 @@ end
 return function(r)
 local f,s,control=getIterator(first3(r))
 while true do
+CALLEE=f
 local values=pack(f(s,control))
 local firstValue=values[1]
 if firstValue==nil then
@@ -3181,31 +3435,43 @@ local obj,name=compileExpr(callNode.obj),callNode.name
 if#args==0 then
 return mark(function(r)
 local o=obj(r)
-o[name](o)
+local f=o[name]
+CALLEE=f
+f(o)
 end,callNode.line)
 elseif#args==1 then
 return mark(function(r)
 local o=obj(r)
-o[name](o,a1(r))
+local f=o[name]
+CALLEE=f
+f(o,a1(r))
 end,callNode.line)
 end
 return mark(function(r)
 local o=obj(r)
-o[name](o,a1(r),a2(r))
+local f=o[name]
+CALLEE=f
+f(o,a1(r),a2(r))
 end,callNode.line)
 end
 local fn=compileExpr(callNode.fn)
 if#args==0 then
 return mark(function(r)
-fn(r)()
+local f=fn(r)
+CALLEE=f
+f()
 end,callNode.line)
 elseif#args==1 then
 return mark(function(r)
-fn(r)(a1(r))
+local f=fn(r)
+CALLEE=f
+f(a1(r))
 end,callNode.line)
 end
 return mark(function(r)
-fn(r)(a1(r),a2(r))
+local f=fn(r)
+CALLEE=f
+f(a1(r),a2(r))
 end,callNode.line)
 end
 local call=compileExpr(callNode)
@@ -3630,7 +3896,8 @@ end
 return
 end
 local function entry(...)
-if SITES[info(2,"f")]~=nil then
+if CALLEE==entry or SITES[info(2,"f")]~=nil then
+CALLEE=nil
 local varargs=if isVararg then pack(select(paramCount+1,...))else false
 local r={upvalues,varargs,false,...}
 for i=1,capturedCount do

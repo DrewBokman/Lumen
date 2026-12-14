@@ -5239,9 +5239,1612 @@ local function isBytecode(value)
 	return type(value) == "string" and sub(value, 1, #BYTECODE_SIGNATURE) == BYTECODE_SIGNATURE
 end
 
+--------------------------------------------------------------------------------
+-- 6. Luau bytecode: compile a script for Luau's own loader
+--------------------------------------------------------------------------------
+--[[
+	Lumen.toLuauBytecode turns the syntax tree into real Luau bytecode, the
+	format of Luau's own compiler (version 6, which every Luau since 2023
+	loads): luau_load, Lune's luau.load and LumenVM.luau run it.
+
+	It compiles as Luau's compiler does at optimization level 1, without the
+	optimizations that cannot change what a script does (constant folding,
+	fast calls to built-ins, imports): one instruction per operation, in the
+	order Luau evaluates them, with the same line numbers, function names
+	and closure sharing, so that errors, tracebacks and `f == g` come out
+	the same.
+
+	Registers. Each function has up to 255. Locals take the lowest ones, in
+	the order they are declared; temporaries go above the innermost local
+	and are released after each statement. A local captured by a closure
+	stays in its register: the closure gets its value (CAPTURE_VAL) if the
+	local is never assigned after its declaration, or a reference to the
+	register (CAPTURE_REF) that CLOSEUPVALS closes when the local goes out
+	of scope.
+]]
+
+local bor, band, lshift, rshift = bit32.bor, bit32.band, bit32.lshift, bit32.rshift
+local LBC_VERSION, LBC_TYPES_VERSION = 6, 1
+local LOP = {} -- opcode name -> number, in the order of Luau's Bytecode.h
+for number, name in {
+	"NOP", "BREAK", "LOADNIL", "LOADB", "LOADN", "LOADK", "MOVE", "GETGLOBAL", "SETGLOBAL",
+	"GETUPVAL", "SETUPVAL", "CLOSEUPVALS", "GETIMPORT", "GETTABLE", "SETTABLE", "GETTABLEKS",
+	"SETTABLEKS", "GETTABLEN", "SETTABLEN", "NEWCLOSURE", "NAMECALL", "CALL", "RETURN", "JUMP",
+	"JUMPBACK", "JUMPIF", "JUMPIFNOT", "JUMPIFEQ", "JUMPIFLE", "JUMPIFLT", "JUMPIFNOTEQ",
+	"JUMPIFNOTLE", "JUMPIFNOTLT", "ADD", "SUB", "MUL", "DIV", "MOD", "POW", "ADDK", "SUBK",
+	"MULK", "DIVK", "MODK", "POWK", "AND", "OR", "ANDK", "ORK", "CONCAT", "NOT", "MINUS",
+	"LENGTH", "NEWTABLE", "DUPTABLE", "SETLIST", "FORNPREP", "FORNLOOP", "FORGLOOP",
+	"FORGPREP_INEXT", "FASTCALL3", "FORGPREP_NEXT", "NATIVECALL", "GETVARARGS", "DUPCLOSURE",
+	"PREPVARARGS", "LOADKX", "JUMPX", "FASTCALL", "COVERAGE", "CAPTURE", "SUBRK", "DIVRK",
+	"FASTCALL1", "FASTCALL2", "FASTCALL2K", "FORGPREP", "JUMPXEQKNIL", "JUMPXEQKB",
+	"JUMPXEQKN", "JUMPXEQKS", "IDIV", "IDIVK",
+} do
+	LOP[name] = number - 1
+end
+local LOP_HAS_AUX = {}
+for _, name in {
+	"GETGLOBAL", "SETGLOBAL", "GETIMPORT", "GETTABLEKS", "SETTABLEKS", "NAMECALL", "JUMPIFEQ", "JUMPIFLE", "JUMPIFLT",
+	"JUMPIFNOTEQ", "JUMPIFNOTLE", "JUMPIFNOTLT", "NEWTABLE", "SETLIST", "FORGLOOP", "LOADKX",
+} do
+	LOP_HAS_AUX[LOP[name]] = true
+end
+local CAPTURE_VAL, CAPTURE_REF, CAPTURE_UPVAL = 0, 1, 2
+local MAX_REGISTERS = 255
+local ARITHMETIC_LOP = { ["+"] = "ADD", ["-"] = "SUB", ["*"] = "MUL", ["/"] = "DIV", ["%"] = "MOD", ["^"] = "POW", ["//"] = "IDIV" }
+local COMPARISON = { ["=="] = true, ["~="] = true, ["<"] = true, ["<="] = true, [">"] = true, [">="] = true }
+
+local function isMultiValue(node)
+	local k = node.k
+	return k == "Call" or k == "Method" or k == "Vararg"
+end
+
+--[[
+	First pass over the tree: for every local, whether it is assigned after
+	its declaration (`written`), how deep in functions and loops it is
+	declared and the function it starts as (for closure sharing); for every
+	function, the locals its upvalues refer to (`upvalueVars`). Also whether
+	the script names getfenv or setfenv, which turns closure sharing off.
+]]
+local function analyze(main)
+	local fenvUsed = false
+	local walkExpr, walkBlock
+
+	local function declare(context, var, init)
+		context.slotVar[var.slot] = var
+		var.written = false
+		var.functionDepth, var.loopDepth = context.depth, context.loops
+		var.init = if init and init.k == "Function" then init else nil
+		var.initExpr = init
+	end
+
+	local function markWritten(context, target)
+		if target.k == "LocalVar" then
+			target.var.written = true
+		elseif target.k == "Upvalue" then
+			context.upvalueVars[target.index].written = true
+		end
+	end
+
+	local function walkFunction(node, parent)
+		local context = { slotVar = {}, upvalueVars = {}, depth = if parent then parent.depth + 1 else 0, loops = 0 }
+		for i, desc in node.upvals do
+			context.upvalueVars[i] = if desc.fromParentLocal then parent.slotVar[desc.index] else parent.upvalueVars[desc.index]
+		end
+		node.upvalueVars = context.upvalueVars
+		for _, var in node.params do
+			declare(context, var)
+		end
+		walkBlock(node.body, context)
+	end
+
+	local function walkList(list, context)
+		for _, node in list do
+			walkExpr(node, context)
+		end
+	end
+
+	walkExpr = function(node, context)
+		local k = node.k
+		if k == "Global" then
+			if node.name == "getfenv" or node.name == "setfenv" then
+				fenvUsed = true
+			end
+		elseif k == "Index" then
+			walkExpr(node.obj, context)
+			walkExpr(node.key, context)
+		elseif k == "Call" then
+			walkExpr(node.fn, context)
+			walkList(node.args, context)
+		elseif k == "Method" then
+			walkExpr(node.obj, context)
+			walkList(node.args, context)
+		elseif k == "Function" then
+			walkFunction(node, context)
+		elseif k == "Paren" then
+			walkExpr(node.inner, context)
+		elseif k == "Binary" then
+			walkExpr(node.left, context)
+			walkExpr(node.right, context)
+		elseif k == "Unary" then
+			walkExpr(node.operand, context)
+		elseif k == "Table" then
+			for _, item in node.items do
+				if item.key then
+					walkExpr(item.key, context)
+				end
+				walkExpr(item.value, context)
+			end
+		elseif k == "IfExpr" then
+			walkList(node.conds, context)
+			walkList(node.values, context)
+			walkExpr(node.elseValue, context)
+		elseif k == "Interpolated" then
+			walkList(node.exprs, context)
+		end
+	end
+
+	walkBlock = function(list, context)
+		for _, node in list do
+			local k = node.k
+			if k == "Local" then
+				walkList(node.exprs, context)
+				local count = #node.exprs
+				for i, var in node.vars do
+					-- A call or `...` that is not last gives one value; last, it
+					-- gives this and the following locals theirs.
+					local init = node.exprs[i]
+					if init and i == count and isMultiValue(init) and i < #node.vars then
+						init = nil
+					end
+					declare(context, var, init)
+				end
+			elseif k == "LocalFunction" then
+				declare(context, node.var, node.func)
+				walkExpr(node.func, context)
+			elseif k == "Assign" then
+				for _, target in node.targets do
+					walkExpr(target, context)
+					markWritten(context, target)
+				end
+				walkList(node.exprs, context)
+			elseif k == "CompoundAssign" then
+				walkExpr(node.target, context)
+				markWritten(context, node.target)
+				walkExpr(node.value, context)
+			elseif k == "CallStatement" then
+				walkExpr(node.call, context)
+			elseif k == "Do" then
+				walkBlock(node.body, context)
+			elseif k == "While" or k == "Repeat" then
+				if k == "While" then
+					walkExpr(node.cond, context)
+				end
+				context.loops += 1
+				walkBlock(node.body, context)
+				if k == "Repeat" then
+					walkExpr(node.cond, context)
+				end
+				context.loops -= 1
+			elseif k == "If" then
+				walkList(node.conds, context)
+				for _, block in node.blocks do
+					walkBlock(block, context)
+				end
+				if node.elseBlock then
+					walkBlock(node.elseBlock, context)
+				end
+			elseif k == "NumericFor" then
+				walkExpr(node.start, context)
+				walkExpr(node.limit, context)
+				if node.step then
+					walkExpr(node.step, context)
+				end
+				context.loops += 1
+				declare(context, node.var)
+				walkBlock(node.body, context)
+				context.loops -= 1
+			elseif k == "GenericFor" then
+				walkList(node.exprs, context)
+				context.loops += 1
+				for _, var in node.vars do
+					declare(context, var)
+				end
+				walkBlock(node.body, context)
+				context.loops -= 1
+			elseif k == "Return" then
+				walkList(node.exprs, context)
+			end
+		end
+	end
+
+	walkFunction(main, nil)
+	return fenvUsed
+end
+
+-- Compiles the syntax tree of a whole script (from parse) to Luau bytecode.
+-- Errors as "chunk:line: message" when a function needs more registers than
+-- Luau allows.
+local function compileLuau(main, chunkName: string): string
+	local fenvUsed = analyze(main)
+	local protos = {} -- every function's compiled form, children before parents
+	local strings, stringIds = {}, {}
+	local varReg = {} -- local -> its register
+	local shareable = {} -- function node -> whether DUPCLOSURE may reuse its closures
+	local folded = {} -- expression -> { whether it is a constant, its value }
+
+	local function stringId(s)
+		local id = stringIds[s]
+		if id == nil then
+			id = #strings + 1
+			strings[id] = s
+			stringIds[s] = id
+		end
+		return id
+	end
+
+	-- Luau's rule for sharing a closure (DUPCLOSURE): every upvalue keeps
+	-- its value, and is a top-level local outside loops or a function that
+	-- is itself shared.
+	local function canShare(node)
+		local known = shareable[node]
+		if known ~= nil then
+			return known
+		end
+		shareable[node] = false -- while deciding: a cycle shares nothing
+		if fenvUsed then
+			return false
+		end
+		for _, var in node.upvalueVars do
+			if var.written then
+				return false
+			end
+			if var.functionDepth ~= 0 or var.loopDepth ~= 0 then
+				local init = var.init
+				if init == nil or (init ~= node and not canShare(init)) then
+					return false
+				end
+			end
+		end
+		shareable[node] = true
+		return true
+	end
+
+	local compileFunction
+
+	compileFunction = function(node)
+		local code, lines = {}, {}
+		local constants, constantIds = {}, {}
+		local children = {} -- global ids of the functions made here
+		local line = if node.line and node.line > 0 then node.line else 1
+		local freeReg, maxStack = 0, 0
+		local localTop = 0 -- registers below this hold locals (or loop state)
+		local active, activeCount = {}, 0
+		local loops = {}
+		local upvalueVars = node.upvalueVars
+
+		local function fail(message)
+			error(format("%s:%d: %s", chunkName, line, message), 0)
+		end
+
+		------------------------------------------------------------ emitting
+
+		local function emit(word)
+			local n = #code + 1
+			code[n] = word
+			lines[n] = line
+			return n
+		end
+		local function emitABC(op, a, b, c)
+			return emit(bor(LOP[op], lshift(a, 8), lshift(b, 16), lshift(c, 24)))
+		end
+		local function emitAD(op, a, d)
+			return emit(bor(LOP[op], lshift(a, 8), lshift(band(d, 0xffff), 16)))
+		end
+
+		local function constant(key, tag, value)
+			local id = constantIds[key]
+			if id == nil then
+				id = #constants
+				constants[id + 1] = { tag, value }
+				constantIds[key] = id
+			end
+			return id
+		end
+		-- Strings and numbers have maps of their own: they are most constants,
+		-- and need no key built.
+		local stringConstantIds, numberIds = {}, {}
+		local function stringConstant(s)
+			local id = stringConstantIds[s]
+			if id == nil then
+				id = #constants
+				constants[id + 1] = { 3, stringId(s) }
+				stringConstantIds[s] = id
+			end
+			return id
+		end
+		local function numberConstant(n)
+			if n ~= n or n == 0 then -- NaN is not a table key; 0 and -0 are one key
+				return constant(if n ~= n then "nan" elseif 1 / n < 0 then "-0" else "0", 2, n)
+			end
+			local id = numberIds[n]
+			if id == nil then
+				id = #constants
+				constants[id + 1] = { 2, n }
+				numberIds[n] = id
+			end
+			return id
+		end
+
+		local function allocate(count)
+			local reg = freeReg
+			freeReg += count
+			if freeReg > MAX_REGISTERS then
+				fail(format("Out of registers when trying to allocate %d registers: exceeded limit %d", count, MAX_REGISTERS))
+			end
+			if freeReg > maxStack then
+				maxStack = freeReg
+			end
+			return reg
+		end
+
+		-- Jumps: emitted with offset 0, patched once the target is known. A
+		-- target more than 32,767 instructions away is fixed at the end (see
+		-- expandJumps).
+		local jumpTargets = {} -- jump instruction -> its target
+		local hasLongJumps = false
+		local function here()
+			return #code + 1
+		end
+		local function patch(at, target)
+			jumpTargets[at] = target
+			local offset = target - (at + 1)
+			if offset < -32768 or offset > 32767 then
+				hasLongJumps = true
+				return
+			end
+			code[at] = bor(band(code[at], 0xffff), lshift(band(offset, 0xffff), 16))
+		end
+		local function patchAll(list, target)
+			for _, at in list do
+				patch(at, target)
+			end
+		end
+		local function jumpBack(op, a, target)
+			local at = emitAD(op, a, 0)
+			patch(at, target)
+			return at
+		end
+
+		------------------------------------------------------------ scopes
+
+		local function activate(var, reg)
+			activeCount += 1
+			active[activeCount] = var
+			varReg[var] = reg
+			if reg + 1 > localTop then
+				localTop = reg + 1
+			end
+		end
+
+		local function openScope()
+			return { count = activeCount, top = localTop }
+		end
+
+		-- Whether a local declared since `scope` was opened is captured by
+		-- reference, so that leaving the scope must close it.
+		local function needsClose(scope)
+			for i = scope.count + 1, activeCount do
+				local var = active[i]
+				if var.captured and var.written then
+					return true
+				end
+			end
+			return false
+		end
+
+		-- Before returning: Luau's RETURN leaves upvalues open, so every local
+		-- captured by reference is closed first.
+		local function closeForReturn()
+			for i = 1, activeCount do
+				local var = active[i]
+				if var.captured and var.written then
+					emitABC("CLOSEUPVALS", varReg[var], 0, 0)
+					return
+				end
+			end
+		end
+
+		local function closeScope(scope, emitClose)
+			if emitClose and needsClose(scope) then
+				emitABC("CLOSEUPVALS", scope.top, 0, 0)
+			end
+			activeCount, localTop = scope.count, scope.top
+			freeReg = localTop
+		end
+
+		------------------------------------------------------------ expressions
+
+		local exprTo, exprAny, exprMulti, compileCall, condition, block, operand, importOf
+
+		local function loadNumber(n, target)
+			if n == math.floor(n) and n >= -32768 and n <= 32767 and not (n == 0 and 1 / n < 0) then
+				emitAD("LOADN", target, n)
+			else
+				local id = numberConstant(n)
+				if id <= 32767 then
+					emitAD("LOADK", target, id)
+				else
+					emitAD("LOADKX", target, 0)
+					emit(id)
+				end
+			end
+		end
+
+		local function loadConstant(value, target)
+			local kind = type(value)
+			if value == nil then
+				emitABC("LOADNIL", target, 0, 0)
+			elseif kind == "boolean" then
+				emitABC("LOADB", target, if value then 1 else 0, 0)
+			elseif kind == "number" then
+				loadNumber(value, target)
+			else
+				local id = stringConstant(value)
+				if id <= 32767 then
+					emitAD("LOADK", target, id)
+				else
+					emitAD("LOADKX", target, 0)
+					emit(id)
+				end
+			end
+		end
+
+		-- A key that fits in the instruction: ("string", constant id),
+		-- ("number", n) for 1..256, or nil.
+		local function constantKey(key)
+			if key.k == "Const" then
+				local value = key.value
+				if type(value) == "string" then
+					return "string", stringConstant(value)
+				elseif type(value) == "number" and value >= 1 and value <= 256 and value == math.floor(value) then
+					return "number", value
+				end
+			end
+			return nil
+		end
+
+		local function closure(fnNode, target)
+			local id = compileFunction(fnNode)
+			children[#children + 1] = id
+			if canShare(fnNode) then
+				emitAD("DUPCLOSURE", target, constant("c" .. id, 6, id))
+			else
+				emitAD("NEWCLOSURE", target, #children - 1)
+			end
+			for i, desc in fnNode.upvals do
+				if desc.fromParentLocal then
+					local var = fnNode.upvalueVars[i]
+					emitABC("CAPTURE", if var.written then CAPTURE_REF else CAPTURE_VAL, varReg[var], 0)
+				else
+					emitABC("CAPTURE", CAPTURE_UPVAL, desc.index - 1, 0)
+				end
+			end
+		end
+
+		-- Operands of a concatenation chain (`a .. b .. c` is a .. (b .. c)),
+		-- and the line of its last operand, where Luau reports an error.
+		local function concatOperands(node, list)
+			list[#list + 1] = node.left
+			local right = node.right
+			if right.k == "Binary" and right.op == ".." then
+				return concatOperands(right, list)
+			end
+			list[#list + 1] = right
+			return list, node.line
+		end
+
+		local function compileTable(node, target)
+			local items = node.items
+			local hashCount, arrayCount = 0, 0
+			for _, item in items do
+				if item.key then
+					hashCount += 1
+				else
+					arrayCount += 1
+				end
+			end
+			local hashLog = 0
+			while lshift(1, hashLog) < hashCount do
+				hashLog += 1
+			end
+			emitABC("NEWTABLE", target, if hashCount == 0 then 0 else hashLog + 1, 0)
+			emit(arrayCount)
+			local pendingBase, pending, nextIndex = 0, 0, 1
+			local function flush()
+				if pending > 0 then
+					emitABC("SETLIST", target, pendingBase, pending + 1)
+					emit(nextIndex)
+					nextIndex += pending
+					pending = 0
+					freeReg = pendingBase
+				end
+			end
+			for i, item in items do
+				if item.key == nil then
+					if pending == 0 then
+						pendingBase = freeReg
+					end
+					if i == #items and isMultiValue(item.value) then
+						exprMulti(item.value, allocate(1), -1)
+						emitABC("SETLIST", target, pendingBase, 0)
+						emit(nextIndex)
+						pending = 0
+						freeReg = pendingBase
+					else
+						exprTo(item.value, allocate(1))
+						pending += 1
+						if pending == 16 then
+							flush()
+						end
+					end
+				else
+					flush()
+					local saved = freeReg
+					local keyKind, keyValue = constantKey(item.key)
+					if keyKind == "string" then
+						local value = exprAny(item.value)
+						emitABC("SETTABLEKS", value, target, 0)
+						emit(keyValue)
+					elseif keyKind == "number" then
+						local value = exprAny(item.value)
+						emitABC("SETTABLEN", value, target, keyValue - 1)
+					else
+						local key = exprAny(item.key)
+						local value = exprAny(item.value)
+						emitABC("SETTABLE", value, target, key)
+					end
+					freeReg = saved
+				end
+			end
+			flush()
+		end
+
+		local function interpolated(node, target)
+			local parts = {}
+			for i, s in node.strings do
+				parts[i] = (string.gsub(s, "%%", "%%%%"))
+			end
+			local base = allocate(2)
+			emitAD("LOADK", base, stringConstant(table.concat(parts, "%*")))
+			for _, e in node.exprs do
+				exprTo(e, allocate(1))
+			end
+			emitABC("NAMECALL", base, base, 0)
+			emit(stringConstant("format"))
+			emitABC("CALL", base, #node.exprs + 2, 2)
+			if target ~= base then
+				emitABC("MOVE", target, base, 0)
+			end
+		end
+
+		-- Constant folding, as Luau does it: a local that is never assigned
+		-- after its declaration and starts as a constant is that constant, and
+		-- arithmetic on numbers, `..` on strings, `-` and `not` on constants
+		-- are worked out here. Only operations that cannot fail are folded,
+		-- and Luau's own operators compute them, so the results are those the
+		-- script would get.
+		local function constantOf(node)
+			local known = folded[node]
+			if known ~= nil then
+				return known[1], known[2]
+			end
+			local ok, value = false, nil
+			local k = node.k
+			if k == "Const" then
+				ok, value = true, node.value
+			elseif k == "Paren" then
+				ok, value = constantOf(node.inner)
+			elseif k == "LocalVar" then
+				local var = node.var
+				if not var.written and var.initExpr and not isMultiValue(var.initExpr) then
+					folded[node] = { false } -- a local cannot start as itself; guards cycles
+					ok, value = constantOf(var.initExpr)
+				end
+			elseif k == "Unary" then
+				local isConstant, operandValue = constantOf(node.operand)
+				if isConstant then
+					if node.op == "not" then
+						ok, value = true, not operandValue
+					elseif node.op == "-" and type(operandValue) == "number" then
+						ok, value = true, -operandValue
+					end
+				end
+			elseif k == "Binary" then
+				local op = node.op
+				if op == ".." or ARITHMETIC_LOP[op] then
+					local leftConstant, left = constantOf(node.left)
+					if leftConstant then
+						local rightConstant, right = constantOf(node.right)
+						if rightConstant then
+							if op == ".." then
+								if type(left) == "string" and type(right) == "string" then
+									ok, value = true, left .. right
+								end
+							elseif type(left) == "number" and type(right) == "number" then
+								ok = true
+								if op == "+" then
+									value = left + right
+								elseif op == "-" then
+									value = left - right
+								elseif op == "*" then
+									value = left * right
+								elseif op == "/" then
+									value = left / right
+								elseif op == "%" then
+									value = left % right
+								elseif op == "^" then
+									value = left ^ right
+								else
+									value = left // right
+								end
+							end
+						end
+					end
+				end
+			end
+			folded[node] = { ok, value }
+			return ok, value
+		end
+
+		-- For a global or a field of one, up to two levels (`print`,
+		-- `math.floor`, `a.b.c`), with no getfenv or setfenv in the script:
+		-- the import constant and the word GETIMPORT carries, as Luau makes
+		-- them.
+		function importOf(node)
+			if fenvUsed then
+				return nil
+			end
+			local names = {}
+			while node.k == "Index" do
+				local key = node.key
+				if key.k ~= "Const" or type(key.value) ~= "string" then
+					return nil
+				end
+				table.insert(names, 1, key.value)
+				node = node.obj
+			end
+			if node.k ~= "Global" or #names > 2 then
+				return nil
+			end
+			table.insert(names, 1, node.name)
+			local path = lshift(#names, 30)
+			local key = "i"
+			for i, name in names do
+				local id = stringConstant(name)
+				if id >= 1024 then
+					return nil
+				end
+				path = bor(path, lshift(id, 20 - (i - 1) * 10))
+				key ..= "." .. name
+			end
+			local id = constant(key, 4, path)
+			if id > 32767 then
+				return nil
+			end
+			return id, path
+		end
+
+		-- The value of `node` in register `target`.
+		exprTo = function(node, target)
+			local k = node.k
+			local saved = freeReg
+			if k ~= "Const" and (k == "LocalVar" or k == "Binary" or k == "Unary" or k == "Paren") then
+				local isConstant, value = constantOf(node)
+				if isConstant then
+					loadConstant(value, target)
+					return
+				end
+			end
+			if k == "Const" then
+				loadConstant(node.value, target)
+			elseif k == "LocalVar" then
+				local reg = varReg[node.var]
+				if reg ~= target then
+					emitABC("MOVE", target, reg, 0)
+				end
+			elseif k == "Upvalue" then
+				emitABC("GETUPVAL", target, node.index - 1, 0)
+			elseif k == "Global" then
+				local id, path = importOf(node)
+				if id then
+					emitAD("GETIMPORT", target, id)
+					emit(path)
+				else
+					emitABC("GETGLOBAL", target, 0, 0)
+					emit(stringConstant(node.name))
+				end
+			elseif k == "Vararg" then
+				emitABC("GETVARARGS", target, 2, 0)
+			elseif k == "Index" and importOf(node) then
+				-- `math.floor`: one instruction, which Luau resolves once.
+				local id, path = importOf(node)
+				line = node.line or line
+				emitAD("GETIMPORT", target, id)
+				emit(path)
+			elseif k == "Index" then
+				local obj = operand(node.obj, target)
+				local keyKind, keyValue = constantKey(node.key)
+				if keyKind == nil then
+					local key = exprAny(node.key)
+					line = node.line or line
+					emitABC("GETTABLE", target, obj, key)
+				else
+					line = node.line or line
+					if keyKind == "string" then
+						emitABC("GETTABLEKS", target, obj, 0)
+						emit(keyValue)
+					else
+						emitABC("GETTABLEN", target, obj, keyValue - 1)
+					end
+				end
+			elseif k == "Call" or k == "Method" or k == "Interpolated" then
+				-- A call puts its result where the function was: build it in
+				-- `target` itself when that is the newest temporary.
+				local onTop = target >= localTop and target == freeReg - 1
+				if k == "Interpolated" then
+					if onTop then
+						freeReg = target
+					end
+					interpolated(node, target)
+				else
+					local base = compileCall(node, 1, if onTop then target else nil)
+					if base ~= target then
+						emitABC("MOVE", target, base, 0)
+					end
+				end
+			elseif k == "Function" then
+				closure(node, target)
+			elseif k == "Paren" then
+				exprTo(node.inner, target)
+			elseif k == "Binary" then
+				local op = node.op
+				if op == "and" or op == "or" then
+					exprTo(node.left, target)
+					local skip = emitAD(if op == "and" then "JUMPIFNOT" else "JUMPIF", target, 0)
+					exprTo(node.right, target)
+					patch(skip, here())
+				elseif op == ".." then
+					local operands, lastLine = concatOperands(node, {})
+					-- One CONCAT joins consecutive registers. A chain too long for
+					-- the registers left joins its tail first, into one register:
+					-- the same order Luau joins in.
+					local function join(from, into)
+						local count = #operands - from + 1
+						local room = MAX_REGISTERS - freeReg - 8
+						local direct = if count <= room then count else math.max(room - 1, 1)
+						local base = allocate(direct + (if direct < count then 1 else 0))
+						for i = 0, direct - 1 do
+							exprTo(operands[from + i], base + i)
+						end
+						local last = base + direct - 1
+						if direct < count then
+							last += 1
+							join(from + direct, last)
+						end
+						line = lastLine or line
+						emitABC("CONCAT", into, base, last)
+					end
+					join(1, target)
+				elseif COMPARISON[op] then
+					local jumps = condition(node, true)
+					emitABC("LOADB", target, 0, 1)
+					patchAll(jumps, here())
+					emitABC("LOADB", target, 1, 0)
+				else
+					local left = operand(node.left, target)
+					local right = node.right
+					local id = if right.k == "Const" and type(right.value) == "number" then numberConstant(right.value) else nil
+					if id and id <= 255 then
+						line = node.line or line
+						emitABC(ARITHMETIC_LOP[op] .. "K", target, left, id)
+					else
+						local rightReg = exprAny(right)
+						line = node.line or line
+						emitABC(ARITHMETIC_LOP[op], target, left, rightReg)
+					end
+				end
+			elseif k == "Unary" then
+				local value = operand(node.operand, target)
+				line = node.line or line
+				emitABC(if node.op == "not" then "NOT" elseif node.op == "-" then "MINUS" else "LENGTH", target, value, 0)
+			elseif k == "Table" then
+				compileTable(node, target)
+			elseif k == "IfExpr" then
+				local exits = {}
+				for i, cond in node.conds do
+					local otherwise = condition(cond, false)
+					exprTo(node.values[i], target)
+					exits[#exits + 1] = emitAD("JUMP", 0, 0)
+					patchAll(otherwise, here())
+				end
+				exprTo(node.elseValue, target)
+				patchAll(exits, here())
+			else
+				error("cannot compile " .. tostring(k))
+			end
+			freeReg = saved
+		end
+
+		-- A register holding the value of `node` as an operand of an
+		-- operation whose result goes to `target`: a local's own register, or
+		-- `target` itself when it is a temporary (so that `a + b + c` and
+		-- `t.x.y.z` use one register however long they are), or else a new
+		-- temporary.
+		operand = function(node, target)
+			if node.k == "LocalVar" then
+				return varReg[node.var]
+			elseif target >= localTop then
+				exprTo(node, target)
+				return target
+			end
+			return exprAny(node)
+		end
+
+		-- A register holding the value of `node`: a local's own register, or
+		-- a new temporary.
+		exprAny = function(node)
+			if node.k == "LocalVar" then
+				return varReg[node.var]
+			end
+			local reg = allocate(1)
+			exprTo(node, reg)
+			freeReg = reg + 1
+			return reg
+		end
+
+		-- `count` values of `node` (all of them for -1) from register
+		-- `target`, which must be the newest temporary.
+		exprMulti = function(node, target, count)
+			local k = node.k
+			if k == "Call" or k == "Method" then
+				compileCall(node, count, target)
+			elseif k == "Vararg" then
+				emitABC("GETVARARGS", target, count + 1, 0)
+			else
+				exprTo(node, target)
+				for i = 1, count - 1 do
+					emitABC("LOADNIL", target + i, 0, 0)
+				end
+			end
+			if count > 0 then
+				freeReg = target + count
+				if freeReg > maxStack then
+					maxStack = freeReg
+				end
+			end
+		end
+
+		-- Evaluates `exprs` into registers from `base` (the next free one),
+		-- giving exactly `want` values, or every value for -1.
+		local function exprList(exprs, base, want)
+			freeReg = base
+			local count = #exprs
+			for i, e in exprs do
+				if i == count and isMultiValue(e) then
+					local needed = if want < 0 then -1 else math.max(want - (i - 1), 0)
+					exprMulti(e, allocate(1), needed)
+					if needed >= 0 then
+						freeReg = base + math.max(want, i - 1 + needed)
+					end
+					return
+				end
+				exprTo(e, allocate(1))
+			end
+			for i = count, want - 1 do
+				emitABC("LOADNIL", allocate(1), 0, 0)
+			end
+		end
+
+		-- Calls `node` with its function in `base` (default: the next free
+		-- register) and the arguments after it. Returns `base`, where the
+		-- `results` results (-1: all) start.
+		compileCall = function(node, results, base)
+			if base == nil then
+				base = freeReg
+			end
+			freeReg = base
+			allocate(1)
+			local isMethod = node.k == "Method"
+			local objReg
+			if isMethod then
+				allocate(1)
+				if node.obj.k == "LocalVar" then
+					objReg = varReg[node.obj.var]
+				else
+					objReg = base + 1
+					exprTo(node.obj, objReg)
+				end
+			else
+				exprTo(node.fn, base)
+			end
+			local args = node.args
+			local argCount = #args + (if isMethod then 1 else 0)
+			for i, arg in args do
+				if i == #args and isMultiValue(arg) then
+					exprMulti(arg, allocate(1), -1)
+					argCount = -1
+				else
+					exprTo(arg, allocate(1))
+				end
+			end
+			line = node.line or line
+			if isMethod then
+				emitABC("NAMECALL", base, objReg, 0)
+				emit(stringConstant(node.name))
+			end
+			emitABC("CALL", base, argCount + 1, results + 1)
+			freeReg = base + math.max(results, 0)
+			return base
+		end
+
+		-- Emits jumps taken when the truth of `node` is `when`, and returns
+		-- them; otherwise execution falls through.
+		condition = function(node, when)
+			local k = node.k
+			if k == "Paren" then
+				return condition(node.inner, when)
+			elseif k == "Const" then
+				if (node.value ~= nil and node.value ~= false) == when then
+					return { emitAD("JUMP", 0, 0) }
+				end
+				return {}
+			elseif k == "Unary" and node.op == "not" then
+				return condition(node.operand, not when)
+			elseif k == "Binary" then
+				local op = node.op
+				if op == "and" or op == "or" then
+					if (op == "and") ~= when then
+						-- and/false, or/true: either side settles it.
+						local jumps = condition(node.left, when)
+						for _, at in condition(node.right, when) do
+							jumps[#jumps + 1] = at
+						end
+						return jumps
+					end
+					local skip = condition(node.left, not when)
+					local jumps = condition(node.right, when)
+					patchAll(skip, here())
+					return jumps
+				elseif COMPARISON[op] then
+					local saved = freeReg
+					local left = exprAny(node.left)
+					local right = exprAny(node.right)
+					freeReg = saved
+					if op == ">" or op == ">=" then
+						left, right = right, left
+						op = if op == ">" then "<" else "<="
+					end
+					local name
+					if op == "==" or op == "~=" then
+						name = if (op == "==") == when then "JUMPIFEQ" else "JUMPIFNOTEQ"
+					elseif op == "<" then
+						name = if when then "JUMPIFLT" else "JUMPIFNOTLT"
+					else
+						name = if when then "JUMPIFLE" else "JUMPIFNOTLE"
+					end
+					line = node.line or line
+					local at = emitAD(name, left, 0)
+					emit(right)
+					return { at }
+				end
+			end
+			local saved = freeReg
+			local reg = exprAny(node)
+			freeReg = saved
+			return { emitAD(if when then "JUMPIF" else "JUMPIFNOT", reg, 0) }
+		end
+
+		------------------------------------------------------------ assignments
+
+		-- Evaluates the parts of an assignment target and returns how to store
+		-- into it.
+		-- `assigned`: locals the same statement assigns, whose registers must
+		-- not stand for a table or key that is read before them.
+		local function lvalue(target, assigned)
+			local function part(node)
+				if assigned and node.k == "LocalVar" and assigned[node.var] then
+					local reg = allocate(1)
+					emitABC("MOVE", reg, varReg[node.var], 0)
+					return reg
+				end
+				return exprAny(node)
+			end
+			local k = target.k
+			if k == "LocalVar" then
+				return { kind = "local", reg = varReg[target.var] }
+			elseif k == "Upvalue" then
+				return { kind = "upvalue", index = target.index - 1 }
+			elseif k == "Global" then
+				return { kind = "global", id = stringConstant(target.name) }
+			end
+			local obj = part(target.obj)
+			local keyKind, keyValue = constantKey(target.key)
+			if keyKind == "string" then
+				return { kind = "field", obj = obj, id = keyValue, line = target.line }
+			elseif keyKind == "number" then
+				return { kind = "number", obj = obj, n = keyValue, line = target.line }
+			end
+			return { kind = "index", obj = obj, key = part(target.key), line = target.line }
+		end
+
+		local function store(place, value)
+			local kind = place.kind
+			if kind == "local" then
+				if place.reg ~= value then
+					emitABC("MOVE", place.reg, value, 0)
+				end
+			elseif kind == "upvalue" then
+				emitABC("SETUPVAL", value, place.index, 0)
+			elseif kind == "global" then
+				emitABC("SETGLOBAL", value, 0, 0)
+				emit(place.id)
+			else
+				line = place.line or line
+				if kind == "field" then
+					emitABC("SETTABLEKS", value, place.obj, 0)
+					emit(place.id)
+				elseif kind == "number" then
+					emitABC("SETTABLEN", value, place.obj, place.n - 1)
+				else
+					emitABC("SETTABLE", value, place.obj, place.key)
+				end
+			end
+		end
+
+		-- The current value of an assignment target, for compound assignment.
+		local function load(place, target)
+			local kind = place.kind
+			if kind == "upvalue" then
+				emitABC("GETUPVAL", target, place.index, 0)
+			elseif kind == "global" then
+				emitABC("GETGLOBAL", target, 0, 0)
+				emit(place.id)
+			else
+				line = place.line or line
+				if kind == "field" then
+					emitABC("GETTABLEKS", target, place.obj, 0)
+					emit(place.id)
+				elseif kind == "number" then
+					emitABC("GETTABLEN", target, place.obj, place.n - 1)
+				else
+					emitABC("GETTABLE", target, place.obj, place.key)
+				end
+			end
+		end
+
+		-- Whether `node` can be compiled straight into a local's register:
+		-- it reads everything it needs before writing its result.
+		local function writesLast(node)
+			local k = node.k
+			if k == "Paren" then
+				return writesLast(node.inner)
+			elseif k == "Binary" then
+				return node.op ~= "and" and node.op ~= "or"
+			end
+			return k ~= "Table" and k ~= "IfExpr"
+		end
+
+		------------------------------------------------------------ statements
+
+		local function breakOrContinue(isBreak)
+			local loop = loops[#loops]
+			if needsClose(loop.scope) then
+				emitABC("CLOSEUPVALS", loop.scope.top, 0, 0)
+			end
+			local at = emitAD("JUMP", 0, 0)
+			local list = if isBreak then loop.breaks else loop.continues
+			list[#list + 1] = at
+		end
+
+		local function statement(node)
+			local k = node.k
+			line = node.line or line
+			if k == "Local" then
+				local vars = node.vars
+				local base = freeReg
+				if #node.exprs == 0 then
+					for i = 1, #vars do
+						emitABC("LOADNIL", allocate(1), 0, 0)
+					end
+				else
+					exprList(node.exprs, base, #vars)
+				end
+				for i, var in vars do
+					activate(var, base + i - 1)
+				end
+				freeReg = localTop
+			elseif k == "LocalFunction" then
+				local reg = allocate(1)
+				activate(node.var, reg)
+				closure(node.func, reg)
+			elseif k == "Assign" then
+				local targets, exprs = node.targets, node.exprs
+				if #targets == 1 and #exprs == 1 then
+					local target, value = targets[1], exprs[1]
+					if target.k == "LocalVar" and writesLast(value) then
+						exprTo(value, varReg[target.var])
+					else
+						local place = lvalue(target)
+						store(place, exprAny(value))
+					end
+				else
+					local assigned = {}
+					for _, target in targets do
+						if target.k == "LocalVar" then
+							assigned[target.var] = true
+						end
+					end
+					local places = {}
+					for i, target in targets do
+						places[i] = lvalue(target, assigned)
+					end
+					local base = freeReg
+					exprList(exprs, base, #targets)
+					line = node.line or line
+					for i, place in places do
+						store(place, base + i - 1)
+					end
+				end
+			elseif k == "CompoundAssign" then
+				local place = lvalue(node.target)
+				local current
+				if place.kind == "local" then
+					current = place.reg
+				else
+					current = allocate(1)
+					load(place, current)
+				end
+				local op = node.op
+				if op == ".." then
+					local base = allocate(2)
+					emitABC("MOVE", base, current, 0)
+					exprTo(node.value, base + 1)
+					line = node.line or line
+					emitABC("CONCAT", current, base, base + 1)
+				else
+					local value = node.value
+					local id = if value.k == "Const" and type(value.value) == "number" then numberConstant(value.value) else nil
+					if id and id <= 255 then
+						line = node.line or line
+						emitABC(ARITHMETIC_LOP[op] .. "K", current, current, id)
+					else
+						local valueReg = exprAny(value)
+						line = node.line or line
+						emitABC(ARITHMETIC_LOP[op], current, current, valueReg)
+					end
+				end
+				if place.kind ~= "local" then
+					store(place, current)
+				end
+			elseif k == "CallStatement" then
+				compileCall(node.call, 0)
+			elseif k == "Do" then
+				block(node.body)
+			elseif k == "If" then
+				local exits = {}
+				local count = #node.conds
+				for i, cond in node.conds do
+					local otherwise = condition(cond, false)
+					block(node.blocks[i])
+					if i < count or node.elseBlock then
+						exits[#exits + 1] = emitAD("JUMP", 0, 0)
+					end
+					patchAll(otherwise, here())
+				end
+				if node.elseBlock then
+					block(node.elseBlock)
+				end
+				patchAll(exits, here())
+			elseif k == "While" then
+				local start = here()
+				local exit = condition(node.cond, false)
+				local scope = openScope()
+				local loop = { scope = scope, breaks = {}, continues = {} }
+				loops[#loops + 1] = loop
+				for _, s in node.body do
+					statement(s)
+					freeReg = localTop
+				end
+				loops[#loops] = nil
+				patchAll(loop.continues, here())
+				closeScope(scope, true)
+				jumpBack("JUMPBACK", 0, start)
+				patchAll(exit, here())
+				patchAll(loop.breaks, here())
+			elseif k == "Repeat" then
+				local start = here()
+				local scope = openScope()
+				local loop = { scope = scope, breaks = {}, continues = {} }
+				loops[#loops + 1] = loop
+				for _, s in node.body do
+					statement(s)
+					freeReg = localTop
+				end
+				loops[#loops] = nil
+				patchAll(loop.continues, here())
+				local close = needsClose(scope)
+				local exit = condition(node.cond, true)
+				if close then
+					emitABC("CLOSEUPVALS", scope.top, 0, 0)
+				end
+				jumpBack("JUMPBACK", 0, start)
+				patchAll(exit, here())
+				closeScope(scope, true)
+				patchAll(loop.breaks, here())
+			elseif k == "NumericFor" then
+				local base = allocate(3)
+				exprTo(node.start, base + 2)
+				exprTo(node.limit, base)
+				if node.step then
+					exprTo(node.step, base + 1)
+				else
+					emitAD("LOADN", base + 1, 1)
+				end
+				line = node.line or line
+				local prep = emitAD("FORNPREP", base, 0)
+				local outer = openScope()
+				localTop = base + 3
+				local scope = openScope()
+				local body = here()
+				local var = node.var
+				if var.written then
+					local copy = allocate(1)
+					emitABC("MOVE", copy, base + 2, 0)
+					activate(var, copy)
+				else
+					activate(var, base + 2)
+				end
+				local loop = { scope = scope, breaks = {}, continues = {} }
+				loops[#loops + 1] = loop
+				for _, s in node.body do
+					statement(s)
+					freeReg = localTop
+				end
+				loops[#loops] = nil
+				patchAll(loop.continues, here())
+				closeScope(scope, true)
+				line = node.line or line
+				jumpBack("FORNLOOP", base, body)
+				patch(prep, here())
+				patchAll(loop.breaks, here())
+				closeScope(outer, false)
+			elseif k == "GenericFor" then
+				local base = freeReg
+				exprList(node.exprs, base, 3)
+				freeReg = base + 3
+				line = node.line or line
+				local prep = emitAD("FORGPREP", base, 0)
+				local outer = openScope()
+				localTop = base + 3
+				local scope = openScope()
+				local varCount = #node.vars
+				local first = allocate(math.max(varCount, 2))
+				for i, var in node.vars do
+					activate(var, first + i - 1)
+				end
+				localTop = first + math.max(varCount, 2)
+				local body = here()
+				local loop = { scope = scope, breaks = {}, continues = {} }
+				loops[#loops + 1] = loop
+				for _, s in node.body do
+					statement(s)
+					freeReg = localTop
+				end
+				loops[#loops] = nil
+				patchAll(loop.continues, here())
+				closeScope(scope, true)
+				patch(prep, here())
+				line = node.line or line
+				jumpBack("FORGLOOP", base, body)
+				emit(varCount)
+				patchAll(loop.breaks, here())
+				closeScope(outer, false)
+			elseif k == "Return" then
+				local exprs = node.exprs
+				local count = #exprs
+				if count == 0 then
+					closeForReturn()
+					emitABC("RETURN", 0, 1, 0)
+				elseif count == 1 and not isMultiValue(exprs[1]) then
+					local reg = exprAny(exprs[1])
+					closeForReturn()
+					emitABC("RETURN", reg, 2, 0)
+				else
+					local base = freeReg
+					exprList(exprs, base, -1)
+					line = node.line or line
+					closeForReturn()
+					emitABC("RETURN", base, if isMultiValue(exprs[count]) then 0 else count + 1, 0)
+				end
+			elseif k == "Break" then
+				breakOrContinue(true)
+			elseif k == "Continue" then
+				breakOrContinue(false)
+			else
+				error("cannot compile " .. tostring(k))
+			end
+		end
+
+		block = function(list)
+			local scope = openScope()
+			for _, s in list do
+				statement(s)
+				freeReg = localTop
+			end
+			closeScope(scope, true)
+		end
+
+		------------------------------------------------------------ the function
+
+		local params = node.params
+		for i, var in params do
+			activate(var, allocate(1))
+		end
+		if node.isVararg then
+			emitABC("PREPVARARGS", #params, 0, 0)
+		end
+		for _, s in node.body do
+			statement(s)
+			freeReg = localTop
+		end
+		closeForReturn()
+		emitABC("RETURN", 0, 1, 0)
+
+		-- As Luau does: an unconditional jump that is too long becomes JUMPX
+		-- (24-bit offset); any other jumps to a JUMPX placed right after it,
+		-- which the next instruction steps over.
+		if hasLongJumps then
+			local long = {}
+			-- Instructions followed by an AUX word, among those emitted here.
+			local function wordsOf(op)
+				return if LOP_HAS_AUX[op] then 2 else 1
+			end
+			local function fits(offset)
+				return offset >= -32768 and offset <= 32767
+			end
+			local newIndex = {}
+			while true do
+				local shift = 0
+				local i = 1
+				while i <= #code do
+					local op = band(code[i], 255)
+					local width = wordsOf(op)
+					for w = 0, width - 1 do
+						newIndex[i + w] = i + w + shift
+					end
+					if long[i] and op ~= LOP.JUMP and op ~= LOP.JUMPBACK then
+						shift += 2 -- a JUMP and a JUMPX after the jump and its AUX word
+					end
+					i += width
+				end
+				newIndex[#code + 1] = #code + 1 + shift
+				local grew = false
+				for at, target in jumpTargets do
+					if not long[at] and not fits(newIndex[target] - (newIndex[at] + 1)) then
+						long[at] = true
+						grew = true
+					end
+				end
+				if not grew then
+					break
+				end
+			end
+			local newCode, newLines = {}, {}
+			local function put(word, wordLine)
+				newCode[#newCode + 1] = word
+				newLines[#newLines + 1] = wordLine
+			end
+			local i = 1
+			while i <= #code do
+				local word, op = code[i], band(code[i], 255)
+				local target = jumpTargets[i]
+				local width = wordsOf(op)
+				if target and long[i] and (op == LOP.JUMP or op == LOP.JUMPBACK) then
+					local at = #newCode + 1
+					put(bor(LOP.JUMPX, lshift(band(newIndex[target] - (at + 1), 0xffffff), 8)), lines[i])
+				elseif target and long[i] then
+					local at = #newCode + 1
+					put(bor(band(word, 0xffff), lshift(width, 16)), lines[i]) -- to the JUMPX
+					if width == 2 then
+						put(code[i + 1], lines[i])
+					end
+					put(bor(LOP.JUMP, lshift(1, 16)), lines[i]) -- not taken: over the JUMPX
+					local jumpx = #newCode + 1
+					put(bor(LOP.JUMPX, lshift(band(newIndex[target] - (jumpx + 1), 0xffffff), 8)), lines[i])
+					assert(jumpx == at + width + 1)
+				else
+					local at = #newCode + 1
+					if target then
+						word = bor(band(word, 0xffff), lshift(band(newIndex[target] - (at + 1), 0xffff), 16))
+					end
+					put(word, lines[i])
+					if width == 2 then
+						put(code[i + 1], lines[i + 1])
+					end
+				end
+				i += width
+			end
+			code, lines = newCode, newLines
+		end
+
+		local name = node.name
+		if name == "main chunk" then
+			name = nil
+		elseif name then
+			name = string.match(name, "[^.:]+$")
+		end
+		local id = #protos
+		protos[id + 1] = {
+			maxStack = maxStack,
+			numParams = #params,
+			numUpvalues = #node.upvals,
+			isVararg = node.isVararg,
+			code = code,
+			lines = lines,
+			constants = constants,
+			children = children,
+			lineDefined = if node.line and node.line > 0 then node.line else 1,
+			name = if name then stringId(name) else 0,
+		}
+		return id
+	end
+
+	local mainId = compileFunction(main)
+
+	------------------------------------------------------------ writing
+
+	-- A buffer that doubles when full.
+	local out, size = buffer.create(4096), 0
+	local function reserve(count)
+		local capacity = buffer.len(out)
+		if size + count > capacity then
+			repeat
+				capacity *= 2
+			until size + count <= capacity
+			local grown = buffer.create(capacity)
+			buffer.copy(grown, 0, out, 0, size)
+			out = grown
+		end
+	end
+	local function byte(n)
+		reserve(1)
+		buffer.writeu8(out, size, n)
+		size += 1
+	end
+	local function varint(n)
+		reserve(5)
+		repeat
+			local low = n % 128
+			n = (n - low) / 128
+			buffer.writeu8(out, size, if n > 0 then low + 128 else low)
+			size += 1
+		until n == 0
+	end
+	local function u32(n)
+		reserve(4)
+		buffer.writeu32(out, size, n)
+		size += 4
+	end
+	local function text(s)
+		reserve(#s)
+		buffer.writestring(out, size, s)
+		size += #s
+	end
+
+	-- Line numbers: one byte per instruction, an offset from the lowest
+	-- line of its span (2^gapLog instructions), as Luau writes them.
+	local function writeLines(lines)
+		local count = #lines
+		local span = lshift(1, 24)
+		local offset = 1
+		while offset <= count do
+			local low, high = lines[offset], lines[offset]
+			local nextIndex = offset
+			while nextIndex <= count and nextIndex < offset + span do
+				low, high = math.min(low, lines[nextIndex]), math.max(high, lines[nextIndex])
+				if high - low > 255 then
+					break
+				end
+				nextIndex += 1
+			end
+			if nextIndex <= count and nextIndex - offset < span then
+				local length = nextIndex - offset
+				local log = 0
+				while lshift(1, log + 1) <= length do
+					log += 1
+				end
+				span = lshift(1, log)
+			end
+			offset += span
+		end
+		local gapLog = 0
+		while lshift(1, gapLog) < span do
+			gapLog += 1
+		end
+		local baselines = {}
+		for start = 1, count, span do
+			local low = lines[start]
+			for i = start, math.min(start + span - 1, count) do
+				low = math.min(low, lines[i])
+			end
+			baselines[#baselines + 1] = low
+		end
+		byte(gapLog)
+		local last = 0
+		for i = 1, count do
+			local delta = lines[i] - baselines[rshift(i - 1, gapLog) + 1]
+			byte(band(delta - last, 255))
+			last = delta
+		end
+		local lastLine = 0
+		for _, baseline in baselines do
+			reserve(4)
+			buffer.writei32(out, size, baseline - lastLine)
+			size += 4
+			lastLine = baseline
+		end
+	end
+
+	byte(LBC_VERSION)
+	byte(LBC_TYPES_VERSION)
+	varint(#strings)
+	for _, s in strings do
+		varint(#s)
+		text(s)
+	end
+	varint(#protos)
+	for _, p in protos do
+		byte(p.maxStack)
+		byte(p.numParams)
+		byte(p.numUpvalues)
+		byte(if p.isVararg then 1 else 0)
+		byte(0) -- flags
+		varint(0) -- type information
+		varint(#p.code)
+		for _, word in p.code do
+			u32(word)
+		end
+		varint(#p.constants)
+		for _, c in p.constants do
+			local tag, value = c[1], c[2]
+			byte(tag)
+			if tag == 2 then
+				reserve(8)
+				buffer.writef64(out, size, value)
+				size += 8
+			elseif tag == 4 then
+				u32(value)
+			else
+				varint(value)
+			end
+		end
+		varint(#p.children)
+		for _, child in p.children do
+			varint(child)
+		end
+		varint(p.lineDefined)
+		varint(p.name)
+		byte(1) -- line information
+		writeLines(p.lines)
+		byte(0) -- no debug information
+	end
+	varint(mainId)
+	return buffer.readstring(out, 0, size)
+end
+
 --#end
 --------------------------------------------------------------------------------
--- 6. Public API
+-- 7. Public API
 --------------------------------------------------------------------------------
 
 -- The name error messages use for a chunk, built the way Luau builds it:
@@ -5301,6 +6904,31 @@ function Lumen.toBytecode(sourceOrProto, chunkName: string?)
 		return result
 	end
 	return nil, tostring(result)
+end
+
+--[[
+	Lumen.toLuauBytecode(source, chunkName?) -> bytecode | nil, errorMessage
+
+	Compiles `source` to real Luau bytecode, the format of Luau's own
+	compiler, which luau_load and LumenVM.luau load. This is a different
+	format from Lumen.toBytecode's. Syntax errors come back as from
+	Lumen.compile; a function needing more than 255 registers is refused,
+	as native Luau refuses it.
+]]
+function Lumen.toLuauBytecode(source: string, chunkName: string?)
+	if type(source) ~= "string" then
+		return nil, "source must be a string, got " .. type(source)
+	end
+	local chunk = chunkId(chunkName or source)
+	local ok, result = pcall(parse, source, chunk)
+	if not ok then
+		return nil, tostring(result)
+	end
+	local compiled, bytecode = pcall(compileLuau, result, chunk)
+	if not compiled then
+		return nil, tostring(bytecode)
+	end
+	return bytecode
 end
 
 --[[

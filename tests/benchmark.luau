@@ -133,6 +133,11 @@ addLoader("Lumen", "Lumen.luau", function(Lumen)
 		return Lumen(src, env(), "Bench")
 	end
 end)
+addLoader("LumenLuau", "LumenLuau.luau", function(LumenLuau)
+	return function(src)
+		return LumenLuau(src, env(), "Bench")
+	end
+end)
 addLoader("LumenLite", "LumenLite.luau", function(LumenLite)
 	return function(src)
 		return LumenLite(src, env(), "Bench")
@@ -160,6 +165,42 @@ addLoader("vLuau", VENDOR .. "/vluau/init.luau", function(vLuau)
 		return vLuau(src, env(), "Bench")
 	end
 end)
+
+-- Loaders that compile to a bytecode string and load it back: how.
+local BYTECODE = {
+	Native = {
+		save = function(_, src)
+			return luau.compile(src, { optimizationLevel = 2 })
+		end,
+		load = function(_, bytecode)
+			return luau.load(bytecode, { codegenEnabled = NATIVE_CODEGEN })
+		end,
+	},
+	Lumen = {
+		save = function(module, src)
+			return module.toBytecode(src)
+		end,
+		load = function(module, bytecode)
+			return module(bytecode, env())
+		end,
+	},
+	LumenLuau = {
+		save = function(module, src)
+			return module.compile(src)
+		end,
+		load = function(module, bytecode)
+			return module.load(bytecode, env())
+		end,
+	},
+	LumenVM = {
+		save = function(_, src)
+			return luau.compile(src, { optimizationLevel = 2 })
+		end,
+		load = function(module, bytecode)
+			return module(bytecode, env())
+		end,
+	},
+}
 
 -- Compiles `src`; returns the function, or nil if it does not compile.
 local function compile(loader, src)
@@ -226,7 +267,98 @@ local WORKLOADS = {
 		for i = 1, 300000 do total = total + score(i) end
 		return total
 	]] },
+	{ "Inheritance and method dispatch", [[
+		local Base = {} Base.__index = Base
+		function Base.new(x) return setmetatable({ x = x }, Base) end
+		function Base:get() return self.x end
+		local Derived = setmetatable({}, { __index = Base }) Derived.__index = Derived
+		function Derived.new(x) local o = Base.new(x) return setmetatable(o, Derived) end
+		function Derived:twice() return self:get() * 2 end
+		local objects = {}
+		for i = 1, 100 do objects[i] = if i % 2 == 0 then Derived.new(i) else Base.new(i) end
+		local s = 0
+		for round = 1, 2000 do
+			for i = 1, 100 do
+				local o = objects[i]
+				s = s + (if o.twice then o:twice() else o:get())
+			end
+		end
+		return s
+	]] },
+	{ "Sort with a script comparator", [[
+		local t = {}
+		for i = 1, 60000 do t[i] = (i * 7919) % 100003 end
+		table.sort(t, function(a, b) return a > b end)
+		return t[1] - t[#t]
+	]] },
+	{ "Coroutines (resume and yield)", [[
+		local producer = coroutine.wrap(function()
+			for i = 1, 100000 do coroutine.yield(i) end
+		end)
+		local s = 0
+		for _ = 1, 100000 do s = s + producer() end
+		return s
+	]] },
+	{ "Varargs and select", [[
+		local function sum(...)
+			local s = 0
+			for i = 1, select("#", ...) do s = s + (select(i, ...)) end
+			return s
+		end
+		local function pass(...) return sum(...) end
+		local total = 0
+		for i = 1, 50000 do total = total + pass(i, 2, 3, 4, 5) end
+		return total
+	]] },
+	{ "Iteration (pairs, ipairs, next)", [[
+		local dict, list = {}, {}
+		for i = 1, 20000 do dict["k" .. i] = i list[i] = i end
+		local s = 0
+		for _ = 1, 10 do
+			for _, v in pairs(dict) do s = s + v end
+			for _, v in ipairs(list) do s = s + v end
+			for _, v in next, list do s = s + v end
+		end
+		return s
+	]] },
+	{ "Floating-point math", [[
+		local x, y, vx, vy = 0.5, 0.25, 0.01, -0.02
+		local e = 0
+		for i = 1, 300000 do
+			local d = math.sqrt(x * x + y * y) + 0.001
+			vx = vx - x / (d * d * d) * 0.0001
+			vy = vy - y / (d * d * d) * 0.0001
+			x, y = x + vx, y + vy
+			e = e + 0.5 * (vx * vx + vy * vy)
+		end
+		return math.floor(e * 1000)
+	]] },
+	{ "String methods", [[
+		local n = 0
+		for i = 1, 40000 do
+			local s = string.format("item-%05d:%s", i, if i % 2 == 0 then "even" else "odd")
+			if s:find("even", 1, true) then n = n + #s:upper() end
+			n = n + #s:sub(6, 10) + (s:match("%d+") and 1 or 0)
+		end
+		return n
+	]] },
 }
+
+-- Cold start: compile, load and run a short script once, as a game does with
+-- a one-off command.
+local COLD = [[
+local Players = {}
+for i = 1, 8 do Players[i] = { name = "p" .. i, score = i * 10 } end
+local function best(list)
+	local top = list[1]
+	for _, p in ipairs(list) do if p.score > top.score then top = p end end
+	return top
+end
+local function describe(p) return string.format("%s:%d", p.name, p.score) end
+local out = {}
+for i, p in ipairs(Players) do out[i] = describe(p) end
+return describe(best(Players)) .. " " .. table.concat(out, ",")
+]]
 
 -- A 1,050-line Lua 5.1 script (every loader can parse it), for compile time.
 local parts = {}
@@ -333,17 +465,25 @@ for _, loader in loaders do
 	loader.compileMs = best(function()
 		compile(loader, BIG)
 	end, 5)
-	if loader.name == "LumenVM" then
-		local bytecode = luau.compile(BIG, { optimizationLevel = 2 })
+	local bytecodeWays = BYTECODE[loader.name]
+	if bytecodeWays then
+		local bytecode = bytecodeWays.save(loader.module, BIG)
+		loader.bytecodeKb = #bytecode / 1024
 		loader.bytecodeMs = best(function()
-			loader.module(bytecode, env())
+			bytecodeWays.load(loader.module, bytecode)
 		end, 5)
-	elseif loader.name == "Lumen" then
-		local bytecode = loader.module.toBytecode(BIG)
-		loader.bytecodeMs = best(function()
-			loader.module(bytecode, env())
+		loader.saveMs = best(function()
+			bytecodeWays.save(loader.module, BIG)
 		end, 5)
 	end
+
+	-- Cold start.
+	loader.coldMs = best(function()
+		local fn = compile(loader, COLD)
+		if fn then
+			fn()
+		end
+	end, 5)
 
 	loader.work = {}
 	for index, workload in WORKLOADS do
@@ -438,7 +578,7 @@ local function ms(value)
 	if type(value) ~= "number" then
 		return value or "–"
 	end
-	return if value < 10 then string.format("%.1f", value) else commas(value)
+	return if value < 1 then string.format("%.2f", value) elseif value < 10 then string.format("%.1f", value) else commas(value)
 end
 
 local function size(kb)
@@ -449,6 +589,7 @@ local TITLES = {
 	Native = "Native",
 	Lumen = "**Lumen**",
 	LumenLite = "**LumenLite**",
+	LumenLuau = "**LumenLuau**",
 	LumenVM = "**LumenVM** (Luau bytecode)",
 	Adonis = "Adonis (Yueliang + FiOne)",
 	LuauVM = "LuauVM",
@@ -473,11 +614,19 @@ local function row(label, cell)
 end
 
 row(("Compile a %s-line script"):format(commas(BIG_LINES)), function(loader)
-	local text = ms(loader.compileMs)
-	if loader.bytecodeMs then
-		text ..= (" (%s from bytecode)"):format(ms(loader.bytecodeMs))
-	end
-	return text
+	return ms(loader.compileMs)
+end)
+row("That script: compile it to bytecode", function(loader)
+	return ms(loader.saveMs)
+end)
+row("That script: bytecode size", function(loader)
+	return if loader.bytecodeKb then string.format("%.0f KB", loader.bytecodeKb) else "–"
+end)
+row("That script: load it from bytecode", function(loader)
+	return ms(loader.bytecodeMs)
+end)
+row("Cold start: compile and run a 15-line script once", function(loader)
+	return ms(loader.coldMs)
 end)
 for index, workload in WORKLOADS do
 	row(workload[1], function(loader)

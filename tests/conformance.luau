@@ -4,7 +4,9 @@
 --   Lumen      from bytecode (Lumen.toBytecode, then loaded back)
 --   LumenLite  from source
 --   Lumen.min and LumenLite.min, the minified files, from source
+--   LumenLuau  from source and from its Luau bytecode, and LumenLuau.min
 --   LumenVM    from Luau bytecode (luau.compile at levels 0, 1 and 2)
+--   Lumen.toLuauBytecode's output, loaded by native Luau and by LumenVM
 --
 -- Run from the repository root with Lune (https://github.com/lune-org/lune):
 --   lune run tests/conformance
@@ -15,6 +17,7 @@ local process = require("@lune/process")
 local Lumen = require("../Lumen")
 local LumenLite = require("../LumenLite")
 local LumenVM = require("../LumenVM")
+local LumenLuau = require("../LumenLuau")
 
 local CASES = require("./cases")
 
@@ -61,10 +64,12 @@ local builds = {
 	{ name = "Lumen", mode = "source", module = Lumen, load = function(src) return Lumen(src, env(), "Case") end },
 	{ name = "Lumen", mode = "bytecode", load = function(src) return Lumen(assert(Lumen.toBytecode(src, "Case")), env()) end },
 	{ name = "LumenLite", mode = "source", module = LumenLite, load = function(src) return LumenLite(src, env(), "Case") end },
+	{ name = "LumenLuau", mode = "source", module = LumenLuau, load = function(src) return LumenLuau(src, env(), "Case") end },
+	{ name = "LumenLuau", mode = "bytecode", load = function(src) return LumenLuau(assert(LumenLuau.compile(src, "Case")), env(), "Case") end },
 }
 
 -- The minified files (made by `lune run tools/build`) are tested too.
-for _, name in { "Lumen", "LumenLite" } do
+for _, name in { "Lumen", "LumenLite", "LumenLuau" } do
 	local file = name .. ".min.luau"
 	if fs.isFile(file) then
 		local module = luau.load(luau.compile(fs.readFile(file), { optimizationLevel = 2 }), { debugName = name .. ".min" })()
@@ -99,12 +104,21 @@ local vmBuilds = {}
 for level = 0, 2 do
 	table.insert(vmBuilds, { name = "LumenVM", mode = "Luau -O" .. level, level = level, passed = 0, failed = {} })
 end
+-- Lumen.toLuauBytecode's output, run by native Luau and by LumenVM.
+table.insert(vmBuilds, { name = "Native Luau", mode = "Lumen bc", lumen = true, passed = 0, failed = {} })
+table.insert(vmBuilds, { name = "LumenVM", mode = "Lumen bc", lumen = true, vm = true, passed = 0, failed = {} })
 for index, src in CASES do
 	for _, build in vmBuilds do
-		local bytecode = luau.compile(src, { optimizationLevel = build.level })
-		local fn, err = LumenVM(bytecode, env(), "Case")
+		local bytecode = if build.lumen then assert(Lumen.toLuauBytecode(src, "Case")) else luau.compile(src, { optimizationLevel = build.level })
+		local fn, err
+		if build.lumen and not build.vm then
+			fn = luau.load(bytecode, { debugName = "Case", environment = env() })
+		else
+			fn, err = LumenVM(bytecode, env(), "Case")
+		end
 		local outputs = {}
-		for i, f in { luau.load(bytecode, { debugName = "Case" }), fn or function() return "load error: " .. tostring(err) end } do
+		local expected = if build.lumen then luau.compile(src) else bytecode
+		for i, f in { luau.load(expected, { debugName = "Case", environment = env() }), fn or function() return "load error: " .. tostring(err) end } do
 			outputs[i] = run(f)
 		end
 		if outputs[1] == outputs[2] then
@@ -132,8 +146,8 @@ table.insert(builds, {
 
 -- Roblox freezes its library tables (string, table, math, ...) and locks
 -- the metatable of a script's environment. Every case runs again in such an
--- environment, in native Luau, in Lumen and LumenLite from source, and in
--- LumenVM.
+-- environment, in native Luau, in Lumen, LumenLite and LumenLuau from
+-- source, and in LumenVM.
 local ROBLOX_GLOBALS = {}
 local hostGlobals = getmetatable(getfenv()) -- Lune keeps its built-ins behind __index
 for _, source in { if hostGlobals then hostGlobals.__index else {}, getfenv() } do
@@ -151,6 +165,7 @@ end
 local robloxBuilds = {
 	{ name = "Lumen", module = Lumen, passed = 0, failed = {} },
 	{ name = "LumenLite", module = LumenLite, passed = 0, failed = {} },
+	{ name = "LumenLuau", module = LumenLuau, passed = 0, failed = {} },
 	{
 		name = "LumenVM",
 		mode = "bytecode",
@@ -298,7 +313,7 @@ end
 -- Lumen.load and Lumen() return nil and a message for bytecode or protos
 -- the compiler cannot use, instead of raising an error.
 for _, build in builds do
-	if build.module and build.module.toBytecode then
+	if build.module and build.module.fromBytecode then
 		local proto = build.module.compile("local a = 1 return a + a + -a, not a", "Bad")
 		local function withOp(kind, op)
 			local function visit(node)

@@ -26,7 +26,7 @@ jobs:
       - name: Check the generated files are up to date
         run: |
           lune run tools/build
-          if ! git diff --exit-code -- LumenLite.luau Lumen.min.luau LumenLite.min.luau; then
+          if ! git diff --exit-code -- LumenLite.luau LumenLuau.luau Lumen.min.luau LumenLite.min.luau LumenLuau.min.luau; then
             echo "::error::Generated files are out of date: run 'lune run tools/build' and commit the result."
             exit 1
           fi

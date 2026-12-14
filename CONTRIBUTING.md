@@ -27,10 +27,14 @@ Run everything from the repository root.
 | File | Edit it? |
 |---|---|
 | `Lumen.luau` | **Yes.** This is the source. |
-| `LumenLite.luau`, `Lumen.min.luau`, `LumenLite.min.luau` | **No.** `lune run tools/build` generates them. |
-| `LumenVM.luau` | **Yes.** The Luau bytecode runner: a separate module, edited by hand, not built from `Lumen.luau`. |
+| `LumenLite.luau`, `LumenLuau.luau` and the `.min.luau` files | **No.** `lune run tools/build` generates them. |
+| `LumenVM.luau` | **Yes.** The Luau bytecode runner, edited by hand. `LumenLuau.luau` includes it. |
 | `tests/cases.luau` | Yes: add a case for every fix or feature. |
 | The benchmark table in `README.md` | **No.** `lune run tests/benchmark` rewrites it. |
+
+`LumenLuau.luau` is Lumen.luau's lexer, parser and Luau bytecode compiler
+(sections 1, 2 and 6) with LumenVM.luau inside. Code those sections use
+must live in them or in the header, or the build's LumenLuau will not run.
 
 Code only LumenLite should leave out (the bytecode encoder, decoder and
 API) goes between `--#if FULL` and `--#end` lines. If you change
@@ -52,7 +56,7 @@ documentation that mentions bytecode, `tools/build.luau` may need its
      start of a returned message; to compare its line too, rewrite it as
      `line N:` with `gsub('^%[string "[^"]*"%]:(%d+):', "line %1:")`.
 2. **Check that the test fails** with `lune run tests/conformance`.
-3. **Change `Lumen.luau`.**
+3. **Change `Lumen.luau`** (or `LumenVM.luau`).
 4. **Regenerate** with `lune run tools/build`.
 5. **Run the tests** with `lune run tests/conformance`. Every build must
    pass every case, in the plain and the Roblox-like environment, and no

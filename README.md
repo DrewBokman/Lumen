@@ -44,7 +44,13 @@ if fn then fn() else warn(err) end
   (Luraph, MoonSec, IronBrew, Prometheus, PSU and others): 258 behave
   exactly as in native Luau. See [Tests](#tests).
 - **Bytecode.** Compile on the server, send the string to a client and load
-  it there without parsing again.
+  it there without parsing again. This is Lumen's own format (its syntax
+  tree, saved as a string), not Luau bytecode: Roblox and the Luau
+  compiler can't read it, and Lumen can't load bytecode made by them.
+- **Real Luau bytecode too.** A separate module, `LumenVM.luau`, runs the
+  bytecode Luau's own compiler makes (`luau-compile --binary`, Lune's
+  `luau.compile`), with the same errors, sandboxing and script-aware
+  `debug` functions. See [LumenVM](#lumenvm-luau-bytecode).
 
 ## Files
 
@@ -53,10 +59,11 @@ if fn then fn() else warn(err) end
 | `Lumen.luau` | The full module, with bytecode support. |
 | `LumenLite.luau` | The same compiler without the bytecode encoder and decoder (about 500 lines smaller). Use it when you never save or send bytecode. Generated from `Lumen.luau`. |
 | `Lumen.min.luau`, `LumenLite.min.luau` | The same two modules minified: no comments or indentation, about a third smaller. Names and line breaks are kept. Generated. |
+| `LumenVM.luau` | A separate module that runs real Luau bytecode. See [LumenVM](#lumenvm-luau-bytecode). |
 | `tools/build.luau` | Makes `LumenLite.luau` and the minified files from `Lumen.luau` (`lune run tools/build`). |
 | `tests/cases.luau` | The test snippets. |
-| `tests/conformance.luau` | Checks both builds, and the minified files, against native Luau on those snippets. |
-| `tests/benchmark.luau` | Times both builds against native Luau and other loaders, and rewrites the table below. |
+| `tests/conformance.luau` | Checks both builds, the minified files and LumenVM against native Luau on those snippets. |
+| `tests/benchmark.luau` | Times both builds and LumenVM against native Luau and other loaders, and rewrites the table below. |
 | `tests/fetch-competitors.luau` | Downloads the other loaders for the benchmark into `tests/vendor/` (not committed). |
 | `tests/studio-debug-check.luau` | Paste into the Roblox Studio command bar: compares `debug.traceback`, `debug.info` and `error(message, level)` in Lumen with native Luau. |
 | `aftman.toml` | The Lune version the tools and tests use. |
@@ -97,13 +104,66 @@ local current = Lumen.getfenv(fn)
 If you pass no environment, the script gets a fresh table whose missing keys
 fall back to the Luau standard library and the Roblox globals.
 
+## LumenVM: Luau bytecode
+
+Lumen's bytecode is its own format. To run **real Luau bytecode**, the
+binary output of Luau's compiler, use `LumenVM.luau`. It is a separate
+module (it shares no code with Lumen) with the same shape of API:
+
+```lua
+local LumenVM = require(path.to.LumenVM)
+
+local fn, err = LumenVM(bytecode)                     -- same shape as loadstring
+local fn, err = LumenVM(bytecode, env, "MyScript")    -- your environment and chunk name
+if fn then fn() else warn(err) end
+
+LumenVM.setfenv(fn, newEnv)
+local current = LumenVM.getfenv(fn)
+```
+
+Roblox scripts cannot compile to Luau bytecode themselves, so it comes from
+outside the game: `luau-compile --binary script.luau` from the
+[Luau](https://github.com/luau-lang/luau) release, `luau.compile` in
+[Lune](https://github.com/lune-org/lune), or `luau_compile` in C. Any
+optimization level works (`-O0` to `-O2`), as do bytecode versions 3 to 14
+and debug levels 0 to 2. Without line information
+(`-g0`), errors name line 0, as they do natively.
+
+Malformed or truncated bytecode returns nil and a message instead of raising
+an error. Bytecode that holds a compile error (version byte 0) returns that
+error, as `loadstring` does. Bytecode can do anything a script could: treat
+it like source code from the same sender.
+
+**How it runs.** Loading reads every function in the bytecode. The first
+time one is called, each of its instructions becomes a Luau closure with
+its operands built in (`ADD 3 1 2` becomes
+`function(s) s[8] = s[6] + s[7] return 12 end`), and common pairs
+(`NAMECALL` + `CALL`, a constant + a comparison, `t[i].x`) become one. Straight runs of
+instructions and loops are grouped into closures of their own, so the
+loop that runs a function rarely dispatches a single instruction.
+Nothing is decoded while the script runs.
+
+**When to use it.** It loads faster than Lumen (no parsing: Luau's own
+compiler did that), and it is the choice when what you have is Luau
+bytecode. Lumen runs most code faster: its closures are built from the
+syntax tree, which says more than registers do. See the LumenVM column in
+[Benchmarks](#benchmarks).
+
+**Limits** (besides those of Lumen below that are about the stack):
+- Recursion goes about 10,000 calls deep, as in Lumen.
+- `NATIVECALL` and the experimental class instructions are refused: Luau's
+  compiler emits them only with native code generation or experimental
+  flags on.
+- Vector constants need the `vector` library or Roblox's `Vector3`.
+
 ## How it works
 
 1. **Lexer**: source text to tokens.
 2. **Parser**: tokens to a syntax tree. It also resolves every name to a
    local, an upvalue or a global.
 3. **Bytecode** (optional): the resolved syntax tree to a compact binary
-   string, and back.
+   string, and back. The format is Lumen's own, not Luau bytecode
+   (for that, see [LumenVM](#lumenvm-luau-bytecode)).
 4. **Compiler**: the syntax tree to a tree of Luau closures. Common shapes
    (`x + 1`, `t[i]`, `s = s + v`, `print(x)`, `{ x = a, y = b }`, ...) get
    specialised closures that read locals straight from the frame.
@@ -113,28 +173,30 @@ Running a script just calls those closures.
 ## Benchmarks
 
 <!-- benchmark:start -->
-|  | Native | **Lumen** | **LumenLite** | Adonis (Yueliang + FiOne) | LuauVM | vLuau |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Compile a 1,050-line script | 3.7 | 20 (14 from bytecode) | 19 | 61 | 1,361 | 864 |
-| Closures and method calls | 19 | 200 | 204 | 1,085 | 1,396 | 1,216 |
-| Recursive fib(24) | 4.8 | 58 | 66 | 356 | 486 | 414 |
-| Caught errors | 194 | 469 | 468 | 2,514 | 2,627 | 453 |
-| Tight arithmetic loop | 37 | 248 | 250 | 1,261 | 2,226 | 2,166 |
-| Strings | 26 | 65 | 65 | 228 | 391 | 392 |
-| Tables | 22 | 161 | 157 | 584 | 850 | 842 |
-| Module-level table used in a function | 9.1 | 147 | 145 | 996 | 1,365 | 1,241 |
-| Large code: compile `Lumen.luau` (5,423 lines of modern Luau) | 13 | 47 | 47 | can't parse | 3,437 | 2,340 |
-| Large code: that `Lumen.luau` compiling the 1,050-line script | 17 | 182 | 181 | – | 680 | failed |
-| Large code: that `Lumen.luau` running fib(18) | 3.2 | 48 | 47 | – | 218 | failed |
-| Cost to `require` the module (time, memory allocated) | – | 14 ms, ~979 KB | 12 ms, ~485 KB | 17 ms, ~-145 KB | 322 ms, ~25 MB | 339 ms, ~30 MB |
-| Tests passed (out of 103) | – | 103 | 103 | 75 | 89 | 90 |
-| Deepest recursion | 19,994 | 9,991 | 9,991 | 6,662 | 6,663 | 19,993 |
+|  | Native | **Lumen** | **LumenLite** | **LumenVM** (Luau bytecode) | Adonis (Yueliang + FiOne) | LuauVM | vLuau |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Compile a 1,050-line script | 3.7 | 20 (14 from bytecode) | 21 | 8.0 (4.5 from bytecode) | 62 | 1,365 | 888 |
+| Closures and method calls | 18 | 209 | 207 | 249 | 1,105 | 1,384 | 1,243 |
+| Recursive fib(24) | 4.8 | 57 | 58 | 84 | 365 | 484 | 408 |
+| Caught errors | 196 | 462 | 465 | 466 | 2,498 | 2,646 | 456 |
+| Tight arithmetic loop | 39 | 245 | 245 | 367 | 1,247 | 2,278 | 2,238 |
+| Strings | 27 | 65 | 66 | 101 | 229 | 416 | 396 |
+| Tables | 25 | 159 | 154 | 203 | 580 | 858 | 842 |
+| Module-level table used in a function | 9.3 | 146 | 149 | 94 | 1,009 | 1,389 | 1,260 |
+| Large code: compile `Lumen.luau` (5,423 lines of modern Luau) | 13 | 48 | 48 | 28 | can't parse | 3,504 | 2,589 |
+| Large code: that `Lumen.luau` compiling the 1,050-line script | 17 | 181 | 183 | 180 | – | 686 | failed |
+| Large code: that `Lumen.luau` running fib(18) | 3.2 | 47 | 47 | 60 | – | 221 | failed |
+| Cost to `require` the module (time, memory allocated) | – | 16 ms, ~979 KB | 13 ms, ~485 KB | 7.3 ms, ~437 KB | 18 ms, ~-152 KB | 322 ms, ~25 MB | 341 ms, ~30 MB |
+| Tests passed (out of 103) | – | 103 | 103 | 103 | 75 | 89 | 90 |
+| Deepest recursion | 19,994 | 9,991 | 9,991 | 9,991 | 6,662 | 6,663 | 19,993 |
 
 _Generated by `lune run tests/benchmark` on 2026-12-13. Interpreted (native code generation off), as Roblox runs ordinary scripts. Times in milliseconds, lower is better: best of 3 runs, or of 5 for compiling. Tests are the snippets in `tests/cases.luau`, compared with native Luau. No script or loader here can turn off Luau's fast built-ins for the others (see the top of `tests/benchmark.luau`)._
 <!-- benchmark:end -->
 
 Both builds share the same compiler, so they run at the same speed;
-LumenLite is just smaller. LuauVM and vLuau run the real Luau compiler,
+LumenLite is just smaller. LumenVM's compile time is Luau's own compiler
+(native code) plus loading the bytecode; the figure in brackets is loading
+alone. LuauVM and vLuau run the real Luau compiler,
 transpiled to Luau (LuauCeption), with the Fiu bytecode interpreter.
 
 To regenerate the table, from the repository root with
@@ -165,14 +227,22 @@ lune run tests/conformance
 
 ```
 build          from      result
+LumenVM        Luau -O0  103/103 passed
+LumenVM        Luau -O1  103/103 passed
+LumenVM        Luau -O2  103/103 passed
 Lumen          source    103/103 passed, scripts isolated, threads freed, nesting as native
 Lumen          bytecode  103/103 passed
 LumenLite      source    103/103 passed, scripts isolated, threads freed, nesting as native
 Lumen.min      source    103/103 passed, scripts isolated, threads freed, nesting as native
 LumenLite.min  source    103/103 passed, scripts isolated, threads freed, nesting as native
+LumenVM        bytecode  scripts isolated, threads freed
 Lumen          source    103/103 passed in a Roblox-like environment
 LumenLite      source    103/103 passed in a Roblox-like environment
+LumenVM        bytecode  103/103 passed in a Roblox-like environment
 ```
+
+LumenVM runs each snippet compiled by Luau at every optimization level and
+compares it with native Luau running the same bytecode.
 
 "Scripts isolated" means a script loaded without an environment could not
 change what the next one sees. "Threads freed" means coroutines that died

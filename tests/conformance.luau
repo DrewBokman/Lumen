@@ -4,6 +4,7 @@
 --   Lumen      from bytecode (Lumen.toBytecode, then loaded back)
 --   LumenLite  from source
 --   Lumen.min and LumenLite.min, the minified files, from source
+--   LumenVM    from Luau bytecode (luau.compile at levels 0, 1 and 2)
 --
 -- Run from the repository root with Lune (https://github.com/lune-org/lune):
 --   lune run tests/conformance
@@ -13,6 +14,7 @@ local luau = require("@lune/luau")
 local process = require("@lune/process")
 local Lumen = require("../Lumen")
 local LumenLite = require("../LumenLite")
+local LumenVM = require("../LumenVM")
 
 local CASES = require("./cases")
 
@@ -89,9 +91,49 @@ for index, src in CASES do
 	end
 end
 
+-- LumenVM runs Luau bytecode: each case is compiled by Luau at every
+-- optimization level and compared with native Luau running the same
+-- bytecode. Both run from the same line, so that tracebacks reaching this
+-- file match.
+local vmBuilds = {}
+for level = 0, 2 do
+	table.insert(vmBuilds, { name = "LumenVM", mode = "Luau -O" .. level, level = level, passed = 0, failed = {} })
+end
+for index, src in CASES do
+	for _, build in vmBuilds do
+		local bytecode = luau.compile(src, { optimizationLevel = build.level })
+		local fn, err = LumenVM(bytecode, env(), "Case")
+		local outputs = {}
+		for i, f in { luau.load(bytecode, { debugName = "Case" }), fn or function() return "load error: " .. tostring(err) end } do
+			outputs[i] = run(f)
+		end
+		if outputs[1] == outputs[2] then
+			build.passed += 1
+		else
+			anyFailed = true
+			table.insert(build.failed, index)
+			print(("FAIL case %d (%s, %s)\n  expected: %s\n  got:      %s"):format(index, build.name, build.mode, outputs[1], outputs[2]))
+		end
+	end
+end
+-- For the checks below, which run snippets of source.
+table.insert(builds, {
+	name = "LumenVM",
+	mode = "bytecode",
+	module = {
+		run = function(src)
+			return assert(LumenVM(luau.compile(src)))()
+		end,
+	},
+	vm = true,
+	passed = 0,
+	failed = {},
+})
+
 -- Roblox freezes its library tables (string, table, math, ...) and locks
 -- the metatable of a script's environment. Every case runs again in such an
--- environment, in native Luau and in Lumen and LumenLite from source.
+-- environment, in native Luau, in Lumen and LumenLite from source, and in
+-- LumenVM.
 local ROBLOX_GLOBALS = {}
 local hostGlobals = getmetatable(getfenv()) -- Lune keeps its built-ins behind __index
 for _, source in { if hostGlobals then hostGlobals.__index else {}, getfenv() } do
@@ -109,6 +151,15 @@ end
 local robloxBuilds = {
 	{ name = "Lumen", module = Lumen, passed = 0, failed = {} },
 	{ name = "LumenLite", module = LumenLite, passed = 0, failed = {} },
+	{
+		name = "LumenVM",
+		mode = "bytecode",
+		module = function(src, environment, chunkName)
+			return LumenVM(luau.compile(src), environment, chunkName)
+		end,
+		passed = 0,
+		failed = {},
+	},
 }
 for index, src in CASES do
 	local expected = run(luau.load(luau.compile(src), { environment = robloxEnv() }))
@@ -178,7 +229,9 @@ local ERRORED_THREADS = [[
 local threadChecks = {}
 for _, build in builds do
 	if build.module then
-		local ok, alive, listed = pcall(build.module.run, ERRORED_THREADS)
+		-- In a coroutine of its own: stale slots of this file's stack must not
+		-- keep a thread alive.
+		local ok, alive, listed = coroutine.wrap(pcall)(build.module.run, ERRORED_THREADS)
 		threadChecks[build] = { alive = if ok then alive else nil, listed = ok and listed == true }
 	end
 end
@@ -227,7 +280,7 @@ for i, make in NESTING do
 	nestingLimits[i] = lo
 end
 for _, build in builds do
-	if build.module then
+	if build.module and build.module.compile then
 		build.nesting = true
 		for i, make in NESTING do
 			local limit = nestingLimits[i]
@@ -294,16 +347,24 @@ for _, build in builds do
 end
 
 print(("%-14s %-9s %s"):format("build", "from", "result"))
-for _, build in builds do
+for _, build in vmBuilds do
 	local failedList = if #build.failed > 0 then "  failed: " .. table.concat(build.failed, ", ") else ""
+	print(("%-14s %-9s %d/%d passed%s"):format(build.name, build.mode, build.passed, #CASES, failedList))
+end
+for _, build in builds do
 	local isolation = if build.module == nil then "" elseif build.isolated then ", scripts isolated" else ", NOT isolated"
 	local threads = if build.module == nil then "" elseif build.freed then ", threads freed" else ", threads NOT freed"
-	local nesting = if build.module == nil then "" elseif build.nesting then ", nesting as native" else ", nesting DIFFERS"
+	local nesting = if build.module == nil or not build.module.compile then "" elseif build.nesting then ", nesting as native" else ", nesting DIFFERS"
+	if build.vm then -- its cases are listed above
+		print(("%-14s %-9s %s"):format(build.name, build.mode, string.sub(isolation .. threads, 3)))
+		continue
+	end
+	local failedList = if #build.failed > 0 then "  failed: " .. table.concat(build.failed, ", ") else ""
 	print(("%-14s %-9s %d/%d passed%s%s%s%s"):format(build.name, build.mode, build.passed, #CASES, isolation, threads, nesting, failedList))
 end
 for _, build in robloxBuilds do
 	local failedList = if #build.failed > 0 then "  failed: " .. table.concat(build.failed, ", ") else ""
-	print(("%-14s %-9s %d/%d passed in a Roblox-like environment%s"):format(build.name, "source", build.passed, #CASES, failedList))
+	print(("%-14s %-9s %d/%d passed in a Roblox-like environment%s"):format(build.name, build.mode or "source", build.passed, #CASES, failedList))
 end
 if anyFailed then
 	process.exit(1)

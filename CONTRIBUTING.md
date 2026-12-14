@@ -28,6 +28,7 @@ Run everything from the repository root.
 |---|---|
 | `Lumen.luau` | **Yes.** This is the source. |
 | `LumenLite.luau`, `Lumen.min.luau`, `LumenLite.min.luau` | **No.** `lune run tools/build` generates them. |
+| `LumenVM.luau` | **Yes.** The Luau bytecode runner: a separate module, edited by hand, not built from `Lumen.luau`. |
 | `tests/cases.luau` | Yes: add a case for every fix or feature. |
 | The benchmark table in `README.md` | **No.** `lune run tests/benchmark` rewrites it. |
 
@@ -78,9 +79,9 @@ These protect the things that are easy to break without noticing.
 
 - **Compare with native Luau, not with your expectations.** If you are not
   sure what Luau does, write a case and let the test runner tell you.
-- **Lumen.luau must run in Roblox.** No Lune APIs, no `require` of other
-  files, no dependencies. It stays one ModuleScript.
-- **Never name `getfenv` or `setfenv` as globals in Lumen.luau.** Doing so
+- **Lumen.luau and LumenVM.luau must run in Roblox.** No Lune APIs, no
+  `require` of other files, no dependencies. Each stays one ModuleScript.
+- **Never name `getfenv` or `setfenv` as globals in either module.** Doing so
   makes Luau turn off fast built-in calls for the whole module. Use them as
   table keys only, as the stand-ins do.
 - **Scripts must not reach Lumen's internals.** Anything shared between
@@ -88,7 +89,9 @@ These protect the things that are easy to break without noticing.
   environment must not be able to affect each other. The conformance
   "isolation" check covers this; keep it passing.
 - **Do not make recursion shallower.** The benchmark's "Deepest recursion"
-  row must not drop. Each script call uses two Luau stack frames today.
+  row must not drop. Each script call uses two Luau stack frames today. In
+  LumenVM that is why a group of instructions ending in a call makes the
+  call itself, and why only loops are grouped into larger regions.
 - **Do not change the bytecode format silently.** If you add or change a
   node field, update `NODE_KINDS` and increase `BYTECODE_VERSION`.
 - **Benchmarks must not call `getfenv()` in the harness.** It slows every

@@ -1,4 +1,4 @@
--- Benchmark: compares Lumen and LumenLite with native Luau and, when they
+-- Benchmark: compares Lumen, LumenLite and LumenVM with native Luau and, when they
 -- have been downloaded, with other Luau-in-Luau loaders. Then rewrites the
 -- table in README.md between the "benchmark:start" and "benchmark:end"
 -- markers.
@@ -136,6 +136,13 @@ end)
 addLoader("LumenLite", "LumenLite.luau", function(LumenLite)
 	return function(src)
 		return LumenLite(src, env(), "Bench")
+	end
+end)
+-- LumenVM runs Luau bytecode: compiling is Luau's compiler (native code),
+-- then loading the bytecode. The table shows both, and the second alone.
+addLoader("LumenVM", "LumenVM.luau", function(LumenVM)
+	return function(src)
+		return LumenVM(luau.compile(src, { optimizationLevel = 2 }), env(), "Bench")
 	end
 end)
 addLoader("Adonis", VENDOR .. "/adonis/Loadstring.luau", function(Adonis)
@@ -326,7 +333,12 @@ for _, loader in loaders do
 	loader.compileMs = best(function()
 		compile(loader, BIG)
 	end, 5)
-	if loader.name == "Lumen" then
+	if loader.name == "LumenVM" then
+		local bytecode = luau.compile(BIG, { optimizationLevel = 2 })
+		loader.bytecodeMs = best(function()
+			loader.module(bytecode, env())
+		end, 5)
+	elseif loader.name == "Lumen" then
 		local bytecode = loader.module.toBytecode(BIG)
 		loader.bytecodeMs = best(function()
 			loader.module(bytecode, env())
@@ -395,7 +407,13 @@ for _, loader in loaders do
 	loader.passed = 0
 	if loader ~= native then
 		for i, src in CASES do
-			local fn = compile(loader, src)
+			local fn
+			if loader.name == "LumenVM" then
+				-- The same bytecode as `expected`: inlining changes tracebacks.
+				fn = loader.module(luau.compile(src), env(), "Bench")
+			else
+				fn = compile(loader, src)
+			end
 			if fn and runAll(fn) == expected[i] then
 				loader.passed += 1
 			end
@@ -431,6 +449,7 @@ local TITLES = {
 	Native = "Native",
 	Lumen = "**Lumen**",
 	LumenLite = "**LumenLite**",
+	LumenVM = "**LumenVM** (Luau bytecode)",
 	Adonis = "Adonis (Yueliang + FiOne)",
 	LuauVM = "LuauVM",
 	vLuau = "vLuau",

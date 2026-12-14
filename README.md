@@ -47,45 +47,43 @@ if fn then fn() else warn(err) end
   it there without parsing again. This is Lumen's own format (its syntax
   tree, saved as a string), not Luau bytecode: Roblox and the Luau
   compiler can't read it, and Lumen can't load bytecode made by them.
-- **Real Luau bytecode too.** `Lumen.toLuauBytecode` compiles a script to
-  the bytecode Luau's own compiler makes, which native Luau loads.
-  `LumenVM.luau` runs that bytecode (or `luau-compile`'s) in Luau, and
-  `LumenLuau.luau` is Lumen built around it: source to Luau bytecode to
-  LumenVM. See [Luau bytecode](#luau-bytecode-lumenluau-and-lumenvm).
+- **Real Luau bytecode too, as separate modules.** `LumenLuau` compiles a
+  script to the bytecode Luau's own compiler makes, which native Luau also
+  loads, and runs it. `LumenVM` runs Luau bytecode from anywhere. See
+  [Luau bytecode](#luau-bytecode-lumenluau-and-lumenvm).
 
 ## Files
 
 ```
-dist/     the modules, ready to use: take one from here
-src/      the two files edited by hand
-tools/    the build that makes dist/ from src/
-tests/    test cases, conformance tests, benchmark, obfuscated-script corpus
+dist/                the modules, ready to use: take one from here
+  lumen/             running scripts, with Lumen's own bytecode
+    Lumen.luau         the full module. Start here.
+    LumenLite.luau     the same without Lumen's bytecode (about 550 lines smaller)
+  luau/              real Luau bytecode
+    LumenLuau.luau     compiles scripts to Luau bytecode and runs them
+    LumenVM.luau       runs Luau bytecode from anywhere
+src/                 the files edited by hand; dist/ is made from them
+  Lumen.luau           lexer, parser, closure compiler, Lumen's bytecode
+  LuauBytecode.luau    syntax tree to Luau bytecode (for LumenLuau only)
+  LumenVM.luau         the Luau bytecode runner
+tools/build.luau     makes dist/ from src/ (lune run tools/build)
+tests/               test cases, conformance tests, benchmark, obfuscated-script corpus
 ```
 
-**Modules** (`dist/`, or the `.rbxm` files on the
-[releases page](https://github.com/DrewBokman/Lumen/releases)):
+Each module is one file: put it in your game as a ModuleScript, or take the
+`.rbxm` from the [releases page](https://github.com/DrewBokman/Lumen/releases)
+and drag it into Studio.
 
-| File | What it is |
+| Test file | What it does |
 |---|---|
-| `Lumen.luau` | The full module, with bytecode support. Start here. |
-| `LumenLite.luau` | The same compiler without Lumen's bytecode (about 500 lines smaller). Use it when you never save or send bytecode. |
-| `LumenLuau.luau` | Lumen compiling to real Luau bytecode, run by LumenVM's runtime. See [Luau bytecode](#luau-bytecode-lumenluau-and-lumenvm). |
-| `LumenVM.luau` | Runs real Luau bytecode, from Lumen or from Luau's own compiler. |
-| `*.min.luau` | Lumen, LumenLite and LumenLuau minified: about a third smaller. Names and line breaks are kept. |
-
-**Everything else:**
-
-| File | What it is |
-|---|---|
-| `src/Lumen.luau`, `src/LumenVM.luau` | The source. Every file in `dist/` is made from these. |
-| `tools/build.luau` | Makes `dist/` from `src/` (`lune run tools/build`). |
 | `tests/cases.luau` | The test snippets. |
-| `tests/conformance.luau` | Checks every module, minified file and Lumen's Luau bytecode against native Luau on those snippets. |
+| `tests/conformance.luau` | Checks every module and LumenLuau's Luau bytecode against native Luau on those snippets. |
 | `tests/benchmark.luau` | Times every module against native Luau and other loaders, and rewrites the table below. |
 | `tests/corpus/` | Runs real obfuscated scripts in native Luau and a module, and compares them. |
 | `tests/fetch-competitors.luau` | Downloads the other loaders for the benchmark into `tests/vendor/` (not committed). |
 | `tests/studio-debug-check.luau` | Paste into the Roblox Studio command bar: compares `debug.traceback`, `debug.info` and `error(message, level)` in Lumen with native Luau. |
-| `aftman.toml` | The Lune version the tools and tests use. |
+
+`aftman.toml` pins the Lune version the tools and tests use.
 
 Put Lumen or LumenLite in your game as a ModuleScript. Both have the same API,
 except that `toBytecode`, `fromBytecode` and loading bytecode strings exist
@@ -126,18 +124,17 @@ fall back to the Luau standard library and the Roblox globals.
 ## Luau bytecode: LumenLuau and LumenVM
 
 Lumen's own bytecode (`Lumen.toBytecode`) is its syntax tree, saved: only
-Lumen reads it. Lumen can also make and run **real Luau bytecode**, the
-format of Luau's own compiler:
+Lumen reads it. For **real Luau bytecode**, the format of Luau's own
+compiler, there are two separate modules in `dist/luau/`. Lumen.luau
+contains none of this code.
 
-- `Lumen.toLuauBytecode(source, chunkName?)` compiles a script to Luau
-  bytecode (version 6) that native Luau loads (`luau_load`, Lune's
-  `luau.load`). It compiles as Luau does at optimization level 1: the same
-  evaluation order, line numbers, function names, closure sharing and
-  constant folding, so errors and tracebacks match. All 103 test snippets
-  and all 259 obfuscated samples behave as with Luau's own compiler.
-- `LumenVM.luau` runs Luau bytecode in Luau, from Lumen or from Luau's
-  compiler.
-- `LumenLuau.luau` puts the two together, with the same API as Lumen:
+- `LumenLuau.luau` compiles a script to Luau bytecode (version 6) that
+  native Luau loads too (`luau_load`, Lune's `luau.load`), and runs it with
+  LumenVM's runtime. It compiles as Luau does at optimization level 1: the
+  same evaluation order, line numbers, function names, closure sharing,
+  constant folding and imports, so errors and tracebacks match. All 103
+  test snippets and all 259 obfuscated samples behave as with Luau's own
+  compiler. It has the same API as Lumen:
 
 ```lua
 local LumenLuau = require(path.to.LumenLuau)
@@ -175,7 +172,7 @@ LumenVM.setfenv(fn, newEnv)
 local current = LumenVM.getfenv(fn)
 ```
 
-Roblox offers no way to compile to Luau bytecode, but `Lumen.toLuauBytecode`
+Roblox offers no way to compile to Luau bytecode, but `LumenLuau.compile`
 does it in Luau. The bytecode can also come from outside the game:
 `luau-compile --binary script.luau` from the
 [Luau](https://github.com/luau-lang/luau) release, `luau.compile` in
@@ -325,16 +322,13 @@ build          from      result
 LumenVM        Luau -O0  103/103 passed
 LumenVM        Luau -O1  103/103 passed
 LumenVM        Luau -O2  103/103 passed
-Native Luau    Lumen bc  103/103 passed
-LumenVM        Lumen bc  103/103 passed
+Native Luau    LumenLuau 103/103 passed
+LumenVM        LumenLuau 103/103 passed
 Lumen          source    103/103 passed, scripts isolated, threads freed, nesting as native
 Lumen          bytecode  103/103 passed
 LumenLite      source    103/103 passed, scripts isolated, threads freed, nesting as native
 LumenLuau      source    103/103 passed, scripts isolated, threads freed, nesting as native
 LumenLuau      bytecode  103/103 passed
-Lumen.min      source    103/103 passed, scripts isolated, threads freed, nesting as native
-LumenLite.min  source    103/103 passed, scripts isolated, threads freed, nesting as native
-LumenLuau.min  source    103/103 passed, scripts isolated, threads freed, nesting as native
 LumenVM        bytecode  scripts isolated, threads freed
 Lumen          source    103/103 passed in a Roblox-like environment
 LumenLite      source    103/103 passed in a Roblox-like environment
@@ -343,8 +337,8 @@ LumenVM        bytecode  103/103 passed in a Roblox-like environment
 ```
 
 LumenVM runs each snippet compiled by Luau at every optimization level and
-compares it with native Luau running the same bytecode. "Lumen bc" is
-`Lumen.toLuauBytecode`'s output, run by native Luau and by LumenVM, and
+compares it with native Luau running the same bytecode. "from LumenLuau" is
+LumenLuau's Luau bytecode, run by native Luau and by LumenVM, and
 compared with native Luau running its own compiler's output.
 
 "Scripts isolated" means a script loaded without an environment could not
@@ -356,9 +350,9 @@ metatable, as Roblox gives scripts; behaviour that needs Roblox itself
 (`task`, events, instances) is not covered, and
 `tests/studio-debug-check.luau` checks the `debug` functions there by hand.
 
-Only `src/Lumen.luau` and `src/LumenVM.luau` are edited by hand. After
-changing them, run `lune run tools/build` to regenerate `dist/`: lines
-between `--#if FULL` and `--#end` are left out of LumenLite.
+Only the files in `src/` are edited by hand. After changing them, run
+`lune run tools/build` to regenerate `dist/`: lines between `--#if FULL`
+and `--#end` are left out of LumenLite.
 GitHub Actions runs the tests on every push and pull request, and fails if
 the generated files are out of date.
 
@@ -368,13 +362,13 @@ spread over 15 obfuscators and their versions. Each runs sandboxed in native
 Luau and in Lumen, and the library calls it makes, its output, its return
 values and its error are compared. 258 match exactly, in Lumen, LumenLite
 and LumenLuau. The other one recurses deeper than Lumen allows (see
-Limits). Compiled by `Lumen.toLuauBytecode` and run by native Luau, all 259
+Limits). Compiled to Luau bytecode by LumenLuau and run by native Luau, all 259
 match.
 
 ```sh
-lune run tests/corpus/run                                 # Lumen
-lune run tests/corpus/run --loader dist/LumenLite.luau    # LumenLite
-lune run tests/corpus/run --loader dist/LumenLuau.luau    # LumenLuau
+lune run tests/corpus/run                                      # Lumen
+lune run tests/corpus/run --loader dist/lumen/LumenLite.luau    # LumenLite
+lune run tests/corpus/run --loader dist/luau/LumenLuau.luau     # LumenLuau
 ```
 
 The first run downloads the samples listed in `tests/corpus/samples.txt`

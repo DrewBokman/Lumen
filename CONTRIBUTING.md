@@ -26,15 +26,17 @@ Run everything from the repository root.
 
 | File | Edit it? |
 |---|---|
-| `src/Lumen.luau` | **Yes.** The compiler. |
-| `src/LumenVM.luau` | **Yes.** The Luau bytecode runner. `LumenLuau.luau` includes it. |
+| `src/Lumen.luau` | **Yes.** Lumen: lexer, parser, closure compiler, Lumen's bytecode. |
+| `src/LuauBytecode.luau` | **Yes.** The compiler from Lumen's syntax tree to Luau bytecode. Only LumenLuau includes it. |
+| `src/LumenVM.luau` | **Yes.** The Luau bytecode runner. LumenLuau includes it. |
 | Anything in `dist/` | **No.** `lune run tools/build` makes it from `src/`. |
 | `tests/cases.luau` | Yes: add a case for every fix or feature. |
 | The benchmark table in `README.md` | **No.** `lune run tests/benchmark` rewrites it. |
 
-`dist/LumenLuau.luau` is Lumen.luau's lexer, parser and Luau bytecode compiler
-(sections 1, 2 and 6) with LumenVM.luau inside. Code those sections use
-must live in them or in the header, or the build's LumenLuau will not run.
+`dist/luau/LumenLuau.luau` is Lumen.luau's header, lexer and parser
+(sections 1 and 2), then `LuauBytecode.luau`, with LumenVM.luau inside.
+`LuauBytecode.luau` may use only what those parts of Lumen.luau define, or
+LumenLuau will not run.
 
 Code only LumenLite should leave out (the bytecode encoder, decoder and
 API) goes between `--#if FULL` and `--#end` lines. If you change
@@ -56,7 +58,7 @@ documentation that mentions bytecode, `tools/build.luau` may need its
      start of a returned message; to compare its line too, rewrite it as
      `line N:` with `gsub('^%[string "[^"]*"%]:(%d+):', "line %1:")`.
 2. **Check that the test fails** with `lune run tests/conformance`.
-3. **Change `src/Lumen.luau`** (or `src/LumenVM.luau`).
+3. **Change the files in `src/`.**
 4. **Regenerate** with `lune run tools/build`.
 5. **Run the tests** with `lune run tests/conformance`. Every build must
    pass every case, in the plain and the Roblox-like environment, and no
@@ -70,7 +72,7 @@ documentation that mentions bytecode, `tools/build.luau` may need its
    coroutines), also run `lune run tests/corpus/run`. It runs 259 real
    obfuscated scripts in native Luau and in Lumen and lists any that behave
    differently; the first run downloads them (about 76 MB) into
-   `tests/corpus/samples/`. Add `--loader dist/LumenLite.luau` for LumenLite, or
+   `tests/corpus/samples/`. Add `--loader dist/lumen/LumenLite.luau` for LumenLite, or
    `--only Luraph` for one obfuscator.
 
 To check `debug.traceback`, `debug.info` and `error(message, level)` in
@@ -131,7 +133,7 @@ Open an issue with:
 
 - the smallest script that shows the problem;
 - what native Luau gives and what Lumen gives;
-- which build (Lumen, LumenLite, minified) and where (Roblox or Lune), and
+- which module (Lumen, LumenLite, LumenLuau, LumenVM) and where (Roblox or Lune), and
   the Lumen version.
 
 Security problems, such as a way for a script to escape its environment or

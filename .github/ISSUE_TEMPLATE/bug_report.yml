@@ -35,7 +35,8 @@ body:
       options:
         - Lumen
         - LumenLite
-        - Lumen.min / LumenLite.min
+        - LumenLuau
+        - LumenVM
         - Loaded from bytecode
     validations:
       required: true

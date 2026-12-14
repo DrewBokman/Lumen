@@ -3,10 +3,9 @@
 --   Lumen      from source
 --   Lumen      from bytecode (Lumen.toBytecode, then loaded back)
 --   LumenLite  from source
---   Lumen.min and LumenLite.min, the minified files, from source
---   LumenLuau  from source and from its Luau bytecode, and LumenLuau.min
+--   LumenLuau  from source and from its Luau bytecode
 --   LumenVM    from Luau bytecode (luau.compile at levels 0, 1 and 2)
---   Lumen.toLuauBytecode's output, loaded by native Luau and by LumenVM
+--   LumenLuau.compile's Luau bytecode, loaded by native Luau and by LumenVM
 --
 -- Run from the repository root with Lune (https://github.com/lune-org/lune):
 --   lune run tests/conformance
@@ -14,10 +13,10 @@
 local fs = require("@lune/fs")
 local luau = require("@lune/luau")
 local process = require("@lune/process")
-local Lumen = require("../dist/Lumen")
-local LumenLite = require("../dist/LumenLite")
-local LumenVM = require("../dist/LumenVM")
-local LumenLuau = require("../dist/LumenLuau")
+local Lumen = require("../dist/lumen/Lumen")
+local LumenLite = require("../dist/lumen/LumenLite")
+local LumenVM = require("../dist/luau/LumenVM")
+local LumenLuau = require("../dist/luau/LumenLuau")
 
 local CASES = require("./cases")
 
@@ -68,15 +67,6 @@ local builds = {
 	{ name = "LumenLuau", mode = "bytecode", load = function(src) return LumenLuau(assert(LumenLuau.compile(src, "Case")), env(), "Case") end },
 }
 
--- The minified files (made by `lune run tools/build`) are tested too.
-for _, name in { "Lumen", "LumenLite", "LumenLuau" } do
-	local file = "dist/" .. name .. ".min.luau"
-	if fs.isFile(file) then
-		local module = luau.load(luau.compile(fs.readFile(file), { optimizationLevel = 2 }), { debugName = name .. ".min" })()
-		table.insert(builds, { name = name .. ".min", mode = "source", module = module, load = function(src) return module(src, env(), "Case") end })
-	end
-end
-
 local anyFailed = false
 for _, build in builds do
 	build.passed, build.failed = 0, {}
@@ -104,12 +94,12 @@ local vmBuilds = {}
 for level = 0, 2 do
 	table.insert(vmBuilds, { name = "LumenVM", mode = "Luau -O" .. level, level = level, passed = 0, failed = {} })
 end
--- Lumen.toLuauBytecode's output, run by native Luau and by LumenVM.
-table.insert(vmBuilds, { name = "Native Luau", mode = "Lumen bc", lumen = true, passed = 0, failed = {} })
-table.insert(vmBuilds, { name = "LumenVM", mode = "Lumen bc", lumen = true, vm = true, passed = 0, failed = {} })
+-- LumenLuau.compile's output, run by native Luau and by LumenVM.
+table.insert(vmBuilds, { name = "Native Luau", mode = "LumenLuau", lumen = true, passed = 0, failed = {} })
+table.insert(vmBuilds, { name = "LumenVM", mode = "LumenLuau", lumen = true, vm = true, passed = 0, failed = {} })
 for index, src in CASES do
 	for _, build in vmBuilds do
-		local bytecode = if build.lumen then assert(Lumen.toLuauBytecode(src, "Case")) else luau.compile(src, { optimizationLevel = build.level })
+		local bytecode = if build.lumen then assert(LumenLuau.compile(src, "Case")) else luau.compile(src, { optimizationLevel = build.level })
 		local fn, err
 		if build.lumen and not build.vm then
 			fn = luau.load(bytecode, { debugName = "Case", environment = env() })

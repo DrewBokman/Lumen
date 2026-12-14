@@ -14,10 +14,10 @@
 local fs = require("@lune/fs")
 local luau = require("@lune/luau")
 local process = require("@lune/process")
-local Lumen = require("../Lumen")
-local LumenLite = require("../LumenLite")
-local LumenVM = require("../LumenVM")
-local LumenLuau = require("../LumenLuau")
+local Lumen = require("../dist/Lumen")
+local LumenLite = require("../dist/LumenLite")
+local LumenVM = require("../dist/LumenVM")
+local LumenLuau = require("../dist/LumenLuau")
 
 local CASES = require("./cases")
 
@@ -70,7 +70,7 @@ local builds = {
 
 -- The minified files (made by `lune run tools/build`) are tested too.
 for _, name in { "Lumen", "LumenLite", "LumenLuau" } do
-	local file = name .. ".min.luau"
+	local file = "dist/" .. name .. ".min.luau"
 	if fs.isFile(file) then
 		local module = luau.load(luau.compile(fs.readFile(file), { optimizationLevel = 2 }), { debugName = name .. ".min" })()
 		table.insert(builds, { name = name .. ".min", mode = "source", module = module, load = function(src) return module(src, env(), "Case") end })

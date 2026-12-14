@@ -55,23 +55,39 @@ if fn then fn() else warn(err) end
 
 ## Files
 
+```
+dist/     the modules, ready to use: take one from here
+src/      the two files edited by hand
+tools/    the build that makes dist/ from src/
+tests/    test cases, conformance tests, benchmark, obfuscated-script corpus
+```
+
+**Modules** (`dist/`, or the `.rbxm` files on the
+[releases page](https://github.com/DrewBokman/Lumen/releases)):
+
 | File | What it is |
 |---|---|
-| `Lumen.luau` | The full module, with bytecode support. |
-| `LumenLite.luau` | The same compiler without the bytecode encoder and decoder (about 500 lines smaller). Use it when you never save or send bytecode. Generated from `Lumen.luau`. |
-| `Lumen.min.luau`, `LumenLite.min.luau` | The same two modules minified: no comments or indentation, about a third smaller. Names and line breaks are kept. Generated. |
-| `LumenLuau.luau` | Lumen with real Luau bytecode: source compiles to Luau bytecode, which LumenVM's runtime runs. Generated from `Lumen.luau` and `LumenVM.luau`. See [Luau bytecode](#luau-bytecode-lumenluau-and-lumenvm). |
+| `Lumen.luau` | The full module, with bytecode support. Start here. |
+| `LumenLite.luau` | The same compiler without Lumen's bytecode (about 500 lines smaller). Use it when you never save or send bytecode. |
+| `LumenLuau.luau` | Lumen compiling to real Luau bytecode, run by LumenVM's runtime. See [Luau bytecode](#luau-bytecode-lumenluau-and-lumenvm). |
 | `LumenVM.luau` | Runs real Luau bytecode, from Lumen or from Luau's own compiler. |
-| `LumenLuau.min.luau` | LumenLuau minified. Generated. |
-| `tools/build.luau` | Makes `LumenLite.luau`, `LumenLuau.luau` and the minified files (`lune run tools/build`). |
+| `*.min.luau` | Lumen, LumenLite and LumenLuau minified: about a third smaller. Names and line breaks are kept. |
+
+**Everything else:**
+
+| File | What it is |
+|---|---|
+| `src/Lumen.luau`, `src/LumenVM.luau` | The source. Every file in `dist/` is made from these. |
+| `tools/build.luau` | Makes `dist/` from `src/` (`lune run tools/build`). |
 | `tests/cases.luau` | The test snippets. |
-| `tests/conformance.luau` | Checks every build, the minified files, LumenVM and Lumen's Luau bytecode against native Luau on those snippets. |
-| `tests/benchmark.luau` | Times every build and LumenVM against native Luau and other loaders, and rewrites the table below. |
+| `tests/conformance.luau` | Checks every module, minified file and Lumen's Luau bytecode against native Luau on those snippets. |
+| `tests/benchmark.luau` | Times every module against native Luau and other loaders, and rewrites the table below. |
+| `tests/corpus/` | Runs real obfuscated scripts in native Luau and a module, and compares them. |
 | `tests/fetch-competitors.luau` | Downloads the other loaders for the benchmark into `tests/vendor/` (not committed). |
 | `tests/studio-debug-check.luau` | Paste into the Roblox Studio command bar: compares `debug.traceback`, `debug.info` and `error(message, level)` in Lumen with native Luau. |
 | `aftman.toml` | The Lune version the tools and tests use. |
 
-Put either module in your game as a ModuleScript. Both have the same API,
+Put Lumen or LumenLite in your game as a ModuleScript. Both have the same API,
 except that `toBytecode`, `fromBytecode` and loading bytecode strings exist
 only in `Lumen.luau`.
 
@@ -340,9 +356,9 @@ metatable, as Roblox gives scripts; behaviour that needs Roblox itself
 (`task`, events, instances) is not covered, and
 `tests/studio-debug-check.luau` checks the `debug` functions there by hand.
 
-Only `Lumen.luau` is edited by hand. After changing it, run
-`lune run tools/build` to regenerate `LumenLite.luau` and the minified
-files: lines between `--#if FULL` and `--#end` are left out of LumenLite.
+Only `src/Lumen.luau` and `src/LumenVM.luau` are edited by hand. After
+changing them, run `lune run tools/build` to regenerate `dist/`: lines
+between `--#if FULL` and `--#end` are left out of LumenLite.
 GitHub Actions runs the tests on every push and pull request, and fails if
 the generated files are out of date.
 
@@ -356,9 +372,9 @@ Limits). Compiled by `Lumen.toLuauBytecode` and run by native Luau, all 259
 match.
 
 ```sh
-lune run tests/corpus/run                            # Lumen
-lune run tests/corpus/run --loader LumenLite.luau    # LumenLite
-lune run tests/corpus/run --loader LumenLuau.luau    # LumenLuau
+lune run tests/corpus/run                                 # Lumen
+lune run tests/corpus/run --loader dist/LumenLite.luau    # LumenLite
+lune run tests/corpus/run --loader dist/LumenLuau.luau    # LumenLuau
 ```
 
 The first run downloads the samples listed in `tests/corpus/samples.txt`

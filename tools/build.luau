@@ -1,10 +1,13 @@
--- Makes every generated file from Lumen.luau and LumenVM.luau, the files to edit by hand:
+-- Makes dist/, every module ready to use, from src/Lumen.luau and
+-- src/LumenVM.luau, the files to edit by hand:
+--   Lumen.luau, LumenVM.luau  copied as they are
 --   LumenLite.luau      Lumen.luau without the bytecode encoder and decoder
 --   LumenLuau.luau      Lumen's front end compiling to real Luau bytecode,
 --                       with LumenVM.luau's runtime to run it
---   Lumen.min.luau      both, minified: comments, indentation and optional
---   LumenLite.min.luau  spaces removed. Names and line breaks are kept, so
---                       errors still point at sensible lines.
+--   *.min.luau          Lumen, LumenLite and LumenLuau minified: comments,
+--                       indentation and optional spaces removed. Names and
+--                       line breaks are kept, so errors still point at
+--                       sensible lines.
 --
 -- Run from the repository root with Lune (https://github.com/lune-org/lune):
 --   lune run tools/build
@@ -443,17 +446,25 @@ local function makeLuau(source: string, vmSource: string): string
 	return LUAU_DOC .. header .. frontEnd .. compiler .. "\n" .. chunk .. "\n" .. string.format(LUAU_API, "\t" .. vm)
 end
 
-local full = fs.readFile("Lumen.luau")
-local luauBuild = makeLuau(full, fs.readFile("LumenVM.luau"))
-fs.writeFile("LumenLuau.luau", luauBuild)
+local full = fs.readFile("src/Lumen.luau")
+local vmSource = fs.readFile("src/LumenVM.luau")
+if not fs.isDir("dist") then
+	fs.writeDir("dist")
+end
+-- dist/ holds every module ready to use, so the two hand-written ones are
+-- copied there as they are.
+fs.writeFile("dist/Lumen.luau", full)
+fs.writeFile("dist/LumenVM.luau", vmSource)
+local luauBuild = makeLuau(full, vmSource)
+fs.writeFile("dist/LumenLuau.luau", luauBuild)
 print(("%-10s %7d lines (Lumen's front end and Luau compiler, with LumenVM)"):format("LumenLuau", select(2, string.gsub(luauBuild, "\n", ""))))
 local lite = makeLite(full)
-fs.writeFile("LumenLite.luau", lite)
+fs.writeFile("dist/LumenLite.luau", lite)
 print(("%-10s %7d lines (%d fewer than Lumen.luau)"):format("LumenLite", select(2, string.gsub(lite, "\n", "")), select(2, string.gsub(full, "\n", "")) - select(2, string.gsub(lite, "\n", ""))))
 
 for _, file in { { "Lumen", full }, { "LumenLite", lite }, { "LumenLuau", luauBuild } } do
 	local name, source = file[1], file[2]
 	local result = minify(source, name)
-	fs.writeFile(name .. ".min.luau", result)
+	fs.writeFile("dist/" .. name .. ".min.luau", result)
 	print(("%-10s %7d -> %7d bytes minified (%d%%)"):format(name, #source, #result, math.floor(#result / #source * 100 + 0.5)))
 end

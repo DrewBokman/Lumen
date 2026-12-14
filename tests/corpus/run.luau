@@ -2,7 +2,7 @@
 -- what they do: the library calls they make, their output, their return
 -- values and their error.
 --
---   lune run tests/corpus/run [--loader LumenLite.luau] [--only Luraph] [--jobs 6]
+--   lune run tests/corpus/run [--loader dist/LumenLite.luau] [--only Luraph] [--jobs 6]
 --
 -- The samples are the files listed in tests/corpus/samples.txt, from
 -- github.com/terrorlua/obfuscator-samples at the commit below. They are
@@ -20,7 +20,7 @@ local DIR = "tests/corpus/samples"
 local MAX_CALLS = "200000" -- library calls before a sample is stopped
 local TIMEOUT = 60 -- seconds before a sample's process is stopped
 
-local loader, only, jobs = "Lumen.luau", nil, 6
+local loader, only, jobs = "dist/Lumen.luau", nil, 6
 do
 	local i = 1
 	while i <= #process.args do

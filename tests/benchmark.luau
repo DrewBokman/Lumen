@@ -128,24 +128,24 @@ addLoader("Native", nil, function()
 		return luau.load(luau.compile(src, { optimizationLevel = 2 }), { codegenEnabled = NATIVE_CODEGEN })
 	end
 end)
-addLoader("Lumen", "Lumen.luau", function(Lumen)
+addLoader("Lumen", "dist/Lumen.luau", function(Lumen)
 	return function(src)
 		return Lumen(src, env(), "Bench")
 	end
 end)
-addLoader("LumenLuau", "LumenLuau.luau", function(LumenLuau)
+addLoader("LumenLuau", "dist/LumenLuau.luau", function(LumenLuau)
 	return function(src)
 		return LumenLuau(src, env(), "Bench")
 	end
 end)
-addLoader("LumenLite", "LumenLite.luau", function(LumenLite)
+addLoader("LumenLite", "dist/LumenLite.luau", function(LumenLite)
 	return function(src)
 		return LumenLite(src, env(), "Bench")
 	end
 end)
 -- LumenVM runs Luau bytecode: compiling is Luau's compiler (native code),
 -- then loading the bytecode. The table shows both, and the second alone.
-addLoader("LumenVM", "LumenVM.luau", function(LumenVM)
+addLoader("LumenVM", "dist/LumenVM.luau", function(LumenVM)
 	return function(src)
 		return LumenVM(luau.compile(src, { optimizationLevel = 2 }), env(), "Bench")
 	end
@@ -394,7 +394,7 @@ return lo
 -- Large, real code: Lumen's own source, about 3,400 lines of modern Luau
 -- (types, closures, metatables, string handling). Each loader compiles it;
 -- then the copy running inside the loader compiles and runs scripts itself.
-local LARGE_SOURCE = fs.readFile("Lumen.luau")
+local LARGE_SOURCE = fs.readFile("src/Lumen.luau")
 local LARGE_LINES = select(2, LARGE_SOURCE:gsub("\n", "")) + 1
 local GUEST_PROGRAM = [[
 local function fib(n) if n < 2 then return n end return fib(n - 1) + fib(n - 2) end

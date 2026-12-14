@@ -26,13 +26,13 @@ Run everything from the repository root.
 
 | File | Edit it? |
 |---|---|
-| `Lumen.luau` | **Yes.** This is the source. |
-| `LumenLite.luau`, `LumenLuau.luau` and the `.min.luau` files | **No.** `lune run tools/build` generates them. |
-| `LumenVM.luau` | **Yes.** The Luau bytecode runner, edited by hand. `LumenLuau.luau` includes it. |
+| `src/Lumen.luau` | **Yes.** The compiler. |
+| `src/LumenVM.luau` | **Yes.** The Luau bytecode runner. `LumenLuau.luau` includes it. |
+| Anything in `dist/` | **No.** `lune run tools/build` makes it from `src/`. |
 | `tests/cases.luau` | Yes: add a case for every fix or feature. |
 | The benchmark table in `README.md` | **No.** `lune run tests/benchmark` rewrites it. |
 
-`LumenLuau.luau` is Lumen.luau's lexer, parser and Luau bytecode compiler
+`dist/LumenLuau.luau` is Lumen.luau's lexer, parser and Luau bytecode compiler
 (sections 1, 2 and 6) with LumenVM.luau inside. Code those sections use
 must live in them or in the header, or the build's LumenLuau will not run.
 
@@ -56,7 +56,7 @@ documentation that mentions bytecode, `tools/build.luau` may need its
      start of a returned message; to compare its line too, rewrite it as
      `line N:` with `gsub('^%[string "[^"]*"%]:(%d+):', "line %1:")`.
 2. **Check that the test fails** with `lune run tests/conformance`.
-3. **Change `Lumen.luau`** (or `LumenVM.luau`).
+3. **Change `src/Lumen.luau`** (or `src/LumenVM.luau`).
 4. **Regenerate** with `lune run tools/build`.
 5. **Run the tests** with `lune run tests/conformance`. Every build must
    pass every case, in the plain and the Roblox-like environment, and no
@@ -70,7 +70,7 @@ documentation that mentions bytecode, `tools/build.luau` may need its
    coroutines), also run `lune run tests/corpus/run`. It runs 259 real
    obfuscated scripts in native Luau and in Lumen and lists any that behave
    differently; the first run downloads them (about 76 MB) into
-   `tests/corpus/samples/`. Add `--loader LumenLite.luau` for LumenLite, or
+   `tests/corpus/samples/`. Add `--loader dist/LumenLite.luau` for LumenLite, or
    `--only Luraph` for one obfuscator.
 
 To check `debug.traceback`, `debug.info` and `error(message, level)` in

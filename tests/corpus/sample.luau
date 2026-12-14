@@ -2,7 +2,7 @@
 -- summary of what it did. tests/corpus/run.luau starts it once per sample
 -- and loader, each in its own process.
 --
---   lune run tests/corpus/sample <script> <native|Lumen.luau|LumenLite.luau> <maxCalls> [tag]
+--   lune run tests/corpus/sample <script> <native|dist/Lumen.luau|dist/LumenLite.luau> <maxCalls> [tag]
 --
 -- The tag is ignored: run.luau uses it to find this process to stop it.
 --

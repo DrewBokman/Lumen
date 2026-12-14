@@ -1,9 +1,10 @@
 # Lumen
 
-A `loadstring` for Roblox: a Luau compiler and runner written in Luau. It is
-a readable, faster replacement for Yueliang + FiOne (the `loadstring` that
-admin systems such as Adonis ship with), and it understands modern Luau
-syntax.
+A `loadstring` for Roblox: Luau compilers and runners written in Luau. It
+is a readable, much faster replacement for Yueliang + FiOne (the
+`loadstring` admin systems such as Adonis ship with), it understands modern
+Luau syntax, and scripts behave as they do in native Luau, errors and
+tracebacks included.
 
 ```lua
 local Lumen = require(path.to.Lumen)
@@ -12,12 +13,88 @@ local fn, err = Lumen("print('hi')")
 if fn then fn() else warn(err) end
 ```
 
-## Why
+## Which module?
 
-- **Fast to compile.** About 3.5× faster than Yueliang, and 50–70× faster than
+Lumen comes as four modules. Each is one ModuleScript with no dependencies:
+take it from `dist/`, or the `.rbxm` from the
+[releases page](https://github.com/DrewBokman/Lumen/releases).
+
+| Module | What it does | Use it when |
+|---|---|---|
+| **Lumen** (`dist/lumen/Lumen.luau`) | Compiles source to a tree of Luau closures and runs it. Can save a script as Lumen bytecode and load it back. | **The default.** You run scripts from source, or compile on one side and load on the other (server to client). Fastest at running code. |
+| **LumenLite** (`dist/lumen/LumenLite.luau`) | Lumen without Lumen bytecode, about 550 lines smaller. | You only ever run from source and want the smaller module. Same speed as Lumen. |
+| **LumenLuau** (`dist/luau/LumenLuau.luau`) | Compiles source to **real Luau bytecode** and runs it with LumenVM. | You need Luau's own bytecode format, or you load many saved scripts and each load must be quick. |
+| **LumenVM** (`dist/luau/LumenVM.luau`) | Runs **real Luau bytecode**, from LumenLuau or from Luau's own compiler. No compiler inside. | You already have Luau bytecode (from `luau-compile`, Lune or LumenLuau) and only need to run it. Smallest and quickest to `require`. |
+
+If you're not sure, use **Lumen**.
+
+### How they differ
+
+There are two ways to run a script here, and two bytecode formats.
+
+**Two engines.**
+- **Lumen and LumenLite** turn the syntax tree into a tree of Luau
+  closures. Each closure knows a whole expression or statement:
+  `s = s + i % 7 * 2` becomes one closure that reads and writes locals
+  directly.
+- **LumenLuau and LumenVM** run Luau bytecode. LumenVM turns each instruction
+  into a closure the first time its function runs, and groups straight runs
+  and loops. Bytecode spells the same statement out as several instructions
+  passing values through registers, which LumenVM keeps in a table. That is
+  why it runs about 1.4× slower than Lumen.
+
+**Two bytecode formats.**
+- **Lumen bytecode** (`Lumen.toBytecode`) is Lumen's syntax tree, saved.
+  It is compact, but only Lumen reads it, and loading it means rebuilding
+  the closure tree for the whole script.
+- **Luau bytecode** (`LumenLuau.compile`) is the format of Luau's own
+  compiler, which native Luau, LumenVM and other Luau tools load. It is
+  larger, but it loads about 3× faster: it is flat and simple to read, and
+  LumenVM builds a function's closures only when the function first runs.
+
+Bytecode changes how long a script takes to get ready, never how fast it
+runs: Lumen runs a script at the same speed whether it compiled the source
+or loaded Lumen bytecode, and so does LumenLuau.
+
+### How they compare
+
+A 1,050-line script, then 14 workloads (milliseconds, from
+[Benchmarks](#benchmarks); one machine, interpreted, as Roblox runs
+scripts):
+
+| | Lumen, from source | Lumen, via Lumen bytecode | LumenLuau, from source | LumenLuau, via Luau bytecode |
+|---|---:|---:|---:|---:|
+| Compile and load in one step | **20** | – | 39 | – |
+| Compile to bytecode (once, e.g. on the server) | – | 24 | – | 35 |
+| Load that bytecode (each time it is used) | – | 13 | – | **4.4** |
+| Bytecode size | – | **36 KB** | – | 54 KB |
+| Running speed | **fastest** | **fastest** (same) | about 1.4× slower | about 1.4× slower (same) |
+
+What this means in practice:
+
+- **Compile once, run once:** call `Lumen(source)`. Making bytecode and then
+  loading it takes longer than compiling directly.
+- **Compile on the server, load on clients:** Lumen bytecode saves about a
+  third of each load (13 ms against 20) and keeps Lumen's running speed.
+- **Many saved scripts, each loaded often and run briefly:** LumenLuau's
+  bytecode loads 3× faster, which can outweigh its slower running.
+- **Code that runs for a long time:** Lumen. Its 1.4× lead (up to 1.8× on
+  varargs and string methods) is the difference that keeps growing.
+- **You need real Luau bytecode:** LumenLuau to make it, LumenVM to run it.
+
+All four pass every test and behave the same: errors name the script's
+lines, each script gets its own environment, and `getfenv`, `setfenv`,
+`debug.traceback`, `debug.info` and `error(message, level)` describe the
+script's own functions.
+
+## Why Lumen
+
+- **Fast to compile.** About 3× faster than Yueliang, and 45–70× faster than
   loaders built on the real Luau compiler transpiled to Luau.
-- **Fast to run.** Scripts become a tree of plain Luau closures, not bytecode
-  decoded by an interpreter loop. That makes them 4–7× faster than FiOne.
+- **Fast to run.** 4–7× faster than FiOne, because scripts become closures
+  instead of bytecode decoded by an interpreter loop. On Luau bytecode,
+  LumenVM is about 4× faster than Fiu, the interpreter other Luau-in-Luau
+  loaders use.
 - **Modern Luau.** Compound assignment, `continue`, if-expressions, `//`,
   string interpolation, type annotations and declarations, attributes,
   generalized iteration, `0b`/`_` number literals, `\x` `\u{}` `\z` escapes.
@@ -43,53 +120,10 @@ if fn then fn() else warn(err) end
 - **Runs obfuscated scripts.** Tested on 259 samples from 15 obfuscators
   (Luraph, MoonSec, IronBrew, Prometheus, PSU and others): 258 behave
   exactly as in native Luau. See [Tests](#tests).
-- **Bytecode.** Compile on the server, send the string to a client and load
-  it there without parsing again. This is Lumen's own format (its syntax
-  tree, saved as a string), not Luau bytecode: Roblox and the Luau
-  compiler can't read it, and Lumen can't load bytecode made by them.
-- **Real Luau bytecode too, as separate modules.** `LumenLuau` compiles a
-  script to the bytecode Luau's own compiler makes, which native Luau also
-  loads, and runs it. `LumenVM` runs Luau bytecode from anywhere. See
-  [Luau bytecode](#luau-bytecode-lumenluau-and-lumenvm).
-
-## Files
-
-```
-dist/                the modules, ready to use: take one from here
-  lumen/             running scripts, with Lumen's own bytecode
-    Lumen.luau         the full module. Start here.
-    LumenLite.luau     the same without Lumen's bytecode (about 550 lines smaller)
-  luau/              real Luau bytecode
-    LumenLuau.luau     compiles scripts to Luau bytecode and runs them
-    LumenVM.luau       runs Luau bytecode from anywhere
-src/                 the files edited by hand; dist/ is made from them
-  Lumen.luau           lexer, parser, closure compiler, Lumen's bytecode
-  LuauBytecode.luau    syntax tree to Luau bytecode (for LumenLuau only)
-  LumenVM.luau         the Luau bytecode runner
-tools/build.luau     makes dist/ from src/ (lune run tools/build)
-tests/               test cases, conformance tests, benchmark, obfuscated-script corpus
-```
-
-Each module is one file: put it in your game as a ModuleScript, or take the
-`.rbxm` from the [releases page](https://github.com/DrewBokman/Lumen/releases)
-and drag it into Studio.
-
-| Test file | What it does |
-|---|---|
-| `tests/cases.luau` | The test snippets. |
-| `tests/conformance.luau` | Checks every module and LumenLuau's Luau bytecode against native Luau on those snippets. |
-| `tests/benchmark.luau` | Times every module against native Luau and other loaders, and rewrites the table below. |
-| `tests/corpus/` | Runs real obfuscated scripts in native Luau and a module, and compares them. |
-| `tests/fetch-competitors.luau` | Downloads the other loaders for the benchmark into `tests/vendor/` (not committed). |
-| `tests/studio-debug-check.luau` | Paste into the Roblox Studio command bar: compares `debug.traceback`, `debug.info` and `error(message, level)` in Lumen with native Luau. |
-
-`aftman.toml` pins the Lune version the tools and tests use.
-
-Put Lumen or LumenLite in your game as a ModuleScript. Both have the same API,
-except that `toBytecode`, `fromBytecode` and loading bytecode strings exist
-only in `Lumen.luau`.
 
 ## Usage
+
+### Lumen and LumenLite
 
 ```lua
 local Lumen = require(path.to.Lumen) -- or path.to.LumenLite
@@ -108,7 +142,7 @@ local b = Lumen.load(proto, envB)
 -- Compile, load and run in one call (throws on a syntax error):
 local result = Lumen.run(source, env)
 
--- Bytecode: compile on the server, run on a client (Lumen.luau only).
+-- Lumen bytecode: compile on the server, run on a client (not in LumenLite).
 local bytecode = Lumen.toBytecode(source, "ClientCode") -- server
 remote:FireClient(player, bytecode)
 local fn, err = Lumen(bytecode, env)                     -- client
@@ -121,20 +155,9 @@ local current = Lumen.getfenv(fn)
 If you pass no environment, the script gets a fresh table whose missing keys
 fall back to the Luau standard library and the Roblox globals.
 
-## Luau bytecode: LumenLuau and LumenVM
+### LumenLuau
 
-Lumen's own bytecode (`Lumen.toBytecode`) is its syntax tree, saved: only
-Lumen reads it. For **real Luau bytecode**, the format of Luau's own
-compiler, there are two separate modules in `dist/luau/`. Lumen.luau
-contains none of this code.
-
-- `LumenLuau.luau` compiles a script to Luau bytecode (version 6) that
-  native Luau loads too (`luau_load`, Lune's `luau.load`), and runs it with
-  LumenVM's runtime. It compiles as Luau does at optimization level 1: the
-  same evaluation order, line numbers, function names, closure sharing,
-  constant folding and imports, so errors and tracebacks match. All 103
-  test snippets and all 259 obfuscated samples behave as with Luau's own
-  compiler. It has the same API as Lumen:
+The same API as Lumen, with Luau bytecode in place of Lumen bytecode:
 
 ```lua
 local LumenLuau = require(path.to.LumenLuau)
@@ -144,22 +167,15 @@ local bytecode, err = LumenLuau.compile(source, "MyScript") -- Luau bytecode
 local fn, err = LumenLuau(bytecode, env, "MyScript")         -- or LumenLuau.load
 ```
 
-So there are two ways to compile a script to bytecode and run it:
-
-| | Lumen | LumenLuau |
-|---|---|---|
-| Bytecode | Lumen's own (the syntax tree) | Luau's own format, which native Luau also loads |
-| Runs scripts as | a tree of closures built from the syntax tree | LumenVM: one closure per instruction, grouped into blocks and loops |
-| Running speed | faster (about 1.4× on average) | |
-| Loading saved bytecode | | faster (about 3×) |
-| Compiling from source | faster (about 2×) | |
-| Bytecode size | smaller (about 2/3) | |
-
-See [Benchmarks](#benchmarks) for the measurements.
+`LumenLuau.compile` makes Luau bytecode version 6, which native Luau also
+loads (`luau_load`, Lune's `luau.load`). It compiles as Luau does at
+optimization level 1: the same evaluation order, line numbers, function
+names, closure sharing, constant folding and imports, so errors and
+tracebacks match. All 103 test snippets and all 259 obfuscated samples
+behave as with Luau's own compiler. Roblox offers no way to make Luau
+bytecode, so this is the way to make it in a game.
 
 ### LumenVM
-
-LumenVM can also be used on its own, with bytecode from anywhere:
 
 ```lua
 local LumenVM = require(path.to.LumenVM)
@@ -172,82 +188,110 @@ LumenVM.setfenv(fn, newEnv)
 local current = LumenVM.getfenv(fn)
 ```
 
-Roblox offers no way to compile to Luau bytecode, but `LumenLuau.compile`
-does it in Luau. The bytecode can also come from outside the game:
+The bytecode can come from `LumenLuau.compile`, or from outside the game:
 `luau-compile --binary script.luau` from the
 [Luau](https://github.com/luau-lang/luau) release, `luau.compile` in
 [Lune](https://github.com/lune-org/lune), or `luau_compile` in C. Any
 optimization level works (`-O0` to `-O2`), as do bytecode versions 3 to 14
-and debug levels 0 to 2. Without line information
-(`-g0`), errors name line 0, as they do natively.
+and debug levels 0 to 2. Luau's `-O2` inlines small functions, which
+LumenVM then runs faster than LumenLuau's bytecode on code that calls them
+in a loop. Without line information (`-g0`), errors name line 0, as they
+do natively.
 
 Malformed or truncated bytecode returns nil and a message instead of raising
 an error. Bytecode that holds a compile error (version byte 0) returns that
 error, as `loadstring` does. Bytecode can do anything a script could: treat
 it like source code from the same sender.
 
-**How it runs.** Loading reads every function in the bytecode. The first
-time one is called, each of its instructions becomes a Luau closure with
-its operands built in (`ADD 3 1 2` becomes
-`function(s) s[8] = s[6] + s[7] return 12 end`), and common pairs
-(`NAMECALL` + `CALL`, a constant + a comparison, `t[i].x`) become one. Straight runs of
-instructions and loops are grouped into closures of their own, so the
-loop that runs a function rarely dispatches a single instruction.
-Nothing is decoded while the script runs.
-
-**When to use it.** When what you have is Luau bytecode. Lumen runs most
-code faster: its closures are built from the syntax tree, which says more
-than registers do. See the LumenVM column in [Benchmarks](#benchmarks).
-
-**Limits** (besides those of Lumen below that are about the stack):
-- Recursion goes about 10,000 calls deep, as in Lumen.
+LumenVM's limits, besides those of Lumen below that are about the stack:
 - `NATIVECALL` and the experimental class instructions are refused: Luau's
   compiler emits them only with native code generation or experimental
   flags on.
 - Vector constants need the `vector` library or Roblox's `Vector3`.
 
+## Repository
+
+```
+dist/                the modules, ready to use
+  lumen/               Lumen.luau, LumenLite.luau
+  luau/                LumenLuau.luau, LumenVM.luau
+src/                 the files edited by hand; dist/ is made from them
+  Lumen.luau           lexer, parser, closure compiler, Lumen bytecode
+  LuauBytecode.luau    syntax tree to Luau bytecode (LumenLuau only)
+  LumenVM.luau         the Luau bytecode runner
+tools/build.luau     makes dist/ from src/ (lune run tools/build)
+tests/               see below
+aftman.toml          the Lune version the tools and tests use
+```
+
+| Test file | What it does |
+|---|---|
+| `tests/cases.luau` | The test snippets. |
+| `tests/conformance.luau` | Checks every module and LumenLuau's Luau bytecode against native Luau on those snippets. |
+| `tests/benchmark.luau` | Times every module against native Luau and other loaders, and rewrites the table below. |
+| `tests/bytecode-benchmark.luau` | Times Luau bytecode runners alone: native Luau, LumenVM and Fiu. |
+| `tests/workloads.luau` | The workloads both benchmarks run. |
+| `tests/corpus/` | Runs real obfuscated scripts in native Luau and a module, and compares them. |
+| `tests/fetch-competitors.luau` | Downloads the other loaders for the benchmarks into `tests/vendor/` (not committed). |
+| `tests/studio-debug-check.luau` | Paste into the Roblox Studio command bar: compares `debug.traceback`, `debug.info` and `error(message, level)` in Lumen with native Luau. |
+
 ## How it works
+
+All the compilers share the first two steps:
 
 1. **Lexer**: source text to tokens.
 2. **Parser**: tokens to a syntax tree. It also resolves every name to a
    local, an upvalue or a global.
-3. **Bytecode** (optional): the resolved syntax tree to a compact binary
-   string, and back. The format is Lumen's own, not Luau bytecode
-   (for that, see [Luau bytecode](#luau-bytecode-lumenluau-and-lumenvm)).
-4. **Compiler**: the syntax tree to a tree of Luau closures. Common shapes
-   (`x + 1`, `t[i]`, `s = s + v`, `print(x)`, `{ x = a, y = b }`, ...) get
-   specialised closures that read locals straight from the frame.
 
-Running a script just calls those closures.
+Lumen and LumenLite then:
+
+3. **Lumen bytecode** (optional, not in LumenLite): the resolved syntax tree
+   to a compact binary string, and back.
+4. **Closure compiler**: the syntax tree to a tree of Luau closures. Common
+   shapes (`x + 1`, `t[i]`, `s = s + v`, `print(x)`, `{ x = a, y = b }`,
+   ...) get specialised closures that read locals straight from the frame.
+   Running a script just calls those closures.
+
+LumenLuau instead:
+
+3. **Luau bytecode compiler** (`src/LuauBytecode.luau`): the syntax tree to
+   Luau bytecode, one pass, with Luau's register allocation, jumps, upvalue
+   capture and closure sharing.
+4. **LumenVM** loads it: the first time a function is called, each of its
+   instructions becomes a Luau closure with its operands built in
+   (`ADD 3 1 2` becomes `function(s) s[8] = s[6] + s[7] return 12 end`),
+   common pairs (`NAMECALL` + `CALL`, a constant + a comparison, `t[i].x`)
+   become one, and straight runs and loops are grouped into closures of
+   their own. Nothing is decoded while the script runs.
 
 ## Benchmarks
 
 <!-- benchmark:start -->
 |  | Native | **Lumen** | **LumenLuau** | **LumenLite** | **LumenVM** (Luau bytecode) | Adonis (Yueliang + FiOne) | LuauVM | vLuau |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Compile a 1,050-line script | 3.7 | 20 | 38 | 20 | 8.1 | 61 | 1,418 | 917 |
-| That script: compile it to bytecode | 3.5 | 24 | 34 | – | 3.8 | – | – | – |
+| Compile a 1,050-line script | 3.6 | 20 | 39 | 21 | 7.9 | 66 | 1,369 | 939 |
+| That script: compile it to bytecode | 3.5 | 24 | 35 | – | 3.5 | – | – | – |
 | That script: bytecode size | 53 KB | 36 KB | 54 KB | – | 53 KB | – | – | – |
-| That script: load it from bytecode | 0.07 | 13 | 4.5 | – | 4.1 | – | – | – |
-| Cold start: compile and run a 15-line script once | 0.05 | 0.20 | 0.58 | 0.17 | 0.48 | 0.66 | 14 | 8.8 |
-| Closures and method calls | 18 | 215 | 222 | 192 | 233 | 1,504 | 1,427 | 1,261 |
-| Recursive fib(24) | 4.7 | 57 | 82 | 58 | 81 | 386 | 484 | 425 |
-| Caught errors | 193 | 462 | 472 | 480 | 478 | 2,626 | 2,638 | 470 |
-| Tight arithmetic loop | 38 | 241 | 363 | 248 | 372 | 1,749 | 2,335 | 2,236 |
-| Strings | 28 | 64 | 101 | 66 | 107 | 313 | 446 | 407 |
-| Tables | 21 | 154 | 198 | 157 | 200 | 642 | 874 | 844 |
-| Module-level table used in a function | 9.3 | 143 | 234 | 143 | 95 | 1,107 | 1,451 | 1,289 |
-| Inheritance and method dispatch | 21 | 133 | 186 | 134 | 189 | – | 1,155 | 995 |
-| Sort with a script comparator | 38 | 547 | 695 | 576 | 717 | 2,083 | 2,433 | 1,959 |
-| Coroutines (resume and yield) | 70 | 95 | 113 | 93 | 111 | 256 | 323 | 317 |
-| Varargs and select | 9.4 | 165 | 306 | 171 | 296 | 708 | 1,141 | 1,161 |
-| Iteration (pairs, ipairs, next) | 10 | 93 | 149 | 96 | 148 | 338 | 577 | 543 |
-| Floating-point math | 34 | 350 | 490 | 352 | 447 | 1,253 | 2,168 | 2,078 |
-| String methods | 23 | 64 | 117 | 73 | 103 | – | 474 | 602 |
-| Large code: compile `Lumen.luau` (7,051 lines of modern Luau) | 17 | 64 | 126 | 65 | 36 | can't parse | 4,780 | 3,643 |
-| Large code: that `Lumen.luau` compiling the 1,050-line script | 17 | 179 | 245 | 182 | 192 | – | 675 | failed |
-| Large code: that `Lumen.luau` running fib(18) | 3.2 | 51 | 61 | 47 | 59 | – | 221 | failed |
-| Cost to `require` the module (time, memory allocated) | – | 21 ms, ~1 MB | 17 ms, ~499 KB | 13 ms, ~-144 KB | 8.4 ms, ~223 KB | 21 ms, ~826 KB | 357 ms, ~25 MB | 344 ms, ~30 MB |
+| That script: load it from bytecode | 0.06 | 13 | 4.4 | – | 4.3 | – | – | – |
+| Cold start: compile and run a 15-line script once | 0.05 | 0.19 | 0.63 | 0.27 | 0.37 | 0.71 | 13 | 9.4 |
+| Closures and method calls | 18 | 191 | 236 | 202 | 232 | 1,159 | 1,510 | 1,303 |
+| Recursive fib(24) | 4.8 | 61 | 80 | 57 | 81 | 389 | 500 | 434 |
+| Caught errors | 194 | 458 | 464 | 466 | 466 | 2,520 | 2,597 | 481 |
+| Tight arithmetic loop | 37 | 245 | 365 | 249 | 367 | 1,276 | 2,242 | 2,248 |
+| Strings | 25 | 64 | 102 | 68 | 100 | 251 | 416 | 408 |
+| Tables | 24 | 153 | 200 | 156 | 201 | 613 | 863 | 845 |
+| Module-level table used in a function | 10 | 142 | 242 | 145 | 95 | 1,039 | 1,411 | 1,270 |
+| Inheritance and method dispatch | 21 | 132 | 186 | 134 | 190 | – | 1,122 | 989 |
+| Sort with a script comparator | 37 | 554 | 699 | 558 | 737 | 2,040 | 2,445 | 2,092 |
+| Coroutines (resume and yield) | 68 | 93 | 112 | 93 | 112 | 259 | 324 | 314 |
+| Varargs and select | 8.9 | 170 | 298 | 171 | 302 | 677 | 1,138 | 1,128 |
+| Iteration (pairs, ipairs, next) | 9.8 | 95 | 149 | 97 | 150 | 330 | 538 | 559 |
+| Floating-point math | 37 | 355 | 499 | 353 | 448 | 1,285 | 2,073 | 2,048 |
+| String methods | 23 | 63 | 107 | 62 | 107 | – | 322 | 324 |
+| Large code: compile `Lumen.luau` (5,423 lines of modern Luau) | 13 | 47 | 87 | 47 | 27 | can't parse | 3,580 | 2,663 |
+| Large code: that `Lumen.luau` compiling the 1,050-line script | 17 | 181 | 238 | 181 | 178 | – | 737 | failed |
+| Large code: that `Lumen.luau` running fib(18) | 3.1 | 47 | 62 | 49 | 60 | – | 234 | failed |
+| Cost to `require` the module (time, memory allocated) | – | 16 ms, ~979 KB | 16 ms, ~645 KB | 12 ms, ~-162 KB | 7.1 ms, ~431 KB | 18 ms, ~826 KB | 320 ms, ~25 MB | 339 ms, ~23 MB |
 | Tests passed (out of 103) | – | 103 | 103 | 103 | 103 | 75 | 89 | 90 |
 | Deepest recursion | 19,994 | 9,991 | 9,991 | 9,991 | 9,991 | 6,662 | 6,663 | 19,993 |
 
@@ -255,41 +299,18 @@ _Generated by `lune run tests/benchmark` on 2026-12-13. Interpreted (native code
 <!-- benchmark:end -->
 
 **Reading the table.** Lumen and LumenLite share a compiler, so they run at
-the same speed; LumenLite is just smaller. LumenLuau and LumenVM share a
-runtime, so they run at about the same speed too. LumenVM's bytecode comes
-from Luau's own compiler (native code, at `-O2`, which also inlines small
-functions: hence its lead on "Module-level table"), so its compile row is
-mostly Luau's. LuauVM and vLuau run the real Luau compiler, transpiled to
-Luau (LuauCeption), with the Fiu bytecode interpreter. The workloads from
-"Inheritance" down exercise method lookup through `__index` chains, calls
-from built-ins back into the script (`table.sort`), coroutine switches,
-`...` and `select`, the three ways to iterate, float math and string
-methods; Adonis fails two of them.
+the same speed. LumenLuau and LumenVM share a runtime, so they do too.
+LumenVM's column runs bytecode from Luau's own compiler (native code, at
+`-O2`, which also inlines small functions: hence its lead on "Module-level
+table"), so its compile row is mostly Luau's. LuauVM and vLuau run the real
+Luau compiler, transpiled to Luau (LuauCeption), with the Fiu bytecode
+interpreter. Adonis fails two of the workloads. For what the numbers mean
+when choosing a module, see [Which module?](#which-module).
 
-**Lumen or LumenLuau?** Both compile a script to bytecode you can store and
-load later, and both pass every test.
-
-- **Lumen runs scripts faster**, by about 1.4× on average over the 14
-  workloads (from about the same on closures, caught errors and coroutines
-  to 1.8× on varargs and string methods). Its closures are built from the
-  syntax tree: `s + i % 7 * 2` is one closure reading locals directly,
-  while bytecode spells it out as instructions passing values through
-  registers, a table here.
-- **LumenLuau loads bytecode about 3× faster** (4.5 ms against 13 ms for
-  the 1,050-line script): reading Luau bytecode is simple, and LumenVM turns
-  a function into closures only when it is first called. Its module is
-  smaller to `require` too.
-- **Compiling from source takes LumenLuau about twice as long** (38 ms
-  against 20): both parse the same way, then LumenLuau generates and writes
-  bytecode and LumenVM reads it back. Its bytecode is about 1.5× larger
-  (54 KB against 36 KB), about the size of Luau's own, because it keeps a
-  line number for every instruction.
-- **Only LumenLuau's bytecode is Luau's format**, which native Luau and
-  other Luau tools load.
-
-So use Lumen for scripts that run for a while, and LumenLuau when loading
-saved bytecode quickly matters more than running speed, or when you need
-real Luau bytecode.
+`tests/bytecode-benchmark.luau` compares Luau bytecode runners alone: native
+Luau, LumenVM and Fiu on the same bytecode. LumenVM runs it about 4× faster
+than Fiu and loads it about 2× faster, and LumenLuau compiles to it about
+24× faster than the compilers that ship with Fiu.
 
 To regenerate the table, from the repository root with
 [Lune](https://github.com/lune-org/lune):
@@ -298,6 +319,7 @@ To regenerate the table, from the repository root with
 lune run tests/fetch-competitors path/to/LuauVM.rbxm   # once; the path is optional
 lune run tests/benchmark                               # updates the table above
 lune run tests/benchmark --native                      # with native code generation; prints only
+lune run tests/bytecode-benchmark                      # Luau bytecode runners only; prints a table
 ```
 
 ## Tests

@@ -10,6 +10,11 @@
 --                     (tests/vendor, from `lune run tests/fetch-competitors`)
 --   LumenVM, -O2      LumenVM on Luau's own -O2 bytecode (inlining on)
 --
+-- Compiling to bytecode is timed too, each runner with the compiler it is
+-- used with: native Luau's for Native and LumenVM -O2, LumenLuau's for
+-- LumenVM, and for Fiu the faster, on each script, of the two compilers it
+-- ships with (vLuau's LuauCeption and LuauVM's); both are reported.
+--
 -- Run from the repository root with Lune (https://github.com/lune-org/lune):
 --   lune run tests/bytecode-benchmark [--json path]
 -- Prints a Markdown table; --json also writes the numbers to a file.
@@ -74,15 +79,33 @@ local runners = {
 	},
 }
 
+runners[1].compiler = function(src)
+	return luau.compile(src, { optimizationLevel = 1 })
+end
+runners[2].compiler = compileV6
+
 local FIU = "tests/vendor/vluau/Fiu.luau"
+local CEPTION = "tests/vendor/vluau/Ception.luau"
+local LUAUVM_COMPILER = "tests/vendor/luauvm/Compiler.luau"
+local otherCompiler
 if fs.isFile(FIU) then
 	local Fiu = loadModule(FIU)
+	local Ception = loadModule(CEPTION)
 	table.insert(runners, {
 		name = "Fiu",
 		load = function(bytecode)
 			return (Fiu.luau_load(bytecode, env()))
 		end,
+		compiler = function(src)
+			return (Ception.luau_compile(src))
+		end,
 	})
+	if fs.isFile(LUAUVM_COMPILER) then
+		local Compiler = loadModule(LUAUVM_COMPILER)
+		otherCompiler = function(src)
+			return (Compiler.luau_compile(src))
+		end
+	end
 else
 	print("Fiu not downloaded: run `lune run tests/fetch-competitors` first. Its column is left out.")
 end
@@ -98,6 +121,7 @@ table.insert(runners, {
 		return LumenVM(bytecode, env(), "Bench")
 	end,
 })
+runners[#runners].compiler = runners[#runners].compile
 
 --------------------------------------------------------------------------------
 -- Scripts
@@ -202,8 +226,28 @@ end
 local bigBytecode = compileV6(BIG)
 local largeBytecode = compileV6(LARGE_SOURCE)
 
+local luauvmCompile
+if otherCompiler then
+	luauvmCompile = {
+		best(function()
+			otherCompiler(BIG)
+		end, 3),
+		best(function()
+			otherCompiler(LARGE_SOURCE)
+		end, 3),
+	}
+end
+
 for _, runner in runners do
 	local started = os.clock()
+	-- Compiling source to bytecode, with this runner's compiler.
+	runner.compileMs = best(function()
+		runner.compiler(BIG)
+	end, 5)
+	runner.largeCompileMs = best(function()
+		runner.compiler(LARGE_SOURCE)
+	end, 3)
+
 	local bytecode = if runner.compile then runner.compile(BIG) else bigBytecode
 	runner.loadMs = best(function()
 		runner.load(bytecode)
@@ -291,13 +335,28 @@ local function ms(value)
 end
 
 local rows = {}
-local function row(label, group, cell)
+local function row(label, group, cell, extra)
 	local cells = {}
 	for i, runner in runners do
 		cells[i] = cell(runner)
 	end
-	table.insert(rows, { label = label, group = group, cells = cells })
+	table.insert(rows, { label = label, group = group, cells = cells, fiuCompilers = extra })
 end
+
+-- Fiu's cell is the faster of its two compilers.
+local function compileRow(label, field, index)
+	local both
+	row(label, "Compiling", function(r)
+		if r.name == "Fiu" and luauvmCompile then
+			both = { vLuau = r[field], LuauVM = luauvmCompile[index] }
+			return math.min(r[field], luauvmCompile[index])
+		end
+		return r[field]
+	end)
+	rows[#rows].fiuCompilers = both
+end
+compileRow(("Compile a %s-line script to bytecode"):format(commas(BIG_LINES)), "compileMs", 1)
+compileRow(("Compile `Lumen.luau` (%s lines) to bytecode"):format(commas(LARGE_LINES)), "largeCompileMs", 2)
 
 row(("Load the bytecode of a %s-line script"):format(commas(BIG_LINES)), "Loading", function(r)
 	return r.loadMs
@@ -338,7 +397,12 @@ for _, r in rows do
 	table.insert(lines, "| " .. r.label .. " | " .. table.concat(cells, " | ") .. " |")
 end
 print("\n" .. table.concat(lines, "\n"))
-print(("\n_Times in milliseconds, best of 3 (5 for loading), interpreted. Every column but the last runs the same Luau bytecode (version 6, from LumenLuau)._"))
+print(("\n_Times in milliseconds, best of 3 (5 for loading), interpreted. Every column but the last runs the same Luau bytecode (version 6, from LumenLuau). Compiling uses each runner's own compiler: native Luau's, LumenLuau's, and for Fiu the faster of LuauVM's and vLuau's._"))
+for _, r in rows do
+	if r.fiuCompilers then
+		print(("%s, Fiu's compilers: LuauVM %s ms, vLuau %s ms"):format(r.label, ms(r.fiuCompilers.LuauVM), ms(r.fiuCompilers.vLuau)))
+	end
+end
 
 if JSON_PATH then
 	local names = {}

@@ -35,3 +35,6 @@ jobs:
 
       - name: Conformance tests
         run: lune run tests/conformance
+
+      - name: Malformed bytecode tests
+        run: lune run tests/malformed-bytecode

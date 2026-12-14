@@ -14,5 +14,6 @@
 
 - [ ] I only edited files in `src/` by hand, and ran `lune run tools/build`.
 - [ ] `lune run tests/conformance` passes for every build, with no "NOT isolated".
+- [ ] `lune run tests/malformed-bytecode` passes (if LumenVM changed).
 - [ ] New behaviour has a case in `tests/cases.luau`.
 - [ ] The README is updated if behaviour people can see changed.

@@ -29,6 +29,7 @@ Run everything from the repository root.
 | `src/Lumen.luau` | **Yes.** Lumen: lexer, parser, closure compiler, Lumen's bytecode. |
 | `src/LuauBytecode.luau` | **Yes.** The compiler from Lumen's syntax tree to Luau bytecode. Only LumenLuau includes it. |
 | `src/LumenVM.luau` | **Yes.** The Luau bytecode runner. LumenLuau includes it. |
+| `src/Sandbox.luau` | **Yes.** The `getfenv`, `setfenv`, `error` and `debug` stand-ins. The build puts it into both Lumen.luau and LumenVM.luau, so a fix here reaches every module. |
 | Anything in `dist/` | **No.** `lune run tools/build` makes it from `src/`. |
 | `tests/cases.luau` | Yes: add a case for every fix or feature. |
 | The benchmark table in `README.md` | **No.** `lune run tests/benchmark` rewrites it. |
@@ -63,7 +64,8 @@ documentation that mentions bytecode, `tools/build.luau` may need its
 5. **Run the tests** with `lune run tests/conformance`. Every build must
    pass every case, in the plain and the Roblox-like environment, and no
    build may report "NOT isolated", "threads NOT freed" or "nesting
-   DIFFERS".
+   DIFFERS". If you changed LumenVM, also run
+   `lune run tests/malformed-bytecode`.
 6. **For anything that could change speed**, compare before and after with
    `lune run tests/benchmark --no-readme` (run it a few times; timings
    vary by about 10% between runs). Include the numbers in the pull request.

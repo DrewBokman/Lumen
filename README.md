@@ -199,9 +199,13 @@ in a loop. Without line information (`-g0`), errors name line 0, as they
 do natively.
 
 Malformed or truncated bytecode returns nil and a message instead of raising
-an error. Bytecode that holds a compile error (version byte 0) returns that
-error, as `loadstring` does. Bytecode can do anything a script could: treat
-it like source code from the same sender.
+an error. Every instruction is checked when the bytecode loads, not when its
+function first runs: jumps must land on an instruction, closures must name a
+function and carry its captures, and upvalues must exist.
+`tests/malformed-bytecode.luau` feeds LumenVM truncated, changed and
+hand-made bytecode to keep it that way. Bytecode that holds a compile error
+(version byte 0) returns that error, as `loadstring` does. Bytecode can do
+anything a script could: treat it like source code from the same sender.
 
 LumenVM's limits, besides those of Lumen below that are about the stack:
 - `NATIVECALL` and the experimental class instructions are refused: Luau's
@@ -219,6 +223,8 @@ src/                 the files edited by hand; dist/ is made from them
   Lumen.luau           lexer, parser, closure compiler, Lumen bytecode
   LuauBytecode.luau    syntax tree to Luau bytecode (LumenLuau only)
   LumenVM.luau         the Luau bytecode runner
+  Sandbox.luau         getfenv, setfenv, error and debug stand-ins, shared
+                       by Lumen.luau and LumenVM.luau
 tools/build.luau     makes dist/ from src/ (lune run tools/build)
 tests/               see below
 aftman.toml          the Lune version the tools and tests use
@@ -228,6 +234,7 @@ aftman.toml          the Lune version the tools and tests use
 |---|---|
 | `tests/cases.luau` | The test snippets. |
 | `tests/conformance.luau` | Checks every module and LumenLuau's Luau bytecode against native Luau on those snippets. |
+| `tests/malformed-bytecode.luau` | Checks that LumenVM refuses truncated, changed and hand-made Luau bytecode when it loads, and never raises. |
 | `tests/benchmark.luau` | Times every module against native Luau and other loaders, and rewrites the table below. |
 | `tests/bytecode-benchmark.luau` | Times Luau bytecode runners alone: native Luau, LumenVM and Fiu. |
 | `tests/workloads.luau` | The workloads both benchmarks run. |
@@ -291,7 +298,7 @@ LumenLuau instead:
 | Large code: compile `Lumen.luau` (5,423 lines of modern Luau) | 13 | 47 | 87 | 47 | 27 | can't parse | 3,580 | 2,663 |
 | Large code: that `Lumen.luau` compiling the 1,050-line script | 17 | 181 | 238 | 181 | 178 | – | 737 | failed |
 | Large code: that `Lumen.luau` running fib(18) | 3.1 | 47 | 62 | 49 | 60 | – | 234 | failed |
-| Cost to `require` the module (time, memory allocated) | – | 16 ms, ~979 KB | 16 ms, ~645 KB | 12 ms, ~-162 KB | 7.1 ms, ~431 KB | 18 ms, ~826 KB | 320 ms, ~25 MB | 339 ms, ~23 MB |
+| Time to `require` the module | – | 16 | 16 | 12 | 7.1 | 18 | 320 | 339 |
 | Tests passed (out of 103) | – | 103 | 103 | 103 | 103 | 75 | 89 | 90 |
 | Deepest recursion | 19,994 | 9,991 | 9,991 | 9,991 | 9,991 | 6,662 | 6,663 | 19,993 |
 
@@ -372,9 +379,20 @@ metatable, as Roblox gives scripts; behaviour that needs Roblox itself
 (`task`, events, instances) is not covered, and
 `tests/studio-debug-check.luau` checks the `debug` functions there by hand.
 
+LumenVM is also given bytecode that is broken on purpose: every truncation
+of real bytecode, thousands of random byte changes, and hand-made bytecode
+with one problem each. It must refuse each one when it loads, with a
+message, and never raise an error:
+
+```sh
+lune run tests/malformed-bytecode
+```
+
 Only the files in `src/` are edited by hand. After changing them, run
 `lune run tools/build` to regenerate `dist/`: lines between `--#if FULL`
-and `--#end` are left out of LumenLite.
+and `--#end` are left out of LumenLite, and the line
+`--#include Sandbox.luau` in Lumen.luau and LumenVM.luau becomes
+`src/Sandbox.luau`.
 GitHub Actions runs the tests on every push and pull request, and fails if
 the generated files are out of date.
 
@@ -421,8 +439,10 @@ GitHub Actions: run it locally.
   nil and "stack overflow".
 - Native Luau also refuses a function that needs more than 255 registers,
   which very deeply nested calls, tables or interpolated strings can reach
-  (about 125 levels of `f(1, f(1, ...))`). Lumen has no registers and
-  accepts them.
+  (about 125 levels of `f(1, f(1, ...))`). Lumen and LumenLite have no
+  registers and accept them; LumenLuau compiles to Luau bytecode, so it
+  refuses them as native Luau does. A script that loads in Lumen can
+  therefore fail to compile in LumenLuau.
 - Types are read and thrown away, exactly as when Roblox runs a script: type
   checking only happens in the editor.
 

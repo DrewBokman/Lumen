@@ -147,7 +147,7 @@ end
 local BIG = table.concat(parts)
 local BIG_LINES = select(2, BIG:gsub("\n", ""))
 
-local LARGE_SOURCE = fs.readFile("src/Lumen.luau")
+local LARGE_SOURCE = fs.readFile("dist/lumen/Lumen.luau")
 local LARGE_LINES = select(2, LARGE_SOURCE:gsub("\n", "")) + 1
 local GUEST_PROGRAM = [[
 local function fib(n) if n < 2 then return n end return fib(n - 1) + fib(n - 2) end

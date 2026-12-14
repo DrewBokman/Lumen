@@ -133,6 +133,149 @@ end
 
 -- Reads a bytecode string into its list of protos and the main one.
 -- Damaged bytecode raises an error, which LumenVM.load reports.
+-- What verify checks about each opcode: nil for most; "D" for a jump in
+-- the D operand, counted from the next word; "E" for JUMPX's; "C" for
+-- LOADB's; "U" for an upvalue in B; "F" for a closure; "K" for a capture;
+-- false for opcodes LumenVM refuses.
+local CHECKS = {}
+for _, name in {
+	"JUMP", "JUMPBACK", "JUMPIF", "JUMPIFNOT", "JUMPIFEQ", "JUMPIFLE", "JUMPIFLT", "JUMPIFNOTEQ",
+	"JUMPIFNOTLE", "JUMPIFNOTLT", "FORNPREP", "FORNLOOP", "FORGLOOP", "FORGPREP_INEXT",
+	"FORGPREP_NEXT", "FORGPREP", "JUMPXEQKNIL", "JUMPXEQKB", "JUMPXEQKN", "JUMPXEQKS", "CMPPROTO",
+} do
+	CHECKS[OP[name]] = "D"
+end
+CHECKS[OP.JUMPX], CHECKS[OP.LOADB] = "E", "C"
+CHECKS[OP.GETUPVAL], CHECKS[OP.SETUPVAL] = "U", "U"
+CHECKS[OP.NEWCLOSURE], CHECKS[OP.DUPCLOSURE], CHECKS[OP.CAPTURE] = "F", "F", "K"
+CHECKS[OP.NATIVECALL], CHECKS[OP.NEWCLASSMEMBER] = false, false
+for op = #OP_NAMES, 255 do
+	CHECKS[op] = false
+end
+
+-- The function a NEWCLOSURE or DUPCLOSURE instruction makes, or nil.
+local function closureChild(p, op, insn, protoSet)
+	local d = rshift(insn, 16)
+	local child = if op == OP.NEWCLOSURE then p.protos[d + 1] else p.k[d + 1]
+	return if protoSet[child] then child else nil
+end
+
+--[[
+	Checks every instruction of `p` when the bytecode loads, so that bytecode
+	from anywhere (Luau's compiler, a file, a client) loads or is refused as a
+	whole, and never fails halfway through running. Bytecode can still do
+	anything a script can; this makes sure it cannot do more: every jump lands
+	on an instruction, every closure names a function with its captures after
+	it, and every upvalue exists.
+]]
+local function verify(p, protoSet, sites)
+	local code, n, nups, maxStack = p.code, #p.code, p.nups, p.maxStack
+	if n == 0 then
+		error("function has no instructions", 0)
+	end
+	local starts, captures = create(n, false), {}
+	local jumps, jumpCount = {}, 0 -- instruction index, target, ...
+	local last = 1
+	local i = 1
+	while i <= n do
+		starts[i] = true
+		last = i
+		local insn = code[i]
+		local op = band(insn, 255)
+		local check = CHECKS[op]
+		if check ~= nil then
+			local target = nil
+			if check == "D" then
+				local d = rshift(insn, 16)
+				target = i + 1 + (if d >= 0x8000 then d - 0x10000 else d)
+			elseif check == "F" then
+				local child = closureChild(p, op, insn, protoSet)
+				if child == nil then
+					error(format("closure at instruction %d refers to an unknown function", i - 1), 0)
+				end
+				for ui = 1, child.nups do
+					local capture = code[i + ui]
+					if capture == nil or band(capture, 255) ~= OP.CAPTURE then
+						error(format("closure at instruction %d is missing its captures", i - 1), 0)
+					end
+					local kind, index = band(rshift(capture, 8), 255), band(rshift(capture, 16), 255)
+					if kind > CAPTURE_UPVAL or (kind == CAPTURE_UPVAL and index >= nups) or (kind ~= CAPTURE_UPVAL and index >= maxStack) then
+						error(format("closure at instruction %d has a bad capture", i - 1), 0)
+					end
+					captures[i + ui] = true
+				end
+				if child.nups > 0 then
+					local count = #sites
+					sites[count + 1], sites[count + 2], sites[count + 3] = p, i, child
+				end
+			elseif check == "U" then
+				local index = band(rshift(insn, 16), 255)
+				if index >= nups then
+					error(format("instruction %d uses upvalue %d of %d", i - 1, index, nups), 0)
+				end
+			elseif check == "C" then
+				target = i + 1 + rshift(insn, 24)
+			elseif check == "E" then
+				local e = rshift(insn, 8)
+				target = i + 1 + (if e >= 0x800000 then e - 0x1000000 else e)
+			elseif check == "K" then
+				if not captures[i] then
+					error(format("capture at instruction %d belongs to no closure", i - 1), 0)
+				end
+			else
+				error(format("unsupported opcode %d", op), 0)
+			end
+			if target then
+				jumps[jumpCount + 1], jumps[jumpCount + 2] = i, target
+				jumpCount += 2
+			end
+		end
+		i += if HAS_AUX[op] then 2 else 1
+	end
+	if i ~= n + 1 then
+		error("last instruction is cut off", 0)
+	end
+	for j = 1, jumpCount, 2 do
+		if starts[jumps[j + 1]] ~= true then
+			error(format("jump at instruction %d goes outside its function", jumps[j] - 1), 0)
+		end
+	end
+	local lastOp = band(code[last], 255)
+	if lastOp ~= OP.RETURN and lastOp ~= OP.JUMP and lastOp ~= OP.JUMPBACK and lastOp ~= OP.JUMPX then
+		error("function does not end with a return or a jump", 0)
+	end
+end
+
+--[[
+	Which upvalues of each function are boxes ({ registers, index }, shared
+	with the function that made them) rather than plain values: those any
+	closure instruction captures by reference, or passes on from one of its
+	own boxes. Decided for the whole bytecode before anything runs, and the
+	closure instructions box plain values where the child expects a box. So
+	a function made by two closure instructions that capture differently
+	(which only hand-made bytecode does) still gets boxes where it reads
+	boxes. `sites` lists each closure instruction: its function, its index
+	and the function it makes.
+]]
+local function markBoxes(sites)
+	local changed = true
+	while changed do
+		changed = false
+		for j = 1, #sites, 3 do
+			local p, i, child = sites[j], sites[j + 1], sites[j + 2]
+			local code, upMutable, childMutable = p.code, p.upMutable, child.upMutable
+			for ui = 1, child.nups do
+				local capture = code[i + ui]
+				local kind = band(rshift(capture, 8), 255)
+				if not childMutable[ui] and (kind == CAPTURE_REF or (kind == CAPTURE_UPVAL and upMutable[band(rshift(capture, 16), 255) + 1])) then
+					childMutable[ui] = true
+					changed = true
+				end
+			end
+		end
+	end
+end
+
 local function readBytecode(data: string, chunk: string)
 	local buf = buffer.fromstring(data)
 	local size = buffer.len(buf)
@@ -155,6 +298,16 @@ local function readBytecode(data: string, chunk: string)
 			scale *= 128
 		end
 	end
+	-- A count of things still to read, each at least `width` bytes: more
+	-- than are left means the bytecode is cut off (and must not make a
+	-- huge table or loop for ever).
+	local function count(width: number?)
+		local v = varint()
+		if v * (width or 1) > size - pos then
+			error("truncated bytecode", 0)
+		end
+		return v
+	end
 
 	if size == 0 then
 		error("empty bytecode", 0)
@@ -176,8 +329,8 @@ local function readBytecode(data: string, chunk: string)
 	end
 
 	local strings = create(0)
-	for i = 1, varint() do
-		local length = varint()
+	for i = 1, count() do
+		local length = count()
 		strings[i] = readstring(buf, pos, length)
 		pos += length
 	end
@@ -201,8 +354,8 @@ local function readBytecode(data: string, chunk: string)
 		end
 	end
 
-	local protos = {}
-	local protoCount = varint()
+	local protos, protoSet = {}, {}
+	local protoCount = count()
 	for id = 1, protoCount do
 		local protoSize = if version >= 12 then varint() else 0
 		local protoStart = pos
@@ -212,16 +365,16 @@ local function readBytecode(data: string, chunk: string)
 			numParams = u8(),
 			nups = u8(),
 			isVararg = u8() ~= 0,
-			upMutable = {}, -- upvalue index -> true when it is a box (see translate)
+			upMutable = {}, -- upvalue index -> true when it is a box (see markBoxes)
 		}
 		if version >= 4 then
 			u8() -- flags
 			if typesVersion >= 1 then
-				pos += varint() -- type information
+				pos += count() -- type information
 			end
 		end
 
-		local codeSize = varint()
+		local codeSize = count(4)
 		local code = create(codeSize)
 		for i = 1, codeSize do
 			code[i] = readu32(buf, pos)
@@ -229,7 +382,7 @@ local function readBytecode(data: string, chunk: string)
 		end
 		p.code = code
 
-		local kCount = varint()
+		local kCount = count()
 		local k = create(kCount)
 		p.k = k
 		for i = 1, kCount do
@@ -245,10 +398,10 @@ local function readBytecode(data: string, chunk: string)
 			elseif tag == 4 then -- import: resolved by GETIMPORT at run time
 				pos += 4
 			elseif tag == 5 or tag == 8 then -- table template (8: with constant values)
-				local count = varint()
-				local template = sizedTable(0, count)
+				local keyCount = count()
+				local template = sizedTable(0, keyCount)
 				local pending = {}
-				for _ = 1, count do
+				for _ = 1, keyCount do
 					local key = k[varint() + 1]
 					local value = 0
 					if tag == 8 then
@@ -291,7 +444,7 @@ local function readBytecode(data: string, chunk: string)
 			end
 		end
 
-		local childCount = varint()
+		local childCount = count()
 		local children = create(childCount)
 		for i = 1, childCount do
 			local child = protos[varint() + 1]
@@ -332,24 +485,25 @@ local function readBytecode(data: string, chunk: string)
 			pos = protoStart + protoSize -- skip debug info, feedback and cost
 		else
 			if u8() ~= 0 then -- debug information: local and upvalue names
-				for _ = 1, varint() do
+				for _ = 1, count() do
 					str()
 					varint()
 					varint()
 					u8()
 				end
-				for _ = 1, varint() do
+				for _ = 1, count() do
 					str()
 				end
 			end
 			if version >= 11 then
-				for _ = 1, varint() do
+				for _ = 1, count() do
 					u8()
 					varint()
 				end
 			end
 		end
 		protos[id] = p
+		protoSet[p] = true
 	end
 
 	local main = protos[varint() + 1]
@@ -360,18 +514,14 @@ local function readBytecode(data: string, chunk: string)
 		error("truncated bytecode", 0)
 	end
 
-	-- Check every instruction now, so that a function fails to load rather
-	-- than fail when it first runs.
-	for _, p in protos do
-		local code, i, n = p.code, 1, #p.code
-		while i <= n do
-			local op = band(code[i], 255)
-			if OP_NAMES[op + 1] == nil or op == OP.NATIVECALL or op == OP.NEWCLASSMEMBER then
-				error(format("unsupported opcode %d", op), 0)
-			end
-			i += if HAS_AUX[op] then 2 else 1
-		end
+	if main.nups ~= 0 then
+		error("main function has upvalues", 0)
 	end
+	local sites = {}
+	for _, p in protos do
+		verify(p, protoSet, sites)
+	end
+	markBoxes(sites)
 	return main
 end
 
@@ -635,18 +785,15 @@ local function findFrame(level)
 	end
 end
 
--- What a script function says about itself (name, defined line, parameter
--- count, vararg, chunk name), asked once per function.
-local SCRIPT_INFO = setmetatable({}, { __mode = "k" })
-
-local function scriptInfo(fn)
-	local known = SCRIPT_INFO[fn]
-	if known == nil then
-		known = { fn(INFO_SENTINEL) }
-		SCRIPT_INFO[fn] = known
-	end
-	return known[1], known[2], known[3], known[4], known[5]
+-- The function at stack level `level` (1 = the caller of the stand-in that
+-- calls this) and whether it is a script function, or nil past the end of
+-- the stack.
+local function frameAtLevel(level)
+	local fn, source = findFrame(level) -- this function and the stand-in are not counted: neither is a script or host frame
+	return fn, fn ~= nil and source == nil
 end
+
+--#include Sandbox.luau
 
 -- Called by the error handler, locateError: when nothing on this thread
 -- will catch the error, the thread dies with it. Native Luau keeps a dead
@@ -692,446 +839,6 @@ noteFatalError = function()
 	DEAD_FRAMES[coroutine.running()] = frames
 end
 
--- The frames of `thread`, another coroutine, as collectFrames lists them.
--- For a thread an error ended, the third result holds the frames' functions,
--- which may have been collected since.
-local function threadFrames(thread, limit)
-	local dead = DEAD_FRAMES[thread]
-	if dead and coroutine.status(thread) == "dead" then
-		return dead, #dead, dead.fns
-	end
-	return collectFrames(limit, thread)
-end
-
--- "source:line" of a frame, or nil for a built-in function. `source` is nil
--- for a script function.
-local function positionOf(fn, source, line)
-	if source == nil then
-		local _, _, _, _, chunkName = scriptInfo(fn)
-		return if line > 0 then chunkName .. ":" .. line else chunkName
-	elseif source == "[C]" then
-		return nil
-	end
-	return source .. ":" .. line
-end
-
--- "source:line" of a frame from collectFrames, or nil for a built-in
--- function, and the frame's name.
-local function framePosition(frame)
-	if frame.host then
-		return positionOf(nil, frame.source, frame.line), frame.name
-	end
-	local name, chunkName = frame.name, frame.chunkName
-	if chunkName == nil then
-		name, _, _, _, chunkName = scriptInfo(frame.fn)
-	end
-	local line = frame.line
-	return if line > 0 then chunkName .. ":" .. line else chunkName, name
-end
-
-local function wholeLevel(level)
-	level = tonumber(level)
-	if level == nil or level ~= level then
-		return nil
-	end
-	return level - level % 1
-end
-
---[[
-	getfenv, setfenv and error look at stack levels, and would see this
-	module's closures. Scripts get stand-ins that count a script function
-	call as one level, as native Luau does, and that never reach host
-	environments unless the script's environment holds the real ones.
-]]
-
--- The function at stack level `level` (1 = the caller of the stand-in that
--- calls this) and whether it is a script function, or nil past the end of
--- the stack.
-local function frameAtLevel(level)
-	local fn, source = findFrame(level) -- this function and the stand-in are not counted: neither is a script or host frame
-	return fn, fn ~= nil and source == nil
-end
-
-local function levelOf(target, name)
-	local level = if target == nil then 1 else tonumber(target)
-	if level == nil or level < 0 or level ~= level then
-		error(format("invalid argument #1 to '%s' (invalid level)", name), 3)
-	end
-	return level - level % 1
-end
-
-local STANDIN_BUILTINS = setmetatable({}, { __mode = "k" }) -- stand-in -> the built-in it replaces
-
-local function getfenvStandIn(native)
-	return function(target)
-		if type(target) == "function" then
-			if isScriptFunction(target) then
-				return target(ENV_SENTINEL)
-			end
-			target = STANDIN_BUILTINS[target] or target
-			if native and info(target, "s") ~= MODULE_SOURCE then
-				return native(target)
-			end
-			error("getfenv: cannot get the environment of a function outside the script", 2)
-		end
-		local level = levelOf(target, "getfenv")
-		if level == 0 then
-			if native then
-				return native(0)
-			end
-			level = 1
-		end
-		local fn, isScript = frameAtLevel(level)
-		if fn == nil then
-			error("invalid argument #1 to 'getfenv' (invalid level)", 2)
-		elseif isScript then
-			return fn(ENV_SENTINEL)
-		elseif native then
-			return native(fn)
-		end
-		error("getfenv: cannot get the environment of a function outside the script", 2)
-	end
-end
-
-local function setfenvStandIn(native)
-	return function(target, env)
-		if type(env) ~= "table" then
-			error("invalid argument #2 to 'setfenv' (table expected, got " .. typeof(env) .. ")", 2)
-		end
-		if type(target) == "function" then
-			if isScriptFunction(target) then
-				target(ENV_SENTINEL, env)
-				return target
-			end
-			local host = STANDIN_BUILTINS[target] or target
-			if native and info(host, "s") ~= MODULE_SOURCE then
-				native(host, env)
-				return target
-			end
-			error("setfenv: cannot change the environment of a function outside the script", 2)
-		end
-		local level = levelOf(target, "setfenv")
-		if level == 0 then
-			if native then
-				return native(0, env)
-			end
-			error("setfenv: level 0 (the thread's environment) is outside the script", 2)
-		end
-		local fn, isScript = frameAtLevel(level)
-		if fn == nil then
-			error("invalid argument #1 to 'setfenv' (invalid level)", 2)
-		elseif isScript then
-			fn(ENV_SENTINEL, env)
-			return fn
-		elseif native then
-			return native(fn, env)
-		end
-		error("setfenv: cannot change the environment of a function outside the script", 2)
-	end
-end
-
-local function errorStandIn(native)
-	return function(message, level)
-		level = if level == nil then 1 else wholeLevel(level)
-		local kind = type(message)
-		if level and level > 0 and (kind == "string" or kind == "number") then
-			local fn, source, line = findFrame(level)
-			local position = fn and positionOf(fn, source, line)
-			if position then
-				message = position .. ": " .. message
-			end
-			-- The script line that raised the error, for tracebacks taken
-			-- while it unwinds.
-			if level ~= 1 then
-				fn, source, line = findFrame(1)
-			end
-			if fn and source == nil then
-				lastErrorLine = line
-			end
-		end
-		native(message, 0)
-	end
-end
-
-local STANDIN_NAMES = setmetatable({}, { __mode = "k" }) -- stand-in -> name of the built-in it replaces
-
-local function tracebackStandIn(native)
-	return function(message, level, ...)
-		-- debug.traceback(thread, message, level) describes that thread. The
-		-- current one is the same as leaving it out; another one counts from
-		-- its innermost frame, level 0, as native Luau does.
-		local thread, arg = nil, 1
-		if type(message) == "thread" then
-			if message ~= coroutine.running() then
-				thread = message
-			end
-			message, level, arg = level, ..., 2
-		end
-		if type(message) == "number" then
-			message = tostring(message)
-		elseif message ~= nil and type(message) ~= "string" then
-			error(format("invalid argument #%d to 'traceback' (string expected, got %s)", arg, typeof(message)), 2)
-		end
-		level = if level == nil then (if thread then 0 else 1) else wholeLevel(level)
-		if level == nil or level < 0 then
-			error(format("invalid argument #%d to 'traceback' (number expected)", arg + 1), 2)
-		end
-		local frames, count
-		if thread then
-			frames, count = threadFrames(thread, math.huge)
-			level += 1 -- frames[1] is the thread's level 0
-		else
-			frames, count = collectFrames(math.huge)
-		end
-		local lines, n = {}, 0
-		if message then
-			n = 1
-			lines[1] = message
-		end
-		for i = math.max(level, 1), count do
-			local frame = frames[i]
-			local position, name = framePosition(frame)
-			if position then
-				n += 1
-				lines[n] = if name ~= "" and name ~= nil then position .. " function " .. name else position
-			end
-		end
-		lines[n + 1] = ""
-		return table.concat(lines, "\n")
-	end
-end
-
-local function infoStandIn(native)
-	local self
-	local function pick(option, source, line, name, fn)
-		if option == "s" then
-			return source
-		elseif option == "l" then
-			return line
-		elseif option == "n" then
-			return name
-		elseif option == "f" then
-			return fn
-		end
-		error("invalid argument #2 to 'info' (invalid option)", 4)
-	end
-
-	local function describe(options, source, line, name, arity, isVararg, fn)
-		-- One to three options other than "a", without building a table.
-		local count = #options
-		if count <= 3 and not find(options, "a", 1, true) then
-			local o1, o2, o3 = string.byte(options, 1, 3)
-			if o1 == o2 or o1 == o3 or (o2 ~= nil and o2 == o3) then
-				error("invalid argument #2 to 'info' (duplicate option)", 3)
-			elseif count == 1 then
-				return pick(options, source, line, name, fn)
-			elseif count == 2 then
-				return pick(string.char(o1), source, line, name, fn), pick(string.char(o2), source, line, name, fn)
-			elseif count == 3 then
-				return pick(string.char(o1), source, line, name, fn), pick(string.char(o2), source, line, name, fn), pick(string.char(o3), source, line, name, fn)
-			end
-		end
-		local results, n = {}, 0
-		for i = 1, #options do
-			local option = sub(options, i, i)
-			if find(options, option, i + 1, true) then
-				error("invalid argument #2 to 'info' (duplicate option)", 3)
-			end
-			n += 1
-			if option == "s" then
-				results[n] = source
-			elseif option == "l" then
-				results[n] = line
-			elseif option == "n" then
-				results[n] = name
-			elseif option == "f" then
-				results[n] = fn
-			elseif option == "a" then
-				results[n] = arity
-				n += 1
-				results[n] = isVararg
-			else
-				error("invalid argument #2 to 'info' (invalid option)", 3)
-			end
-		end
-		return unpack(results, 1, n)
-	end
-
-	self = function(target, options, ...)
-		-- debug.info(thread, level, options): a level of that thread. The
-		-- running thread is the same as leaving it out; another one counts
-		-- from its innermost frame, level 0, as native Luau does.
-		local thread = nil
-		if type(target) == "thread" then
-			if target ~= coroutine.running() then
-				thread = target
-			end
-			target, options = options, ...
-			if type(target) ~= "number" then
-				error("invalid argument #2 to 'info' (function or level expected)", 2)
-			elseif type(options) ~= "string" then
-				error("missing argument #3 to 'info' (string expected)", 2)
-			elseif target < 0 then
-				error("invalid argument #2 to 'info' (level can't be negative)", 2)
-			end
-		elseif type(options) ~= "string" then
-			if type(target) ~= "function" and type(target) ~= "number" then
-				error("invalid argument #1 to 'info' (function or level expected)", 2)
-			end
-			error("missing argument #2 to 'info' (string expected)", 2)
-		end
-		if type(target) == "function" then
-			if isScriptFunction(target) then
-				local name, line, arity, isVararg, source = scriptInfo(target)
-				return describe(options, source, line, name, arity, isVararg, target)
-			end
-			local standInFor = STANDIN_NAMES[target]
-			if standInFor then
-				return describe(options, "[C]", -1, standInFor, 0, true, target)
-			end
-			return native(target, options)
-		elseif type(target) ~= "number" then
-			error("invalid argument #1 to 'info' (function or level expected)", 2)
-		elseif target < 0 then
-			error("invalid argument #1 to 'info' (level can't be negative)", 2)
-		end
-		local level = wholeLevel(target)
-		local fn, source, line, index
-		if level == nil then
-			return
-		elseif thread then
-			local frames, _, fns = threadFrames(thread, level + 1)
-			local frame = frames[level + 1]
-			if frame == nil then
-				return
-			end
-			fn = frame.fn or (fns and fns[level + 1])
-			local name, arity, isVararg = frame.name, frame.arity, frame.isVararg
-			if frame.host then
-				if arity == nil and fn and find(options, "a", 1, true) then
-					arity, isVararg = info(fn, "a")
-				end
-				return describe(options, frame.source, frame.line, name, arity, isVararg, fn)
-			end
-			local chunkName = frame.chunkName
-			if chunkName == nil then
-				name, _, arity, isVararg, chunkName = scriptInfo(fn)
-			end
-			return describe(options, chunkName, frame.line, name, arity, isVararg, fn)
-		elseif level == 0 then
-			return describe(options, "[C]", -1, "info", 0, true, self)
-		else
-			fn, source, line, index = findFrame(level)
-		end
-		if fn == nil then
-			return
-		elseif options == "l" then
-			return line
-		elseif options == "f" then
-			return fn
-		elseif source then
-			-- Only what was asked for: the name and arity cost a call each.
-			local name = if find(options, "n", 1, true) then info(index, "n") else nil
-			local arity, isVararg
-			if find(options, "a", 1, true) then
-				arity, isVararg = info(fn, "a")
-			end
-			return describe(options, source, line, name, arity, isVararg, fn)
-		end
-		local name, _, arity, isVararg, chunkName = scriptInfo(fn)
-		return describe(options, chunkName, line, name, arity, isVararg, fn)
-	end
-	return self
-end
-
-local STANDIN_MAKERS = {
-	getfenv = getfenvStandIn,
-	setfenv = setfenvStandIn,
-	error = errorStandIn,
-	traceback = tracebackStandIn,
-	info = infoStandIn,
-}
-local standIns = setmetatable({}, { __mode = "k" }) -- built-in -> its stand-in
-
-local function isBuiltin(value, name)
-	return type(value) == "function" and info(value, "s") == "[C]" and info(value, "n") == name
-end
-
-local function standInFor(name, builtin)
-	local standIn = standIns[builtin]
-	if standIn == nil then
-		standIn = STANDIN_MAKERS[name](builtin)
-		standIns[builtin] = standIn
-		STANDIN_NAMES[standIn] = name
-		STANDIN_BUILTINS[standIn] = builtin
-	end
-	return standIn
-end
-
--- What a script gets when it reads the global `name` (getfenv, setfenv,
--- error or debug) and the environment holds `value`: a stand-in for the
--- built-in, or `value` itself if it is anything else.
-local ADAPTED = setmetatable({}, { __mode = "k" }) -- value -> what scripts get, for values that are not built-ins
-
-local function adapt(name, value)
-	local known = standIns[value] or ADAPTED[value]
-	if known ~= nil then
-		return known
-	end
-	local kind = type(value)
-	if kind ~= "function" and kind ~= "table" then
-		return value
-	end
-	local result = value
-	if name == "debug" then
-		if kind == "table" then
-			local traceback, getInfo = rawget(value, "traceback"), rawget(value, "info")
-			local swapTraceback, swapInfo = isBuiltin(traceback, "traceback"), isBuiltin(getInfo, "info")
-			if swapTraceback or swapInfo then
-				local copy = {}
-				for key, field in value do
-					copy[key] = field
-				end
-				if swapTraceback then
-					copy.traceback = standInFor("traceback", traceback)
-				end
-				if swapInfo then
-					copy.info = standInFor("info", getInfo)
-				end
-				-- Every script reading this `debug` gets this copy: frozen, so one
-				-- script cannot change it for the others.
-				table.freeze(copy)
-				standIns[value] = copy
-				result = copy
-			end
-		end
-	elseif isBuiltin(value, name) then
-		result = standInFor(name, value)
-	end
-	if result == value then
-		ADAPTED[value] = value
-	end
-	return result
-end
-
--- Environments that hold the built-ins themselves (read as `_G.getfenv`,
--- or by walking the table) get the stand-ins in their place.
-local function adoptEnvironment(env)
-	if type(env) ~= "table" or table.isfrozen(env) then
-		return env
-	end
-	for _, name in { "getfenv", "setfenv", "error", "debug" } do
-		local value = rawget(env, name)
-		if value ~= nil then
-			local standIn = adapt(name, value)
-			if standIn ~= value then
-				rawset(env, name, standIn)
-			end
-		end
-	end
-	return env
-end
-
 --------------------------------------------------------------------------------
 -- 3. Instructions -> closures
 --------------------------------------------------------------------------------
@@ -1161,8 +868,6 @@ end
 local function auxSlot()
 	error("LumenVM: jumped into the middle of an instruction", 0)
 end
-
-local FENV_NAMES = { getfenv = true, setfenv = true, error = true, debug = true }
 
 -- A call instruction: the function at s[fa], `nargs` arguments after it (-1:
 -- up to top) and `nres` results (-1: all of them, then top). `nxt` is where
@@ -1907,31 +1612,6 @@ translate = function(p)
 	local numericLoops = {} -- FORNLOOP index -> { limit, step, index registers, loop start, exit }
 	local calls = {} -- CALL (or NAMECALL + CALL) index -> { function register, argument count, result count, next, object register, method }
 
-	-- Which upvalues of each child function must be boxes: those captured
-	-- by reference, or passed on from one of our own boxes.
-	do
-		local i = 1
-		while i <= n do
-			local insn = code[i]
-			local op = band(insn, 255)
-			if op == OP.NEWCLOSURE or op == OP.DUPCLOSURE then
-				local d = rshift(insn, 16)
-				local child = if op == OP.NEWCLOSURE then p.protos[d + 1] else k[d + 1]
-				if type(child) ~= "table" or child.code == nil then
-					error("closure instruction refers to an unknown function", 0)
-				end
-				for ui = 1, child.nups do
-					local capture = code[i + ui]
-					local kind, index = band(rshift(capture, 8), 255), band(rshift(capture, 16), 255)
-					if kind == CAPTURE_REF or (kind == CAPTURE_UPVAL and upMutable[index + 1]) then
-						child.upMutable[ui] = true
-					end
-				end
-			end
-			i += if HAS_AUX[op] then 2 else 1
-		end
-	end
-
 	-- Instructions that do nothing but lead somewhere else: markers for
 	-- fast paths (the plain instructions after them do the same), and jumps.
 	do
@@ -2366,8 +2046,9 @@ translate = function(p)
 		elseif op == OP.LENGTH then
 			fn = function(s) s[ra] = #s[rb] return nxt end
 		elseif op == OP.NEWTABLE then
-			-- B is 0 or log2(hash size) + 1, AUX the array size.
-			if aux > 0 or b > 0 then
+			-- B is 0 or log2(hash size) + 1, AUX the array size. Sizes no
+			-- compiler would ask for are not made in advance.
+			if (aux > 0 or b > 0) and aux <= 65536 and b <= 17 then
 				local template = sizedTable(aux, if b > 0 then 2 ^ (b - 1) else 0)
 				fn = function(s) s[ra] = clone(template) return nxt end
 			else
@@ -2618,7 +2299,13 @@ function LumenVM.load(bytecode: string, env: { [any]: any }?, chunkName: string?
 		return nil, "bytecode must be a string, got " .. typeof(bytecode)
 	end
 	local chunk = chunkId(chunkName or "LumenVM")
-	local ok, main, compileError = pcall(readBytecode, bytecode, chunk)
+	local ok, main, compileError = pcall(function()
+		local main, compileError = readBytecode(bytecode, chunk)
+		if main and not main.ops then
+			translate(main) -- now, so that a problem in it is a load error
+		end
+		return main, compileError
+	end)
 	if not ok then
 		local message = tostring(main)
 		if find(message, "out of bounds", 1, true) then

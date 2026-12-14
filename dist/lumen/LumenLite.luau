@@ -1421,7 +1421,7 @@ end
 -- Finds the function `level` levels above the caller of a stand-in, counting
 -- each script function call once and every other frame once. Returns the
 -- function and whether it is a script function, or nil past the stack's end.
-local function functionAtLevel(level)
+local function frameAtLevel(level)
 	local count = 0
 	-- After a `run` frame (a script function entered from outside the
 	-- script, whose body runs under xpcall), the frames up to and including
@@ -1462,98 +1462,6 @@ local function functionAtLevel(level)
 	end
 end
 
-local function levelOf(target, name)
-	local level = if target == nil then 1 else tonumber(target)
-	if level == nil or level < 0 or level ~= level then
-		error(format("invalid argument #1 to '%s' (invalid level)", name), 3)
-	end
-	return level - level % 1 -- 1.5 means 1, as in Luau
-end
-
-local standIns = setmetatable({}, { __mode = "k" })
-local STANDIN_BUILTINS = setmetatable({}, { __mode = "k" }) -- stand-in -> the built-in it replaces
-
--- The function the real getfenv/setfenv may be given in place of `fn`, or
--- nil. This module's own functions never go to them: getfenv marks the
--- environment it returns as unsafe, which would turn off Luau's fast
--- built-ins for the whole module, and setfenv could replace it. A stand-in
--- answers as the built-in it replaces.
-local function hostFunction(fn)
-	if type(frameKind(fn)) == "number" then
-		return STANDIN_BUILTINS[fn]
-	end
-	return fn
-end
-local NO_NATIVE = {}
-
-local function getfenvStandIn(native)
-	return function(target)
-		if type(target) == "function" then
-			if isScriptFunction(target) then
-				return target(ENV_SENTINEL)
-			end
-			target = hostFunction(target)
-			if target and native then
-				return native(target)
-			end
-			error("getfenv: cannot get the environment of a function outside the script", 2)
-		end
-		local level = levelOf(target, "getfenv")
-		if level == 0 then
-			if native then
-				return native(0)
-			end
-			level = 1
-		end
-		local fn, isScript = functionAtLevel(level)
-		if fn == nil then
-			error("invalid argument #1 to 'getfenv' (invalid level)", 2)
-		elseif isScript then
-			return fn(ENV_SENTINEL)
-		elseif native then
-			return native(fn)
-		end
-		error("getfenv: cannot get the environment of a function outside the script", 2)
-	end
-end
-
-local function setfenvStandIn(native)
-	return function(target, env)
-		if type(env) ~= "table" then
-			error("invalid argument #2 to 'setfenv' (table expected, got " .. typeof(env) .. ")", 2)
-		end
-		if type(target) == "function" then
-			if isScriptFunction(target) then
-				target(ENV_SENTINEL, env)
-				return target
-			end
-			local host = hostFunction(target)
-			if host and native then
-				native(host, env)
-				return target
-			end
-			error("setfenv: cannot change the environment of a function outside the script", 2)
-		end
-		local level = levelOf(target, "setfenv")
-		if level == 0 then
-			if native then
-				return native(0, env)
-			end
-			error("setfenv: level 0 (the thread's environment) is outside the script", 2)
-		end
-		local fn, isScript = functionAtLevel(level)
-		if fn == nil then
-			error("invalid argument #1 to 'setfenv' (invalid level)", 2)
-		elseif isScript then
-			fn(ENV_SENTINEL, env)
-			return fn
-		elseif native then
-			return native(fn, env)
-		end
-		error("setfenv: cannot change the environment of a function outside the script", 2)
-	end
-end
-
 --[[
 	error, debug.traceback, debug.info
 	----------------------------------
@@ -1562,7 +1470,6 @@ end
 	with the host's frames below them, as native Luau would show.
 ]]
 local INFO_SENTINEL = {}
-local STANDIN_NAMES = setmetatable({}, { __mode = "k" }) -- stand-in -> name of the built-in it replaces
 
 -- Lists the frames above the stand-in that called this, innermost first, up
 -- to `limit` of them, or from stack level `start` if given, or the frames of
@@ -1654,6 +1561,7 @@ local function findFrame(level)
 	end
 end
 
+
 -- What a script function says about itself (name, defined line, parameter
 -- count, vararg, chunk name), asked once per function.
 local SCRIPT_INFO = setmetatable({}, { __mode = "k" })
@@ -1665,55 +1573,6 @@ local function scriptInfo(fn)
 		SCRIPT_INFO[fn] = known
 	end
 	return known[1], known[2], known[3], known[4], known[5]
-end
-
-local function scriptNameAndSource(fn)
-	local name, _, _, _, source = scriptInfo(fn)
-	return name, source
-end
-
--- Called by the error handler, locateError: when nothing on this thread
--- will catch the error, the thread dies with it. Native Luau keeps a dead
--- thread's frames where the error happened, for debug.traceback(thread) and
--- debug.info(thread, ...), but here they unwind to the outermost script call
--- first, so they are listed now. A caught error costs a walk up to the
--- pcall that catches it.
-noteFatalError = function()
-	-- 1 is this function, 2 locateError and 3 the function that raised the error.
-	if info(3, "f") == error and info(4, "f") == finishProtected then
-		return -- the error raised again on its way out: listed when first raised
-	end
-	local i, protecting = 4, false
-	while true do
-		local fn = info(i, "f")
-		if fn == nil then
-			break
-		elseif protecting then
-			if fn ~= protect then
-				return -- a pcall or xpcall of the script's or the host's catches it
-			end
-			protecting = false
-		end
-		if fn == pcall or fn == xpcall then
-			protecting = true -- unless it is this module's own, called by protect
-		end
-		i += 1
-	end
-	local frames, count = collectFrames(math.huge, nil, 3)
-	local fns = setmetatable({}, { __mode = "v" })
-	for k = 1, count do
-		local frame = frames[k]
-		local fn = frame.fn
-		fns[k], frame.fn = fn, nil
-		if frame.host then
-			frame.arity, frame.isVararg = info(fn, "a")
-		else
-			local name, _, arity, isVararg, chunkName = scriptInfo(fn)
-			frame.name, frame.arity, frame.isVararg, frame.chunkName = name, arity, isVararg, chunkName
-		end
-	end
-	frames.fns = fns
-	DEAD_FRAMES[coroutine.running()] = frames
 end
 
 -- The frames of `thread`, another coroutine, as collectFrames lists them.
@@ -1731,7 +1590,7 @@ end
 -- for a script function.
 local function positionOf(fn, source, line)
 	if source == nil then
-		local _, chunkName = scriptNameAndSource(fn)
+		local _, _, _, _, chunkName = scriptInfo(fn)
 		return if line > 0 then chunkName .. ":" .. line else chunkName
 	elseif source == "[C]" then
 		return nil
@@ -1747,7 +1606,7 @@ local function framePosition(frame)
 	end
 	local name, chunkName = frame.name, frame.chunkName
 	if chunkName == nil then
-		name, chunkName = scriptNameAndSource(frame.fn)
+		name, _, _, _, chunkName = scriptInfo(frame.fn)
 	end
 	local line = frame.line
 	return if line > 0 then chunkName .. ":" .. line else chunkName, name
@@ -1758,7 +1617,104 @@ local function wholeLevel(level)
 	if level == nil or level ~= level then
 		return nil
 	end
+	return level - level % 1 -- 1.5 means 1, as in Luau
+end
+
+--[[
+	getfenv, setfenv and error look at stack levels, and would see this
+	module's closures. Scripts get stand-ins that count a script function
+	call as one level, as native Luau does, and that never reach host
+	environments unless the script's environment holds the real ones.
+]]
+
+local function levelOf(target, name)
+	local level = if target == nil then 1 else tonumber(target)
+	if level == nil or level < 0 or level ~= level then
+		error(format("invalid argument #1 to '%s' (invalid level)", name), 3)
+	end
 	return level - level % 1
+end
+
+local STANDIN_BUILTINS = setmetatable({}, { __mode = "k" }) -- stand-in -> the built-in it replaces
+
+-- The function the real getfenv/setfenv may be given in place of `fn`, or
+-- nil. This module's own functions never go to them: getfenv marks the
+-- environment it returns as unsafe, which would turn off Luau's fast
+-- built-ins for the whole module, and setfenv could replace it. A stand-in
+-- answers as the built-in it replaces.
+local function hostFunction(fn)
+	if type(frameKind(fn)) == "number" then
+		return STANDIN_BUILTINS[fn]
+	end
+	return fn
+end
+
+local function getfenvStandIn(native)
+	return function(target)
+		if type(target) == "function" then
+			if isScriptFunction(target) then
+				return target(ENV_SENTINEL)
+			end
+			target = hostFunction(target)
+			if target and native then
+				return native(target)
+			end
+			error("getfenv: cannot get the environment of a function outside the script", 2)
+		end
+		local level = levelOf(target, "getfenv")
+		if level == 0 then
+			if native then
+				return native(0)
+			end
+			level = 1
+		end
+		local fn, isScript = frameAtLevel(level)
+		if fn == nil then
+			error("invalid argument #1 to 'getfenv' (invalid level)", 2)
+		elseif isScript then
+			return fn(ENV_SENTINEL)
+		elseif native then
+			return native(fn)
+		end
+		error("getfenv: cannot get the environment of a function outside the script", 2)
+	end
+end
+
+local function setfenvStandIn(native)
+	return function(target, env)
+		if type(env) ~= "table" then
+			error("invalid argument #2 to 'setfenv' (table expected, got " .. typeof(env) .. ")", 2)
+		end
+		if type(target) == "function" then
+			if isScriptFunction(target) then
+				target(ENV_SENTINEL, env)
+				return target
+			end
+			local host = hostFunction(target)
+			if host and native then
+				native(host, env)
+				return target
+			end
+			error("setfenv: cannot change the environment of a function outside the script", 2)
+		end
+		local level = levelOf(target, "setfenv")
+		if level == 0 then
+			if native then
+				return native(0, env)
+			end
+			error("setfenv: level 0 (the thread's environment) is outside the script", 2)
+		end
+		local fn, isScript = frameAtLevel(level)
+		if fn == nil then
+			error("invalid argument #1 to 'setfenv' (invalid level)", 2)
+		elseif isScript then
+			fn(ENV_SENTINEL, env)
+			return fn
+		elseif native then
+			return native(fn, env)
+		end
+		error("setfenv: cannot change the environment of a function outside the script", 2)
+	end
 end
 
 local function errorStandIn(native)
@@ -1783,6 +1739,8 @@ local function errorStandIn(native)
 		native(message, 0)
 	end
 end
+
+local STANDIN_NAMES = setmetatable({}, { __mode = "k" }) -- stand-in -> name of the built-in it replaces
 
 local function tracebackStandIn(native)
 	return function(message, level, ...)
@@ -1822,11 +1780,11 @@ local function tracebackStandIn(native)
 			local position, name = framePosition(frame)
 			if position then
 				n += 1
-				lines[n] = if name ~= "" then position .. " function " .. name else position
+				lines[n] = if name ~= "" and name ~= nil then position .. " function " .. name else position
 			end
 		end
 		lines[n + 1] = ""
-		return concat(lines, "\n")
+		return table.concat(lines, "\n")
 	end
 end
 
@@ -1849,15 +1807,15 @@ local function infoStandIn(native)
 		-- One to three options other than "a", without building a table.
 		local count = #options
 		if count <= 3 and not find(options, "a", 1, true) then
-			local o1, o2, o3 = byte(options, 1, 3)
+			local o1, o2, o3 = string.byte(options, 1, 3)
 			if o1 == o2 or o1 == o3 or (o2 ~= nil and o2 == o3) then
 				error("invalid argument #2 to 'info' (duplicate option)", 3)
 			elseif count == 1 then
 				return pick(options, source, line, name, fn)
 			elseif count == 2 then
-				return pick(char(o1), source, line, name, fn), pick(char(o2), source, line, name, fn)
+				return pick(string.char(o1), source, line, name, fn), pick(string.char(o2), source, line, name, fn)
 			elseif count == 3 then
-				return pick(char(o1), source, line, name, fn), pick(char(o2), source, line, name, fn), pick(char(o3), source, line, name, fn)
+				return pick(string.char(o1), source, line, name, fn), pick(string.char(o2), source, line, name, fn), pick(string.char(o3), source, line, name, fn)
 			end
 		end
 		local results, n = {}, 0
@@ -1973,10 +1931,6 @@ local function infoStandIn(native)
 	return self
 end
 
-local function isBuiltin(value, name)
-	return type(value) == "function" and info(value, "s") == "[C]" and info(value, "n") == name
-end
-
 local STANDIN_MAKERS = {
 	getfenv = getfenvStandIn,
 	setfenv = setfenvStandIn,
@@ -1984,6 +1938,11 @@ local STANDIN_MAKERS = {
 	traceback = tracebackStandIn,
 	info = infoStandIn,
 }
+local standIns = setmetatable({}, { __mode = "k" }) -- built-in -> its stand-in
+
+local function isBuiltin(value, name)
+	return type(value) == "function" and info(value, "s") == "[C]" and info(value, "n") == name
+end
 
 local function standInFor(name, builtin)
 	local standIn = standIns[builtin]
@@ -1996,49 +1955,56 @@ local function standInFor(name, builtin)
 	return standIn
 end
 
--- What a script gets when it reads the global `name` ("getfenv", "setfenv",
--- "error" or "debug") and the environment holds `value`.
-local function adaptFenv(name, value)
-	local known = standIns[value]
+-- What a script gets when it reads the global `name` (getfenv, setfenv,
+-- error or debug) and the environment holds `value`: a stand-in for the
+-- built-in, or `value` itself if it is anything else.
+local ADAPTED = setmetatable({}, { __mode = "k" }) -- value -> what scripts get, for values that are not built-ins
+
+local function adapt(name, value)
+	local known = standIns[value] or ADAPTED[value]
 	if known ~= nil then
 		return known
-	elseif name == "debug" then
-		if type(value) ~= "table" then
-			return value
-		end
-		local traceback, getInfo = rawget(value, "traceback"), rawget(value, "info")
-		local swapTraceback, swapInfo = isBuiltin(traceback, "traceback"), isBuiltin(getInfo, "info")
-		if not swapTraceback and not swapInfo then
-			return value -- the host's own choice, or stand-ins already
-		end
-		local copy = {}
-		for key, field in value do
-			copy[key] = field
-		end
-		if swapTraceback then
-			copy.traceback = standInFor("traceback", traceback)
-		end
-		if swapInfo then
-			copy.info = standInFor("info", getInfo)
-		end
-		-- Every script reading this `debug` gets this copy: frozen, so one
-		-- script cannot change it for the others.
-		table.freeze(copy)
-		standIns[value] = copy
-		return copy
-	elseif not isBuiltin(value, name) then
-		return value -- not the built-in: a stand-in already, or the host's own choice
 	end
-	return standInFor(name, value)
+	local kind = type(value)
+	if kind ~= "function" and kind ~= "table" then
+		return value
+	end
+	local result = value
+	if name == "debug" then
+		if kind == "table" then
+			local traceback, getInfo = rawget(value, "traceback"), rawget(value, "info")
+			local swapTraceback, swapInfo = isBuiltin(traceback, "traceback"), isBuiltin(getInfo, "info")
+			if swapTraceback or swapInfo then
+				local copy = {}
+				for key, field in value do
+					copy[key] = field
+				end
+				if swapTraceback then
+					copy.traceback = standInFor("traceback", traceback)
+				end
+				if swapInfo then
+					copy.info = standInFor("info", getInfo)
+				end
+				-- Every script reading this `debug` gets this copy: frozen, so one
+				-- script cannot change it for the others.
+				table.freeze(copy)
+				standIns[value] = copy
+				result = copy
+			end
+		end
+	elseif isBuiltin(value, name) then
+		result = standInFor(name, value)
+	end
+	if result == value then
+		ADAPTED[value] = value
+	end
+	return result
 end
 
 local FENV_NAMES = { getfenv = true, setfenv = true, error = true, debug = true }
 
--- Scripts do not only name getfenv, setfenv, error and debug: interpreters
--- written in Luau often fetch them out of the environment table
--- (`_G.getfenv`, or by walking the table). So when an environment table
--- itself holds the built-ins, they are swapped for the stand-ins there. A table that reaches them through
--- __index, or a frozen one, is left as it is.
+-- Environments that hold the built-ins themselves (read as `_G.getfenv`,
+-- or by walking the table) get the stand-ins in their place.
 local function adoptEnvironment(env)
 	if type(env) ~= "table" or table.isfrozen(env) then
 		return env
@@ -2046,13 +2012,57 @@ local function adoptEnvironment(env)
 	for name in FENV_NAMES do
 		local value = rawget(env, name)
 		if value ~= nil then
-			local standIn = adaptFenv(name, value)
+			local standIn = adapt(name, value)
 			if standIn ~= value then
 				rawset(env, name, standIn)
 			end
 		end
 	end
 	return env
+end
+
+-- Called by the error handler, locateError: when nothing on this thread
+-- will catch the error, the thread dies with it. Native Luau keeps a dead
+-- thread's frames where the error happened, for debug.traceback(thread) and
+-- debug.info(thread, ...), but here they unwind to the outermost script call
+-- first, so they are listed now. A caught error costs a walk up to the
+-- pcall that catches it.
+noteFatalError = function()
+	-- 1 is this function, 2 locateError and 3 the function that raised the error.
+	if info(3, "f") == error and info(4, "f") == finishProtected then
+		return -- the error raised again on its way out: listed when first raised
+	end
+	local i, protecting = 4, false
+	while true do
+		local fn = info(i, "f")
+		if fn == nil then
+			break
+		elseif protecting then
+			if fn ~= protect then
+				return -- a pcall or xpcall of the script's or the host's catches it
+			end
+			protecting = false
+		end
+		if fn == pcall or fn == xpcall then
+			protecting = true -- unless it is this module's own, called by protect
+		end
+		i += 1
+	end
+	local frames, count = collectFrames(math.huge, nil, 3)
+	local fns = setmetatable({}, { __mode = "v" })
+	for k = 1, count do
+		local frame = frames[k]
+		local fn = frame.fn
+		fns[k], frame.fn = fn, nil
+		if frame.host then
+			frame.arity, frame.isVararg = info(fn, "a")
+		else
+			local name, _, arity, isVararg, chunkName = scriptInfo(fn)
+			frame.name, frame.arity, frame.isVararg, frame.chunkName = name, arity, isVararg, chunkName
+		end
+	end
+	frames.fns = fns
+	DEAD_FRAMES[coroutine.running()] = frames
 end
 
 local ARITHMETIC = {
@@ -3306,7 +3316,7 @@ local function newCompiler(chunkName)
 			local name, ei = node.name, envIndex
 			if FENV_NAMES[name] then
 				return function(r)
-					return adaptFenv(name, r[UPVALUES][ei][name])
+					return adapt(name, r[UPVALUES][ei][name])
 				end
 			end
 			return function(r)

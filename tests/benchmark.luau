@@ -113,14 +113,15 @@ local function addLoader(name, file, makeLoad)
 		table.insert(missing, name)
 		return
 	end
-	local module, requireMs, heapKb
+	-- Only the time: Lune cannot run a full garbage collection, so memory
+	-- measured around a require goes up and down with collections.
+	local module, requireMs
 	if file then
-		local startHeap, start = collectgarbage("count"), os.clock()
+		local start = os.clock()
 		module = loadFile(file)
 		requireMs = (os.clock() - start) * 1000
-		heapKb = collectgarbage("count") - startHeap
 	end
-	table.insert(loaders, { name = name, module = module, load = makeLoad(module), requireMs = requireMs, heapKb = heapKb })
+	table.insert(loaders, { name = name, module = module, load = makeLoad(module), requireMs = requireMs })
 end
 
 addLoader("Native", nil, function()
@@ -264,7 +265,7 @@ return lo
 -- Large, real code: Lumen's own source, about 3,400 lines of modern Luau
 -- (types, closures, metatables, string handling). Each loader compiles it;
 -- then the copy running inside the loader compiles and runs scripts itself.
-local LARGE_SOURCE = fs.readFile("src/Lumen.luau")
+local LARGE_SOURCE = fs.readFile("dist/lumen/Lumen.luau")
 local LARGE_LINES = select(2, LARGE_SOURCE:gsub("\n", "")) + 1
 local GUEST_PROGRAM = [[
 local function fib(n) if n < 2 then return n end return fib(n - 1) + fib(n - 2) end
@@ -451,10 +452,6 @@ local function ms(value)
 	return if value < 1 then string.format("%.2f", value) elseif value < 10 then string.format("%.1f", value) else commas(value)
 end
 
-local function size(kb)
-	return if kb >= 1024 then string.format("~%.0f MB", kb / 1024) else string.format("~%.0f KB", kb)
-end
-
 local TITLES = {
 	Native = "Native",
 	Lumen = "**Lumen**",
@@ -512,8 +509,8 @@ end)
 row("Large code: that `Lumen.luau` running fib(18)", function(loader)
 	return ms(loader.guestRunMs)
 end)
-row("Cost to `require` the module (time, memory allocated)", function(loader)
-	return if loader.requireMs then ("%s ms, %s"):format(ms(loader.requireMs), size(loader.heapKb)) else "–"
+row("Time to `require` the module", function(loader)
+	return if loader.requireMs then ms(loader.requireMs) else "–"
 end)
 row(("Tests passed (out of %d)"):format(#CASES), function(loader)
 	return if loader == native then "–" else tostring(loader.passed)

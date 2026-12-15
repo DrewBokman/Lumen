@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 356" width="820" height="356" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" role="img" aria-labelledby="t d">
+<title id="t">Compiling a 1,050-line script</title><desc id="d">Milliseconds, lower is better</desc>
+<rect width="820" height="356" rx="10" fill="#ffffff"/>
+<text x="24" y="34" font-size="17" font-weight="600" fill="#191919">Compiling a 1,050-line script</text>
+<text x="24" y="56" font-size="13" fill="#666666">Milliseconds, lower is better</text>
+<rect x="24" y="66" width="12" height="12" rx="3" fill="#257de0"/>
+<text x="42" y="76.5" font-size="12.5" fill="#666666">Lumen's modules</text>
+<rect x="172.0" y="66" width="12" height="12" rx="3" fill="#b0b0b0"/>
+<text x="190.0" y="76.5" font-size="12.5" fill="#666666">Other loaders</text>
+<rect x="305.6" y="66" width="12" height="12" rx="3" fill="#5c5c5c"/>
+<text x="323.6" y="76.5" font-size="12.5" fill="#666666">Native Luau</text>
+<line x1="304.0" y1="80" x2="304.0" y2="290" stroke="#e6e6e6" stroke-width="1"/>
+<text x="304.0" y="308" font-size="11.5" fill="#666666" text-anchor="middle">0 ms</text>
+<line x1="410.5" y1="80" x2="410.5" y2="290" stroke="#e6e6e6" stroke-width="1"/>
+<text x="410.5" y="308" font-size="11.5" fill="#666666" text-anchor="middle">20 ms</text>
+<line x1="517.0" y1="80" x2="517.0" y2="290" stroke="#e6e6e6" stroke-width="1"/>
+<text x="517.0" y="308" font-size="11.5" fill="#666666" text-anchor="middle">40 ms</text>
+<line x1="623.5" y1="80" x2="623.5" y2="290" stroke="#e6e6e6" stroke-width="1"/>
+<text x="623.5" y="308" font-size="11.5" fill="#666666" text-anchor="middle">60 ms</text>
+<line x1="730.0" y1="80" x2="730.0" y2="290" stroke="#e6e6e6" stroke-width="1"/>
+<text x="730.0" y="308" font-size="11.5" fill="#666666" text-anchor="middle">80 ms</text>
+<text x="292" y="107.5" font-size="13" fill="#191919" text-anchor="end">Native Luau</text>
+<path d="M304.0,93.0 H319.2 Q323.2,93.0 323.2,97.0 V109.0 Q323.2,113.0 319.2,113.0 H304.0 Z" fill="#5c5c5c"/>
+<text x="330.2" y="107.5" font-size="12.5" fill="#191919">3.6 ms</text>
+<text x="292" y="141.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">LumenVM (Luau -O2 bytecode)</text>
+<path d="M304.0,127.0 H342.1 Q346.1,127.0 346.1,131.0 V143.0 Q346.1,147.0 342.1,147.0 H304.0 Z" fill="#257de0"/>
+<text x="353.1" y="141.5" font-size="12.5" fill="#191919">7.9 ms</text>
+<text x="292" y="175.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Lumen</text>
+<path d="M304.0,161.0 H406.5 Q410.5,161.0 410.5,165.0 V177.0 Q410.5,181.0 406.5,181.0 H304.0 Z" fill="#257de0"/>
+<text x="417.5" y="175.5" font-size="12.5" fill="#191919">20 ms</text>
+<text x="292" y="209.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">LumenLite</text>
+<path d="M304.0,195.0 H411.8 Q415.8,195.0 415.8,199.0 V211.0 Q415.8,215.0 411.8,215.0 H304.0 Z" fill="#257de0"/>
+<text x="422.8" y="209.5" font-size="12.5" fill="#191919">21 ms</text>
+<text x="292" y="243.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">LumenLuau</text>
+<path d="M304.0,229.0 H507.7 Q511.7,229.0 511.7,233.0 V245.0 Q511.7,249.0 507.7,249.0 H304.0 Z" fill="#257de0"/>
+<text x="518.7" y="243.5" font-size="12.5" fill="#191919">39 ms</text>
+<text x="292" y="277.5" font-size="13" fill="#191919" text-anchor="end">Adonis (Yueliang + FiOne)</text>
+<path d="M304.0,263.0 H651.5 Q655.5,263.0 655.5,267.0 V279.0 Q655.5,283.0 651.5,283.0 H304.0 Z" fill="#b0b0b0"/>
+<text x="662.5" y="277.5" font-size="12.5" fill="#191919">66 ms</text>
+<line x1="304" y1="80" x2="304" y2="290" stroke="#bdbdbd" stroke-width="1"/>
+<text x="24" y="340" font-size="11.5" fill="#666666">Off this scale: vLuau 939 ms and LuauVM 1,369 ms (the real Luau compiler transpiled to Luau).</text>
+</svg>

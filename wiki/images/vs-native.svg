@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 608" width="820" height="608" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" role="img" aria-labelledby="t d">
+<title id="t">Lumen's time compared with native Luau</title><desc id="d">Lumen's time divided by native Luau's, per workload; lower is better</desc>
+<rect width="820" height="608" rx="10" fill="#ffffff"/>
+<text x="24" y="34" font-size="17" font-weight="600" fill="#191919">Lumen's time compared with native Luau</text>
+<text x="24" y="56" font-size="13" fill="#666666">Lumen's time divided by native Luau's, per workload; lower is better</text>
+<line x1="304.0" y1="82" x2="304.0" y2="564" stroke="#e6e6e6" stroke-width="1"/>
+<text x="304.0" y="582" font-size="11.5" fill="#666666" text-anchor="middle">0×</text>
+<line x1="410.5" y1="82" x2="410.5" y2="564" stroke="#e6e6e6" stroke-width="1"/>
+<text x="410.5" y="582" font-size="11.5" fill="#666666" text-anchor="middle">5×</text>
+<line x1="517.0" y1="82" x2="517.0" y2="564" stroke="#e6e6e6" stroke-width="1"/>
+<text x="517.0" y="582" font-size="11.5" fill="#666666" text-anchor="middle">10×</text>
+<line x1="623.5" y1="82" x2="623.5" y2="564" stroke="#e6e6e6" stroke-width="1"/>
+<text x="623.5" y="582" font-size="11.5" fill="#666666" text-anchor="middle">15×</text>
+<line x1="730.0" y1="82" x2="730.0" y2="564" stroke="#e6e6e6" stroke-width="1"/>
+<text x="730.0" y="582" font-size="11.5" fill="#666666" text-anchor="middle">20×</text>
+<text x="292" y="109.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Coroutines</text>
+<path d="M304.0,95.0 H329.1 Q333.1,95.0 333.1,99.0 V111.0 Q333.1,115.0 329.1,115.0 H304.0 Z" fill="#257de0"/>
+<text x="340.1" y="109.5" font-size="12.5" fill="#191919">1.4×</text>
+<text x="292" y="143.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Caught errors</text>
+<path d="M304.0,129.0 H350.3 Q354.3,129.0 354.3,133.0 V145.0 Q354.3,149.0 350.3,149.0 H304.0 Z" fill="#257de0"/>
+<text x="361.3" y="143.5" font-size="12.5" fill="#191919">2.4×</text>
+<text x="292" y="177.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Strings</text>
+<path d="M304.0,163.0 H354.5 Q358.5,163.0 358.5,167.0 V179.0 Q358.5,183.0 354.5,183.0 H304.0 Z" fill="#257de0"/>
+<text x="365.5" y="177.5" font-size="12.5" fill="#191919">2.6×</text>
+<text x="292" y="211.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">String methods</text>
+<path d="M304.0,197.0 H358.3 Q362.3,197.0 362.3,201.0 V213.0 Q362.3,217.0 358.3,217.0 H304.0 Z" fill="#257de0"/>
+<text x="369.3" y="211.5" font-size="12.5" fill="#191919">2.7×</text>
+<text x="292" y="245.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Inheritance and method dispatch</text>
+<path d="M304.0,231.0 H433.9 Q437.9,231.0 437.9,235.0 V247.0 Q437.9,251.0 433.9,251.0 H304.0 Z" fill="#257de0"/>
+<text x="444.9" y="245.5" font-size="12.5" fill="#191919">6.3×</text>
+<text x="292" y="279.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Tables</text>
+<path d="M304.0,265.0 H435.8 Q439.8,265.0 439.8,269.0 V281.0 Q439.8,285.0 435.8,285.0 H304.0 Z" fill="#257de0"/>
+<text x="446.8" y="279.5" font-size="12.5" fill="#191919">6.4×</text>
+<text x="292" y="313.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Tight arithmetic loop</text>
+<path d="M304.0,299.0 H441.0 Q445.0,299.0 445.0,303.0 V315.0 Q445.0,319.0 441.0,319.0 H304.0 Z" fill="#257de0"/>
+<text x="452.0" y="313.5" font-size="12.5" fill="#191919">6.6×</text>
+<text x="292" y="347.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Floating-point math</text>
+<path d="M304.0,333.0 H504.4 Q508.4,333.0 508.4,337.0 V349.0 Q508.4,353.0 504.4,353.0 H304.0 Z" fill="#257de0"/>
+<text x="515.4" y="347.5" font-size="12.5" fill="#191919">9.6×</text>
+<text x="292" y="381.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Iteration</text>
+<path d="M304.0,367.0 H506.5 Q510.5,367.0 510.5,371.0 V383.0 Q510.5,387.0 506.5,387.0 H304.0 Z" fill="#257de0"/>
+<text x="517.5" y="381.5" font-size="12.5" fill="#191919">9.7×</text>
+<text x="292" y="415.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Closures and method calls</text>
+<path d="M304.0,401.0 H526.0 Q530.0,401.0 530.0,405.0 V417.0 Q530.0,421.0 526.0,421.0 H304.0 Z" fill="#257de0"/>
+<text x="537.0" y="415.5" font-size="12.5" fill="#191919">10.6×</text>
+<text x="292" y="449.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Recursive fib(24)</text>
+<path d="M304.0,435.0 H570.7 Q574.7,435.0 574.7,439.0 V451.0 Q574.7,455.0 570.7,455.0 H304.0 Z" fill="#257de0"/>
+<text x="581.7" y="449.5" font-size="12.5" fill="#191919">12.7×</text>
+<text x="292" y="483.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Module-level table used in a function</text>
+<path d="M304.0,469.0 H602.5 Q606.5,469.0 606.5,473.0 V485.0 Q606.5,489.0 602.5,489.0 H304.0 Z" fill="#257de0"/>
+<text x="613.5" y="483.5" font-size="12.5" fill="#191919">14.2×</text>
+<text x="292" y="517.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Sort with a script comparator</text>
+<path d="M304.0,503.0 H618.9 Q622.9,503.0 622.9,507.0 V519.0 Q622.9,523.0 618.9,523.0 H304.0 Z" fill="#257de0"/>
+<text x="629.9" y="517.5" font-size="12.5" fill="#191919">15.0×</text>
+<text x="292" y="551.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Varargs and select</text>
+<path d="M304.0,537.0 H706.9 Q710.9,537.0 710.9,541.0 V553.0 Q710.9,557.0 706.9,557.0 H304.0 Z" fill="#257de0"/>
+<text x="717.9" y="551.5" font-size="12.5" fill="#191919">19.1×</text>
+<line x1="325.3" y1="82" x2="325.3" y2="564" stroke="#666666" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="330.3" y="79" font-size="11.5" fill="#666666">native</text>
+<line x1="304" y1="82" x2="304" y2="564" stroke="#bdbdbd" stroke-width="1"/>
+</svg>

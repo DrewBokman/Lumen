@@ -10,6 +10,8 @@ WIKI = ROOT / "wiki"
 OUT = ROOT / "docs" / "build"
 ASSETS = ROOT / "docs" / "assets"
 
+IMAGES_URL = "https://raw.githubusercontent.com/DrewBokman/Lumen/main/wiki/images/"
+
 pages = {p.stem for p in WIKI.glob("*.md") if not p.stem.startswith("_")}
 
 
@@ -27,6 +29,8 @@ def convert(text: str) -> str:
     # Let Markdown inside these HTML blocks render, as it does on GitHub.
     text = re.sub(r"<(div|details)(\s[^>]*)?>", lambda m: f"<{m.group(1)}{m.group(2) or ''} markdown>", text)
     text = text.replace("<summary><b>", "<summary>").replace("</b></summary>", "</summary>")
+    # The wiki shows charts from the repository; the site serves its own copy.
+    text = text.replace(IMAGES_URL, "images/")
     return text
 
 
@@ -36,4 +40,6 @@ for stem in sorted(pages):
     source = (WIKI / f"{stem}.md").read_text(encoding="utf-8")
     (OUT / site_name(stem)).write_text(convert(source), encoding="utf-8")
 shutil.copytree(ASSETS, OUT / "assets")
+if (WIKI / "images").is_dir():
+    shutil.copytree(WIKI / "images", OUT / "images")
 print(f"Wrote {len(pages)} pages to {OUT.relative_to(ROOT)}")

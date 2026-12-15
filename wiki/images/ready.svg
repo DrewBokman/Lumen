@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 286" width="820" height="286" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" role="img" aria-labelledby="t d">
+<title id="t">Getting the 1,050-line script ready to run</title><desc id="d">Milliseconds to compile from source, or to load bytecode made earlier; lower is better</desc>
+<rect width="820" height="286" rx="10" fill="#ffffff"/>
+<text x="24" y="34" font-size="17" font-weight="600" fill="#191919">Getting the 1,050-line script ready to run</text>
+<text x="24" y="56" font-size="13" fill="#666666">Milliseconds to compile from source, or to load bytecode made earlier; lower is better</text>
+<line x1="304.0" y1="66" x2="304.0" y2="242" stroke="#e6e6e6" stroke-width="1"/>
+<text x="304.0" y="260" font-size="11.5" fill="#666666" text-anchor="middle">0 ms</text>
+<line x1="410.5" y1="66" x2="410.5" y2="242" stroke="#e6e6e6" stroke-width="1"/>
+<text x="410.5" y="260" font-size="11.5" fill="#666666" text-anchor="middle">20 ms</text>
+<line x1="517.0" y1="66" x2="517.0" y2="242" stroke="#e6e6e6" stroke-width="1"/>
+<text x="517.0" y="260" font-size="11.5" fill="#666666" text-anchor="middle">40 ms</text>
+<line x1="623.5" y1="66" x2="623.5" y2="242" stroke="#e6e6e6" stroke-width="1"/>
+<text x="623.5" y="260" font-size="11.5" fill="#666666" text-anchor="middle">60 ms</text>
+<line x1="730.0" y1="66" x2="730.0" y2="242" stroke="#e6e6e6" stroke-width="1"/>
+<text x="730.0" y="260" font-size="11.5" fill="#666666" text-anchor="middle">80 ms</text>
+<text x="292" y="93.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Lumen, from source</text>
+<path d="M304.0,79.0 H406.5 Q410.5,79.0 410.5,83.0 V95.0 Q410.5,99.0 406.5,99.0 H304.0 Z" fill="#257de0"/>
+<text x="417.5" y="93.5" font-size="12.5" fill="#191919">20 ms</text>
+<text x="292" y="127.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Lumen, load Lumen bytecode</text>
+<path d="M304.0,113.0 H369.2 Q373.2,113.0 373.2,117.0 V129.0 Q373.2,133.0 369.2,133.0 H304.0 Z" fill="#257de0"/>
+<text x="380.2" y="127.5" font-size="12.5" fill="#191919">13 ms</text>
+<text x="292" y="161.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">LumenLuau, from source</text>
+<path d="M304.0,147.0 H507.7 Q511.7,147.0 511.7,151.0 V163.0 Q511.7,167.0 507.7,167.0 H304.0 Z" fill="#257de0"/>
+<text x="518.7" y="161.5" font-size="12.5" fill="#191919">39 ms</text>
+<text x="292" y="195.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">LumenLuau, load Luau bytecode</text>
+<path d="M304.0,181.0 H323.4 Q327.4,181.0 327.4,185.0 V197.0 Q327.4,201.0 323.4,201.0 H304.0 Z" fill="#257de0"/>
+<text x="334.4" y="195.5" font-size="12.5" fill="#191919">4.4 ms</text>
+<text x="292" y="229.5" font-size="13" fill="#191919" text-anchor="end">Adonis, from source</text>
+<path d="M304.0,215.0 H651.5 Q655.5,215.0 655.5,219.0 V231.0 Q655.5,235.0 651.5,235.0 H304.0 Z" fill="#b0b0b0"/>
+<text x="662.5" y="229.5" font-size="12.5" fill="#191919">66 ms</text>
+<line x1="304" y1="66" x2="304" y2="242" stroke="#bdbdbd" stroke-width="1"/>
+</svg>

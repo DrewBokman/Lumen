@@ -1,15 +1,98 @@
 # 📊 Performance
 
-Lumen is fast in both places that matter: **getting a script ready** and
-**running it**.
+Lumen is fast at both jobs that matter: **getting a script ready** and
+**running it**. Each chart below answers one question, and the full numbers
+are at the end of the page.
 
-| | |
-|---|---|
-| ⚡ Compile | ~**3×** faster than Yueliang · **45–70×** faster than the real Luau compiler transpiled to Luau |
-| 🏎️ Run | **4–7×** faster than FiOne · LumenVM ~**4×** faster than Fiu on the same Luau bytecode |
-| ✅ Correct | **103/103** conformance tests in every module (Adonis: 75, LuauVM: 89, vLuau: 90) |
+| ⚡ Compiling | 🏎️ Running | 🎯 Correctness |
+|:---:|:---:|:---:|
+| **3×** faster than Yueliang | **4.6×** faster than FiOne overall | **103 / 103** conformance tests |
+| **45–70×** faster than the Luau compiler transpiled to Luau | **2.8–7.3×** per workload | Adonis 75 · LuauVM 89 · vLuau 90 |
 
-## Full benchmark
+> [!NOTE]
+> All times come from one machine, **interpreted** (native code generation
+> off), as Roblox runs ordinary scripts. The best of 3 runs (5 for compiling).
+> Lower is better unless a chart says otherwise. See
+> [How these were measured](#how-these-were-measured).
+
+---
+
+## How long does compiling take?
+
+![Bar chart: milliseconds to compile a 1,050-line script. Native Luau 3.6, LumenVM 7.9, Lumen 20, LumenLite 21, LumenLuau 39, Adonis 66. vLuau 939 and LuauVM 1,369 are off the scale.](https://raw.githubusercontent.com/DrewBokman/Lumen/main/wiki/images/compile.svg)
+
+- **Lumen compiles 3.3× faster than Adonis**, which is the loader it replaces.
+- **LumenVM's bar is mostly Luau's own compiler.** It loads bytecode that
+  native Luau compiled, so only the loading is LumenVM's.
+- LuauVM and vLuau run the *real* Luau compiler, transpiled to Luau. It is
+  correct but **45–70× slower** than Lumen.
+
+## How fast does code run?
+
+![Bar chart: total milliseconds to run 12 workloads. Native Luau 474, Lumen 2,581, LumenLite 2,615, LumenVM 3,291, LumenLuau 3,446, Adonis 11,838, vLuau 13,130, LuauVM 16,057.](https://raw.githubusercontent.com/DrewBokman/Lumen/main/wiki/images/runtime-total.svg)
+
+Over the 12 workloads every loader completes, **Lumen takes 4.6× less time
+than Adonis** and about 5–6× less than the transpiled-Luau loaders.
+LumenLuau and LumenVM run Luau bytecode, which spends more time moving values
+between registers, so they are about 1.3× behind Lumen.
+
+### Per workload, against Adonis
+
+![Bar chart: how many times faster Lumen runs than Adonis per workload, from 7.3× on module-level tables down to 2.8× on coroutines.](https://raw.githubusercontent.com/DrewBokman/Lumen/main/wiki/images/speedup-adonis.svg)
+
+The biggest gains come where an interpreter loop hurts most: function calls,
+recursion, upvalue access and tight arithmetic. Lumen does those with a single
+closure, while FiOne decodes and dispatches each instruction. Coroutines gain
+the least, because most of their time is spent in Luau's own `resume` and
+`yield`.
+
+### Per workload, against native Luau
+
+![Bar chart: Lumen's time divided by native Luau's, from 1.4× on coroutines to 19.1× on varargs.](https://raw.githubusercontent.com/DrewBokman/Lumen/main/wiki/images/vs-native.svg)
+
+No Luau-in-Luau loader can match native Luau, and this chart shows the
+remaining gap:
+
+- **Close to native (1.4–2.7×)**: coroutines, caught errors and strings.
+  These are dominated by built-in functions, which Lumen calls directly.
+- **Furthest (13–19×)**: varargs, sorting with a script comparator, and
+  module-level tables. These are many small script calls, each paying for a
+  new frame table and two Luau stack frames (see
+  [How It Works §5](How-It-Works#5-calls-entry-points-and-stack-depth)).
+
+## Compile now, or load bytecode later?
+
+![Bar chart: getting the script ready. Lumen from source 20 ms, Lumen loading Lumen bytecode 13 ms, LumenLuau from source 39 ms, LumenLuau loading Luau bytecode 4.4 ms, Adonis from source 66 ms.](https://raw.githubusercontent.com/DrewBokman/Lumen/main/wiki/images/ready.svg)
+
+| If you… | Use | Why |
+|---|---|---|
+| compile and run once | `Lumen(source)` | making and then loading bytecode costs more than compiling directly |
+| compile on the server and load on many clients | Lumen bytecode | saves about a third of each load, and keeps Lumen's running speed |
+| load many saved scripts that each run briefly | LumenLuau + Luau bytecode | loads **3× faster**, because functions are prepared only when first called |
+| run code for a long time | Lumen | its running speed lead keeps adding up |
+
+More detail on the formats: [Bytecode](Bytecode).
+
+---
+
+## Other measurements
+
+| | Native | Lumen | LumenLite | LumenLuau | LumenVM | Adonis | LuauVM | vLuau |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Cold start: compile and run a 15-line script once (ms) | 0.05 | **0.19** | 0.27 | 0.63 | 0.37 | 0.71 | 13 | 9.4 |
+| Time to `require` the module (ms) | – | 16 | 12 | 16 | **7.1** | 18 | 320 | 339 |
+| Deepest recursion (calls) | 19,994 | 9,991 | 9,991 | 9,991 | 9,991 | 6,662 | 6,663 | 19,993 |
+| Compile `Lumen.luau` itself, 5,423 lines (ms) | 13 | 47 | 47 | 87 | 27 | can't parse | 3,580 | 2,663 |
+
+Lumen can even run **itself**: the "Large code" rows of the full table load
+`Lumen.luau` in each loader, then use it to compile and run code.
+
+---
+
+## The full table
+
+<details>
+<summary><b>Every benchmark, every loader (milliseconds)</b></summary>
 
 |  | Native | **Lumen** | **LumenLuau** | **LumenLite** | **LumenVM** (Luau bytecode) | Adonis (Yueliang + FiOne) | LuauVM | vLuau |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -41,43 +124,38 @@ Lumen is fast in both places that matter: **getting a script ready** and
 
 _Generated by `lune run tests/benchmark` on 2026-12-13. Interpreted (native code generation off), as Roblox runs ordinary scripts. Times in milliseconds, lower is better: best of 3 runs, or of 5 for compiling. Tests are the snippets in `tests/cases.luau`, compared with native Luau. No script or loader here can turn off Luau's fast built-ins for the others (see the top of `tests/benchmark.luau`)._
 
-> [!NOTE]
-> This table is copied from the README, which `lune run tests/benchmark`
-> regenerates. The README is always the latest; this page is updated with it.
+</details>
 
-## Reading the table
+### Reading the table
 
 - **Lumen and LumenLite** share a compiler, so they run at the same speed.
   **LumenLuau and LumenVM** share a runtime, so they do too.
-- **LumenVM's column** runs bytecode from Luau's own compiler (native code, at
-  `-O2`, which also inlines small functions — hence its lead on
-  "Module-level table"), so its compile row is mostly Luau's.
+- **LumenVM's column** runs bytecode from Luau's own compiler at `-O2`, which
+  also inlines small functions. That explains its lead on "Module-level table".
 - **LuauVM and vLuau** run the real Luau compiler, transpiled to Luau
   (LuauCeption), with the Fiu bytecode interpreter.
-- **Adonis** (Yueliang + FiOne) fails two of the workloads and can't parse
-  modern Luau.
+- **Adonis** (Yueliang + FiOne) fails two workloads and can't parse modern
+  Luau.
 
-## Why closures are fast
+## How these were measured
 
-A classic Lua-in-Lua VM like FiOne decodes every instruction inside a big loop
-while the script runs. Lumen does that work **once, up front**: each expression
-or statement becomes a specialised Luau closure that reads locals straight
-from the frame. Running the script just calls those closures. See
-[How It Works](How-It-Works).
-
-## Run it yourself
-
-From the repository root, with [Lune](https://github.com/lune-org/lune):
+- `tests/benchmark.luau` runs each loader on the same workloads
+  (`tests/workloads.luau`) under Lune, takes the best of 3 runs (5 for
+  compiling), and rewrites the README table.
+- Native code generation is off, as for ordinary Roblox scripts. Run with
+  `--native` to see it on.
+- The harness never calls `getfenv()`, because doing so would slow every
+  chunk that shares its environment. No loader can turn off Luau's fast
+  built-ins for the others.
+- Timings vary by about 10% between runs.
 
 ```sh
 lune run tests/fetch-competitors path/to/LuauVM.rbxm   # once; the path is optional
 lune run tests/benchmark                               # updates the README table
 lune run tests/benchmark --native                      # with native codegen; prints only
 lune run tests/bytecode-benchmark                      # Luau bytecode runners only
+python docs/charts.py                                  # redraws the charts on this page
 ```
-
-Timings vary by about 10% between runs. Compare before and after a change
-with `lune run tests/benchmark --no-readme`, a few times.
 
 ---
 

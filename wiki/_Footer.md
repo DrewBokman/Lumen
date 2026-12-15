@@ -1,0 +1,1 @@
+<sub>✨ **Lumen** · MIT licensed · [Repository](https://github.com/DrewBokman/Lumen) · [Releases](https://github.com/DrewBokman/Lumen/releases) · [Report an issue](https://github.com/DrewBokman/Lumen/issues/new/choose) · This wiki is generated from [`wiki/`](https://github.com/DrewBokman/Lumen/tree/main/wiki) in the repository — edit it there.</sub>

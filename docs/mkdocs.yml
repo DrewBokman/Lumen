@@ -49,6 +49,7 @@ nav:
   - Home: index.md
   - Guide:
       - Getting Started: Getting-Started.md
+      - Features: Features.md
       - Choosing a Module: Choosing-a-Module.md
       - Environments & Sandboxing: Environments-and-Sandboxing.md
       - Bytecode: Bytecode.md

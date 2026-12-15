@@ -10,7 +10,7 @@
 ![Luau](https://img.shields.io/badge/written%20in-Luau-00a2ff)
 ![Tests passed](https://img.shields.io/badge/conformance-103%2F103-brightgreen)
 
-[**Getting Started**](Getting-Started) · [**Choosing a Module**](Choosing-a-Module) · [**API Reference**](API-Reference) · [**Performance**](Performance) · [**FAQ**](FAQ)
+[**Getting Started**](Getting-Started) · [**Features**](Features) · [**Choosing a Module**](Choosing-a-Module) · [**API Reference**](API-Reference) · [**Performance**](Performance) · [**FAQ**](FAQ)
 
 </div>
 
@@ -60,6 +60,7 @@ Each is **one ModuleScript with no dependencies**. Take it from
 ## Where to next?
 
 - 🚀 **New here?** → [Getting Started](Getting-Started)
+- ✅ **What can it do?** → [Features](Features), the complete list
 - 📖 **Looking up a function?** → [API Reference](API-Reference)
 - 🔒 **Running untrusted code?** → [Environments and Sandboxing](Environments-and-Sandboxing)
 - 📦 **Sending code from server to client?** → [Bytecode](Bytecode)

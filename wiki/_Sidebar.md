@@ -4,6 +4,7 @@
 - 🏠 [Home](Home)
 - 🚀 [Getting Started](Getting-Started)
 - 🧭 [Choosing a Module](Choosing-a-Module)
+- ✅ [Features](Features)
 
 **Reference**
 - 📖 [API Reference](API-Reference)

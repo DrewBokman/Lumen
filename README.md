@@ -13,7 +13,7 @@ local fn, err = Lumen("print('hi')")
 if fn then fn() else warn(err) end
 ```
 
-📚 **Guides, API reference and FAQ: see the [Lumen wiki](https://github.com/DrewBokman/Lumen/wiki).**
+📚 **Docs: [drewbokman.github.io/Lumen](https://drewbokman.github.io/Lumen/)** · also on the [wiki](https://github.com/DrewBokman/Lumen/wiki).
 
 ## Which module?
 

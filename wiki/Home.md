@@ -30,7 +30,7 @@ if fn then fn() else warn(err) end
 
 ## Why Lumen?
 
-| | |
+| Feature | What you get |
 |---|---|
 | ⚡ **Fast to compile** | About **3×** faster than Yueliang, and **45–70×** faster than loaders built on the real Luau compiler transpiled to Luau. |
 | 🏎️ **Fast to run** | **4–7×** faster than FiOne: scripts become closures, not bytecode decoded by an interpreter loop. LumenVM runs Luau bytecode about **4×** faster than Fiu. |

@@ -1,2 +1,4 @@
 tests/vendor/
 tests/corpus/samples/
+site/
+docs/build/

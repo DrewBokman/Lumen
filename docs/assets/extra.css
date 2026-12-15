@@ -1,0 +1,43 @@
+/* Lumen: a warm glow on the deep-purple Material theme. */
+:root {
+  --lumen-glow: #f5b301;
+}
+
+.md-header,
+.md-tabs {
+  background: linear-gradient(90deg, #4527a0 0%, #5e35b1 55%, #7c4dff 100%);
+}
+
+/* The centered hero on the home page. */
+.md-content div[align="center"] h1 {
+  font-size: 3rem;
+  font-weight: 800;
+  margin-bottom: 0.2em;
+  background: linear-gradient(90deg, #7c4dff, var(--lumen-glow));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.md-content div[align="center"] img {
+  margin: 0 0.15rem;
+}
+
+/* Tables read as cards. */
+.md-typeset table:not([class]) {
+  border-radius: 0.4rem;
+  overflow: hidden;
+  font-size: 0.72rem;
+}
+
+.md-typeset table:not([class]) th {
+  background: color-mix(in srgb, var(--md-primary-fg-color) 12%, transparent);
+}
+
+.md-typeset details {
+  border-radius: 0.4rem;
+}
+
+.md-content div[align="center"] h1 .headerlink {
+  display: none;
+}

@@ -1,0 +1,93 @@
+# The GitHub Pages site. Its pages come from wiki/: build.py copies them into
+# docs/build/ (not committed) with wiki links turned into site links.
+#   pip install -r docs/requirements.txt
+#   python docs/build.py && mkdocs serve -f docs/mkdocs.yml
+site_name: Lumen
+site_description: A fast loadstring for Roblox. Luau compilers and runners written in Luau.
+site_url: https://drewbokman.github.io/Lumen/
+repo_url: https://github.com/DrewBokman/Lumen
+repo_name: DrewBokman/Lumen
+edit_uri: edit/main/wiki/
+docs_dir: build
+site_dir: ../site
+copyright: MIT licensed
+
+theme:
+  name: material
+  icon:
+    logo: material/creation
+    repo: fontawesome/brands/github
+  favicon: assets/favicon.svg
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: deep purple
+      accent: amber
+      toggle:
+        icon: material/weather-night
+        name: Dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: deep purple
+      accent: amber
+      toggle:
+        icon: material/weather-sunny
+        name: Light mode
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.instant
+    - navigation.footer
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.action.edit
+    - toc.follow
+
+nav:
+  - Home: index.md
+  - Guide:
+      - Getting Started: Getting-Started.md
+      - Choosing a Module: Choosing-a-Module.md
+      - Environments & Sandboxing: Environments-and-Sandboxing.md
+      - Bytecode: Bytecode.md
+  - Reference:
+      - API Reference: API-Reference.md
+      - Limits: Limits.md
+      - FAQ: FAQ.md
+  - Internals:
+      - How It Works: How-It-Works.md
+      - Performance: Performance.md
+  - Contributing: Contributing.md
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - github-callouts
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/DrewBokman/Lumen
+    - icon: material/download
+      link: https://github.com/DrewBokman/Lumen/releases
+
+extra_css:
+  - assets/extra.css

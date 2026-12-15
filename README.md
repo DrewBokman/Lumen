@@ -13,6 +13,8 @@ local fn, err = Lumen("print('hi')")
 if fn then fn() else warn(err) end
 ```
 
+📚 **Guides, API reference and FAQ: see the [Lumen wiki](https://github.com/DrewBokman/Lumen/wiki).**
+
 ## Which module?
 
 Lumen comes as four modules. Each is one ModuleScript with no dependencies:

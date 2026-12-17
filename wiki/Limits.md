@@ -52,6 +52,47 @@ levels of `f(1, f(1, ...))`).
 
 So a script that loads in Lumen can fail to compile in LumenLuau.
 
+## Not the bytes `luau-compile` writes (LumenLuau only)
+
+LumenLuau's bytecode runs the same as `luau-compile`'s, but it is not the same
+bytes. It has no fast calls to built-ins (`FASTCALL`), no inlining or loop
+unrolling, and it gives every local a register of its own, where Luau reuses
+the registers of locals it is done with. So:
+
+- `optimizationLevel = 2` compiles as level 1, and `debugLevel = 2` as level 1
+  (no local or upvalue names).
+- A function with more than about 200 live-at-once *or sequential* locals can
+  run out of registers in LumenLuau where native Luau compiles it.
+- `pairs` over a table that starts empty and is filled by assignments can go
+  in a different order than natively, because Luau sizes such a table from
+  the assignments that follow it.
+
+## Classes
+
+Classes are experimental in Luau itself (they need its
+`DebugLuauUserDefinedClasses` flags), so they may change.
+
+- A class or an object is a table underneath. A script that uses class
+  syntax sees them as Luau does (`type(obj) == "object"`); a script with no
+  class syntax that is handed one sees a table.
+- LumenLuau compiles class syntax to bytecode that only LumenVM can run:
+  Luau has no released bytecode for classes. LumenVM does not run the
+  experimental class bytecode (version 100) that Luau's own compiler writes.
+- In LumenLuau, comparing an object with a number or string says
+  `attempt to compare table < number` where Luau says `object`.
+
+## Values kept alive in registers (LumenVM only)
+
+LumenVM keeps a function's registers in a table, so a value a running
+function no longer uses can stay alive until that register is written again
+or the function returns. A weak table can therefore hold an entry a little
+longer than natively.
+
+## `xpcall` handlers
+
+An `xpcall` handler runs after the failing call has unwound, so
+`debug.traceback()` inside it starts at the `xpcall`, not at the error.
+
 ## Types
 
 Types are parsed and thrown away, exactly as when Roblox runs a script: type
@@ -59,7 +100,7 @@ checking only happens in the editor.
 
 ## LumenVM only
 
-- `NATIVECALL` and the experimental class instructions are refused.
+- `NATIVECALL` and Luau's experimental class instructions are refused.
 - Vector constants need the `vector` library or Roblox's `Vector3`.
 
 ---

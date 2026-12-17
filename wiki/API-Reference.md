@@ -105,7 +105,7 @@ local LumenLuau = require(path.to.LumenLuau)
 |---|---|---|
 | `LumenLuau(sourceOrBytecode, env?, chunkName?)` | `function` \| `nil, err` | Luau bytecode is recognised and loaded directly. |
 | `LumenLuau.loadstring(...)` | `function` \| `nil, err` | Same as calling the module. |
-| `LumenLuau.compile(source, chunkName?)` | `bytecode` \| `nil, err` | Luau bytecode version 6, as Luau's compiler makes at `-O1`. |
+| `LumenLuau.compile(source, chunkName?, options?)` | `bytecode` \| `nil, err` | Luau bytecode. `options` (which may take `chunkName`'s place) holds `optimizationLevel` (0, 1 or 2; default 1; 2 compiles as 1), `debugLevel` (0, 1 or 2; default 1; 0 leaves out line numbers and names) and `bytecodeVersion` (6, the default, or 14). |
 | `LumenLuau.toBytecode(...)` | `bytecode` \| `nil, err` | Alias of `compile`. |
 | `LumenLuau.load(bytecode, env?, chunkName?)` | `function` \| `nil, err` | Loads any Luau bytecode (see LumenVM). |
 | `LumenLuau.run(sourceOrBytecode, env?, ...)` | script results | Throws on a compile error. |

@@ -47,7 +47,13 @@ Lumen accepts all of **Lua 5.1** plus modern **Luau** syntax.
 | Generics and defaults, packs, unions, intersections, optionals, singletons | `type F<T = string, U...> = (T) -> U...` | ✅ parsed, dropped |
 | `typeof` types, `read`/`write` properties | `type T = typeof(x)` | ✅ parsed, dropped |
 | Type functions | `type function f(t) … end` | ✅ parsed, dropped |
-| Function attributes | `@native function f() end`, `@[native]` | ✅ parsed, ignored |
+| Function attributes, with parameters | `@native function f() end`, `@[native]`, `@[deprecated{reason = "old"}]` | ✅ parsed and checked, then ignored |
+| Constant locals | `const LIMIT = 10`, `const function f() end` | ✅ |
+| `if local` and `while local` | `if local v = find(k) then … end`, `while local line = read() do … end`, `if const …` | ✅ |
+| `if local` in if-expressions | `local n = if local v = t.x then v else 0` | ✅ |
+| Exported values | `export local x = 1`, `export function f() end`, `export const K = 2` | ✅ |
+| Explicit type instantiation | `f<<number>>(1)`, `obj:m<<string>>("s")` | ✅ parsed, dropped |
+| Classes (experimental in Luau, behind its `DebugLuauUserDefinedClasses` flags) | `class Point public x function len(self) … end end`, `open class`, `extends`, `private _n`, `__init`, `class.isinstance` | ✅ |
 | `break`/`continue` outside a loop | | ❌ refused, as natively |
 
 ### Libraries
@@ -85,7 +91,7 @@ See [API Reference](API-Reference) for signatures.
 
 | Capability | Detail |
 |---|---|
-| Syntax errors in Luau's format | `[string "S"]:3: 'end' expected (to close 'if' at line 1) near '<eof>'` |
+| Syntax errors worded as Luau words them | `[string "S"]:3: Expected 'end' (to close 'then' at line 1), got <eof>` |
 | Runtime errors name the script line | `[string "S"]:12: attempt to index nil with 'x'`, down to the operator, index or call that failed |
 | Correct lines inside the script's own `pcall` | and in callbacks, coroutines, and scripts loaded from bytecode |
 | `error(message, level)` | levels count the script's own calls, as natively |
@@ -121,7 +127,8 @@ See [Environments and Sandboxing](Environments-and-Sandboxing).
 |---|---|
 | Save a script as compact Lumen bytecode, load it later or elsewhere | Lumen |
 | Recognise bytecode automatically in `Lumen(…)` | Lumen |
-| Compile source to **real Luau bytecode** (v6, as `luau-compile -O1`) inside a game | LumenLuau |
+| Compile source to **real Luau bytecode** inside a game: version 6 by default, version 14 on request | LumenLuau |
+| Compile options: `optimizationLevel`, `debugLevel`, `bytecodeVersion` | LumenLuau |
 | Run Luau bytecode from `luau-compile`, Lune, `luau_compile` in C | LumenVM, LumenLuau |
 | Bytecode versions 3–14, optimization levels `-O0`–`-O2`, debug levels 0–2 | LumenVM |
 | Bytecode holding a compile error returns that error | LumenVM |

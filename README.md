@@ -173,8 +173,12 @@ local fn, err = LumenLuau(bytecode, env, "MyScript")         -- or LumenLuau.loa
 loads (`luau_load`, Lune's `luau.load`). It compiles as Luau does at
 optimization level 1: the same evaluation order, line numbers, function
 names, closure sharing, constant folding and imports, so errors and
-tracebacks match. All 103 test snippets and all 259 obfuscated samples
-behave as with Luau's own compiler. Roblox offers no way to make Luau
+tracebacks match. All 122 test snippets and all 259 obfuscated samples
+behave as with Luau's own compiler. A third argument sets options:
+`LumenLuau.compile(source, "MyScript", { bytecodeVersion = 14 })` writes the
+version current Luau writes, `optimizationLevel = 0` turns off constant
+folding, imports and shared closures, and `debugLevel = 0` leaves out line
+numbers and names. Roblox offers no way to make Luau
 bytecode, so this is the way to make it in a game.
 
 ### LumenVM
@@ -236,6 +240,7 @@ aftman.toml          the Lune version the tools and tests use
 |---|---|
 | `tests/cases.luau` | The test snippets. |
 | `tests/conformance.luau` | Checks every module and LumenLuau's Luau bytecode against native Luau on those snippets. |
+| `tests/syntax.luau` | Checks newer syntax and syntax errors against results recorded from the luau CLI (`tests/syntax-cases.luau`), and classes with `--classes` (`tests/class-cases.luau`). |
 | `tests/malformed-bytecode.luau` | Checks that LumenVM refuses truncated, changed and hand-made Luau bytecode when it loads, and never raises. |
 | `tests/benchmark.luau` | Times every module against native Luau and other loaders, and rewrites the table below. |
 | `tests/bytecode-benchmark.luau` | Times Luau bytecode runners alone: native Luau, LumenVM and Fiu. |
@@ -350,21 +355,21 @@ lune run tests/conformance
 
 ```
 build          from      result
-LumenVM        Luau -O0  103/103 passed
-LumenVM        Luau -O1  103/103 passed
-LumenVM        Luau -O2  103/103 passed
-Native Luau    LumenLuau 103/103 passed
-LumenVM        LumenLuau 103/103 passed
-Lumen          source    103/103 passed, scripts isolated, threads freed, nesting as native
-Lumen          bytecode  103/103 passed
-LumenLite      source    103/103 passed, scripts isolated, threads freed, nesting as native
-LumenLuau      source    103/103 passed, scripts isolated, threads freed, nesting as native
-LumenLuau      bytecode  103/103 passed
+LumenVM        Luau -O0  122/122 passed
+LumenVM        Luau -O1  122/122 passed
+LumenVM        Luau -O2  122/122 passed
+Native Luau    LumenLuau 122/122 passed
+LumenVM        LumenLuau 122/122 passed
+Lumen          source    122/122 passed, scripts isolated, threads freed, nesting as native
+Lumen          bytecode  122/122 passed
+LumenLite      source    122/122 passed, scripts isolated, threads freed, nesting as native
+LumenLuau      source    122/122 passed, scripts isolated, threads freed, nesting as native
+LumenLuau      bytecode  122/122 passed
 LumenVM        bytecode  scripts isolated, threads freed
-Lumen          source    103/103 passed in a Roblox-like environment
-LumenLite      source    103/103 passed in a Roblox-like environment
-LumenLuau      source    103/103 passed in a Roblox-like environment
-LumenVM        bytecode  103/103 passed in a Roblox-like environment
+Lumen          source    122/122 passed in a Roblox-like environment
+LumenLite      source    122/122 passed in a Roblox-like environment
+LumenLuau      source    122/122 passed in a Roblox-like environment
+LumenVM        bytecode  122/122 passed in a Roblox-like environment
 ```
 
 LumenVM runs each snippet compiled by Luau at every optimization level and
@@ -445,6 +450,26 @@ GitHub Actions: run it locally.
   registers and accept them; LumenLuau compiles to Luau bytecode, so it
   refuses them as native Luau does. A script that loads in Lumen can
   therefore fail to compile in LumenLuau.
+- LumenLuau's bytecode behaves as `luau-compile`'s does, but it is not the
+  same bytes: it has no fast calls to built-ins, no inlining or loop
+  unrolling (`optimizationLevel = 2` compiles as 1), and no local or upvalue
+  names (`debugLevel = 2` compiles as 1). It gives every local its own
+  register where Luau reuses them, so a function with about 200 locals can
+  run out of registers where native Luau compiles it. `pairs` over a table
+  that starts empty and is filled by assignments can go in another order
+  than natively, because Luau sizes such a table from those assignments.
+- Classes are experimental in Luau (behind its `DebugLuauUserDefinedClasses`
+  flags) and may change. A class or object is a table underneath: a script
+  that uses class syntax sees it as Luau does, one with no class syntax sees
+  a table. LumenLuau compiles classes to bytecode that only LumenVM runs,
+  and names an object a table when it is compared with a number or string.
+  LumenVM does not run the experimental class bytecode Luau's own compiler
+  writes.
+- LumenVM keeps registers in a table, so a value a running function no
+  longer uses can stay alive until its register is written again: a weak
+  table can hold an entry a little longer than natively.
+- An `xpcall` handler runs after the failing call has unwound, so
+  `debug.traceback()` in it starts at the `xpcall`.
 - Types are read and thrown away, exactly as when Roblox runs a script: type
   checking only happens in the editor.
 

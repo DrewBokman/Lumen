@@ -94,10 +94,18 @@ local bytecode = luau.compile(source, { optimizationLevel = 2 })
 | Debug levels | 0 – 2 (without line info, `-g0`, errors name line 0, as natively) |
 | Compile errors | version byte `0` returns the compiler's message, as `loadstring` does |
 
-`LumenLuau.compile` writes **version 6** and compiles as Luau does at
-`-O1`. For the example below, its instruction words are **identical to
-Luau's own compiler's**. Only the header differs, because current Luau writes
-version 14.
+`LumenLuau.compile` writes **version 6** by default and compiles much as
+Luau does at `-O1`. For the example below, its instruction words are
+**identical to Luau's own compiler's**. Pass `{ bytecodeVersion = 14 }` for
+the version current Luau writes: each function then follows its size, and an
+empty userdata-type table and feedback-slot list are written.
+`{ optimizationLevel = 0 }` turns off constant folding, imports and shared
+closures; `{ debugLevel = 0 }` leaves out line numbers and names. In general
+the bytes are not `luau-compile`'s: see [Limits](Limits).
+
+Class syntax has no released Luau bytecode, so LumenLuau compiles it to
+ordinary instructions that call a class runtime inside LumenVM. Such bytecode
+runs only in LumenVM.
 
 ---
 
@@ -117,7 +125,8 @@ print(add(2, 3))
 
 ```text
 "\27LSB"                      4 bytes  signature
-varint   version              BYTECODE_VERSION = 3
+varint   version              BYTECODE_VERSION = 5
+varint   flags                1 if the script uses class syntax (version 5 on)
 varint   string count
   varint length, bytes        × count  (string table, 1-based)
 node     main function        the tree, depth first
@@ -160,6 +169,10 @@ set on every byte but the last. `300` is `ac 02`.
 | 27 | `Return` | `line exprs:nodes` |
 | 28 | `Break` | `line` |
 | 29 | `Continue` | `line` |
+| 30 | `IfLocalExpr` | `var:var init:node value:node elseValue:node` (version 4 on) |
+| 31 | `ClassGlobal` | `name:string` (version 5 on, as are the next two) |
+| 32 | `Private` | `line owner:node obj:node slot:uint static:bool stash:var?` |
+| 33 | `Class` | `line name:string var:var? target:node? hidden:var super:node? open:bool fields:strings privateFields:count memberNames:set members:members` |
 
 **Field types:**
 
@@ -170,6 +183,10 @@ set on every byte but the last. `300` is `ac 02`.
 | `nodes?` | `0` for none, or `1` then `nodes` |
 | `blocks` | varint count, then that many `nodes` |
 | `var` | varint `slot × 2 + captured` |
+| `var?` | `0` for none, or a `var` |
+| `count` | a varint that may be 0 |
+| `set` | varint count, then that many string indexes |
+| `members` | varint count, then for each method: name, private slot (0 for a public one), its `Function` node |
 | `vars` | varint count, then that many `var` |
 | `upvals` | varint count, then `index × 2 + fromParentLocal` each |
 | `items` | varint count, then for each item: `1` + key node, or `0`; then the value node |
@@ -196,11 +213,12 @@ slots** rather than variable names. Slots start at 4, because `r[1]`–`r[3]`
 hold the upvalues, varargs and return values (see
 [How It Works §4](How-It-Works#frame-layout)).
 
-### Annotated dump (81 bytes)
+### Annotated dump (82 bytes)
 
 ```text
 1b 4c 53 42                   "\27LSB"
-03                            version 3
+05                            version 5
+00                            flags: no class syntax
 05                            5 strings
   01 2b                         [1] "+"
   03 61 64 64                   [2] "add"
@@ -249,8 +267,8 @@ inside each function.
 `Lumen.fromBytecode` reads the stream with the same `NODE_KINDS` table,
 **inside a `pcall`**, and checks everything as it goes:
 
-- the signature, and `version == BYTECODE_VERSION` (`unsupported version …`
-  otherwise);
+- the signature, and that the version is 3, 4 or 5 (`unsupported version …`
+  otherwise); an older version is a newer one without its newest node kinds;
 - every string length and string index is in range;
 - every constant tag is known, and every node kind is known;
 - every variable slot is above the reserved slots (`bad variable slot`);
@@ -490,9 +508,9 @@ Lumen bytecode is checked as it is decoded (see
 
 ## Limits
 
-- Lumen bytecode is tied to `BYTECODE_VERSION`. Bytecode saved by an older
-  Lumen with a different version is refused, so recompile from source after
-  upgrading.
+- Lumen writes `BYTECODE_VERSION` (5) and still reads versions 3 and 4.
+  Anything older, or newer than the Lumen reading it, is refused: recompile
+  from source.
 - Lumen bytecode is read only by Lumen, not LumenLite, LumenLuau or native
   Luau.
 - LumenLuau's bytecode is limited to 255 registers per function, as native

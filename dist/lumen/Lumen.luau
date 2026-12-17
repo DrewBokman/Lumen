@@ -2742,13 +2742,12 @@ end
 local DEAD_FRAMES = setmetatable({}, { __mode = "k" })
 local noteFatalError -- set with the stand-ins below
 
-local function locateError(message)
-	CALLEE = nil -- an error between setting it and the call it was for
-	noteFatalError()
+-- Rewrites an error message that names this module's line to name the
+-- script's. `level` is the stack level of the function that raised it.
+local function relocate(message, level)
 	if type(message) ~= "string" or sub(message, 1, #MODULE_SOURCE + 1) ~= MODULE_SOURCE .. ":" then
 		return message
 	end
-	local level = 2
 	while true do
 		local fn = info(level, "f")
 		if fn == nil then
@@ -2765,6 +2764,19 @@ local function locateError(message)
 		end
 		level += 1
 	end
+end
+
+local function locateError(message)
+	CALLEE = nil -- an error between setting it and the call it was for
+	noteFatalError()
+	return relocate(message, 3)
+end
+
+-- The same for an error that a script's own pcall is catching: it is not
+-- fatal to the thread, so there are no frames to keep.
+local function locateCaught(message)
+	CALLEE = nil
+	return relocate(message, 3)
 end
 
 local function finishProtected(ok, ...)
@@ -4842,7 +4854,7 @@ local function newCompiler(chunkName, usesClasses)
 						local target = a1(r)
 						if f == pcall then
 							CALLEE = target
-							return xpcall(target, locateError)
+							return xpcall(target, locateCaught)
 						end
 						CALLEE = f
 						return f(target)
@@ -4853,7 +4865,7 @@ local function newCompiler(chunkName, usesClasses)
 						local target, x = a1(r), a2(r)
 						if f == pcall then
 							CALLEE = target
-							return xpcall(target, locateError, x)
+							return xpcall(target, locateCaught, x)
 						end
 						CALLEE = f
 						return f(target, x)
@@ -4864,7 +4876,7 @@ local function newCompiler(chunkName, usesClasses)
 					local target, x, y = a1(r), a2(r), a3(r)
 					if f == pcall then
 						CALLEE = target
-						return xpcall(target, locateError, x, y)
+						return xpcall(target, locateCaught, x, y)
 					end
 					CALLEE = f
 					return f(target, x, y)
@@ -6110,6 +6122,17 @@ local function newCompiler(chunkName, usesClasses)
 				assigners[i] = variableAssigner(target)
 			end
 		end
+		-- t[i], t[j] = t[j], t[i]: no tables for the targets and values.
+		if count == 2 and #exprs == 2 and objs[1] and objs[2] and not isMultiValue(exprs[2]) then
+			local o1, k1, o2, k2 = objs[1], keys[1], objs[2], keys[2]
+			local e1, e2 = compileExpr(exprs[1]), compileExpr(exprs[2])
+			return function(r)
+				local a, ka, b, kb = o1(r), k1(r), o2(r), k2(r)
+				local v1, v2 = e1(r), e2(r)
+				a[ka] = v1
+				b[kb] = v2
+			end
+		end
 		local list = compileList(exprs)
 		if slots then
 			return function(r)
@@ -6225,11 +6248,29 @@ local function newCompiler(chunkName, usesClasses)
 		end
 	end
 
+	-- A loop body of two or three statements: the loop runs them itself, one
+	-- closure call less per turn than going through the block. Returns the
+	-- statements, or the whole block as `body`.
+	local function loopBody(nodes)
+		local flat = flatten(nodes)
+		local n = #flat
+		if (n == 2 or n == 3) and flat[n].k ~= "Return" then
+			-- (compileBlock of one statement is that statement's closure)
+			return nil, compileBlock({ flat[1] }), compileBlock({ flat[2] }), flat[3] and compileBlock({ flat[3] })
+		end
+		return compileBlock(nodes)
+	end
+
 	local function compileNumericFor(node)
 		local start, limit = compileExpr(node.start), compileExpr(node.limit)
 		local step = node.step and compileExpr(node.step)
-		local body = compileBlock(node.body)
 		local slot, captured = node.var.slot, node.var.captured
+		local body, s1, s2, s3
+		if captured then
+			body = compileBlock(node.body)
+		else
+			body, s1, s2, s3 = loopBody(node.body)
+		end
 
 		local function bounds(r)
 			local a0, b0, c0 = start(r), limit(r), 1
@@ -6263,6 +6304,37 @@ local function newCompiler(chunkName, usesClasses)
 				return nil
 			end
 		end
+		if s3 then
+			return function(r)
+				local a, b, c = bounds(r)
+				for i = a, b, c do
+					r[slot] = i
+					local signal = s1(r) or s2(r) or s3(r)
+					if signal and signal ~= CONTINUE then
+						if signal == BREAK then
+							break
+						end
+						return signal
+					end
+				end
+				return nil
+			end
+		elseif s2 then
+			return function(r)
+				local a, b, c = bounds(r)
+				for i = a, b, c do
+					r[slot] = i
+					local signal = s1(r) or s2(r)
+					if signal and signal ~= CONTINUE then
+						if signal == BREAK then
+							break
+						end
+						return signal
+					end
+				end
+				return nil
+			end
+		end
 		return function(r)
 			local a, b, c = bounds(r)
 			for i = a, b, c do
@@ -6281,7 +6353,12 @@ local function newCompiler(chunkName, usesClasses)
 
 	local function compileGenericFor(node)
 		local exprs, vars = node.exprs, node.vars
-		local body = compileBlock(node.body)
+		local body, s1, s2, s3
+		if #vars > 2 or vars[1].captured or (vars[2] and vars[2].captured) then
+			body = compileBlock(node.body)
+		else
+			body, s1, s2, s3 = loopBody(node.body)
+		end
 
 		local first3
 		if #exprs == 1 then
@@ -6303,6 +6380,37 @@ local function newCompiler(chunkName, usesClasses)
 		if count <= 2 and not anyCaptured then
 			local slot1 = vars[1].slot
 			local slot2 = vars[2] and vars[2].slot or slot1
+			if s3 then
+				return function(r)
+					for a, b in getIterator(first3(r)) do
+						r[slot2] = b
+						r[slot1] = a
+						local signal = s1(r) or s2(r) or s3(r)
+						if signal and signal ~= CONTINUE then
+							if signal == BREAK then
+								break
+							end
+							return signal
+						end
+					end
+					return nil
+				end
+			elseif s2 then
+				return function(r)
+					for a, b in getIterator(first3(r)) do
+						r[slot2] = b
+						r[slot1] = a
+						local signal = s1(r) or s2(r)
+						if signal and signal ~= CONTINUE then
+							if signal == BREAK then
+								break
+							end
+							return signal
+						end
+					end
+					return nil
+				end
+			end
 			return function(r)
 				for a, b in getIterator(first3(r)) do
 					r[slot2] = b
@@ -6749,8 +6857,42 @@ local function newCompiler(chunkName, usesClasses)
 		elseif k == "Do" then
 			return compileBlock(node.body)
 		elseif k == "While" then
-			local cond, body = compileExpr(node.cond), compileBlock(node.body)
+			local cond = compileExpr(node.cond)
 			local condSlot = localSlot(node.cond)
+			local plain = not condSlot and not (node.cond.k == "Const" and node.cond.value)
+			local body, s1, s2, s3
+			if plain then
+				body, s1, s2, s3 = loopBody(node.body)
+			else
+				body = compileBlock(node.body)
+			end
+			if s3 then
+				return function(r)
+					while cond(r) do
+						local signal = s1(r) or s2(r) or s3(r)
+						if signal and signal ~= CONTINUE then
+							if signal == BREAK then
+								break
+							end
+							return signal
+						end
+					end
+					return nil
+				end
+			elseif s2 then
+				return function(r)
+					while cond(r) do
+						local signal = s1(r) or s2(r)
+						if signal and signal ~= CONTINUE then
+							if signal == BREAK then
+								break
+							end
+							return signal
+						end
+					end
+					return nil
+				end
+			end
 			if node.cond.k == "Const" and node.cond.value then -- while true do
 				return function(r)
 					while true do
@@ -7251,12 +7393,12 @@ local function newCompiler(chunkName, usesClasses)
 			-- that created it.
 			upvalues[myEnvIndex] = parent[UPVALUES][parentEnvIndex]
 
-			-- A function with up to eight parameters and no `...` takes
+			-- A function with up to three parameters and no `...` takes
 			-- them as parameters of its own: its frame is then built in
 			-- one step, which a vararg function cannot do. Each of these
 			-- is `entry` below with the arguments spelled out.
 			local entry
-			if isVararg or paramCount > 8 then
+			if isVararg or paramCount > 3 then
 				entry = function(...)
 					-- Called from inside the script: run directly (the body is repeated
 					-- here, not called, to save a Luau stack frame per script call and
@@ -7402,7 +7544,7 @@ local function newCompiler(chunkName, usesClasses)
 					end
 					return protect(run, upvalues, a, b)
 				end
-			elseif paramCount == 3 then
+			else
 				entry = function(a, b, c)
 					if CALLEE == entry or SITES[info(2, "f")] ~= nil then
 						CALLEE = nil
@@ -7436,179 +7578,9 @@ local function newCompiler(chunkName, usesClasses)
 					end
 					return protect(run, upvalues, a, b, c)
 				end
-			elseif paramCount == 4 then
-				entry = function(a, b, c, d)
-					if CALLEE == entry or SITES[info(2, "f")] ~= nil then
-						CALLEE = nil
-						local r = { upvalues, false, false, a, b, c, d }
-						for i = 1, capturedCount do
-							local slot = capturedParams[i]
-							r[slot] = { r[slot] }
-						end
-
-						for i = 1, statementCount do
-							local signal = statements[i](r)
-							if signal == RETURN_ONE then
-								return r[RESULT]
-							elseif signal == RETURN_MANY then
-								local values = r[RESULT]
-								return unpack(values, 1, values.n)
-							end
-						end
-						if tail then
-							return tail(r)
-						elseif tailCond then
-							if tailCond(r) then
-								return thenValue(r)
-							end
-							return elseValue(r)
-						end
-						return
-					end
-					if a == INFO_SENTINEL or a == ENV_SENTINEL then
-						return special(upvalues, a, b)
-					end
-					return protect(run, upvalues, a, b, c, d)
-				end
-			elseif paramCount == 5 then
-				entry = function(a, b, c, d, e)
-					if CALLEE == entry or SITES[info(2, "f")] ~= nil then
-						CALLEE = nil
-						local r = { upvalues, false, false, a, b, c, d, e }
-						for i = 1, capturedCount do
-							local slot = capturedParams[i]
-							r[slot] = { r[slot] }
-						end
-
-						for i = 1, statementCount do
-							local signal = statements[i](r)
-							if signal == RETURN_ONE then
-								return r[RESULT]
-							elseif signal == RETURN_MANY then
-								local values = r[RESULT]
-								return unpack(values, 1, values.n)
-							end
-						end
-						if tail then
-							return tail(r)
-						elseif tailCond then
-							if tailCond(r) then
-								return thenValue(r)
-							end
-							return elseValue(r)
-						end
-						return
-					end
-					if a == INFO_SENTINEL or a == ENV_SENTINEL then
-						return special(upvalues, a, b)
-					end
-					return protect(run, upvalues, a, b, c, d, e)
-				end
-			elseif paramCount == 6 then
-				entry = function(a, b, c, d, e, f)
-					if CALLEE == entry or SITES[info(2, "f")] ~= nil then
-						CALLEE = nil
-						local r = { upvalues, false, false, a, b, c, d, e, f }
-						for i = 1, capturedCount do
-							local slot = capturedParams[i]
-							r[slot] = { r[slot] }
-						end
-
-						for i = 1, statementCount do
-							local signal = statements[i](r)
-							if signal == RETURN_ONE then
-								return r[RESULT]
-							elseif signal == RETURN_MANY then
-								local values = r[RESULT]
-								return unpack(values, 1, values.n)
-							end
-						end
-						if tail then
-							return tail(r)
-						elseif tailCond then
-							if tailCond(r) then
-								return thenValue(r)
-							end
-							return elseValue(r)
-						end
-						return
-					end
-					if a == INFO_SENTINEL or a == ENV_SENTINEL then
-						return special(upvalues, a, b)
-					end
-					return protect(run, upvalues, a, b, c, d, e, f)
-				end
-			elseif paramCount == 7 then
-				entry = function(a, b, c, d, e, f, g)
-					if CALLEE == entry or SITES[info(2, "f")] ~= nil then
-						CALLEE = nil
-						local r = { upvalues, false, false, a, b, c, d, e, f, g }
-						for i = 1, capturedCount do
-							local slot = capturedParams[i]
-							r[slot] = { r[slot] }
-						end
-
-						for i = 1, statementCount do
-							local signal = statements[i](r)
-							if signal == RETURN_ONE then
-								return r[RESULT]
-							elseif signal == RETURN_MANY then
-								local values = r[RESULT]
-								return unpack(values, 1, values.n)
-							end
-						end
-						if tail then
-							return tail(r)
-						elseif tailCond then
-							if tailCond(r) then
-								return thenValue(r)
-							end
-							return elseValue(r)
-						end
-						return
-					end
-					if a == INFO_SENTINEL or a == ENV_SENTINEL then
-						return special(upvalues, a, b)
-					end
-					return protect(run, upvalues, a, b, c, d, e, f, g)
-				end
-			else
-				entry = function(a, b, c, d, e, f, g, h)
-					if CALLEE == entry or SITES[info(2, "f")] ~= nil then
-						CALLEE = nil
-						local r = { upvalues, false, false, a, b, c, d, e, f, g, h }
-						for i = 1, capturedCount do
-							local slot = capturedParams[i]
-							r[slot] = { r[slot] }
-						end
-
-						for i = 1, statementCount do
-							local signal = statements[i](r)
-							if signal == RETURN_ONE then
-								return r[RESULT]
-							elseif signal == RETURN_MANY then
-								local values = r[RESULT]
-								return unpack(values, 1, values.n)
-							end
-						end
-						if tail then
-							return tail(r)
-						elseif tailCond then
-							if tailCond(r) then
-								return thenValue(r)
-							end
-							return elseValue(r)
-						end
-						return
-					end
-					if a == INFO_SENTINEL or a == ENV_SENTINEL then
-						return special(upvalues, a, b)
-					end
-					return protect(run, upvalues, a, b, c, d, e, f, g, h)
-				end
 			end
 
-			local variant = if isVararg or paramCount > 8 then 9 else paramCount
+			local variant = if isVararg or paramCount > 3 then 4 else paramCount
 			if not ENTRY_KNOWN[variant] then
 				ENTRY_KNOWN[variant] = true
 				ENTRY_LINES[info(entry, "l")] = true

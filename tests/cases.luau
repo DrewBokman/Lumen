@@ -171,4 +171,8 @@ lvl3() end))) return a, b, select(2, pcall(lvl2)), select(2, pcall(error, "d1"))
 	[===[local keep = rawlen local r = rawlen({1}) rawlen = function() return "X" end local x = rawlen({1}) rawlen = keep return r, x]===],
 	-- __iter that gives nil
 	[===[local t = setmetatable({}, {__iter = function() return nil end}) local ok, e = pcall(function() for x in t do end end) return ok, (string.gsub(tostring(e), "^.-:%d+: ", ""))]===],
+	-- captured locals: read-only ones are captured by value, the rest share a box
+	[===[local function fact(n) if n <= 1 then return 1 end return n * fact(n - 1) end local a = 1 local function f() return a end a = 2 local function g(p) local function h() return p end p = p + 1 return h() end return fact(6), f(), g(1)]===],
+	[===[local K, S, N = 10, "s", nil local t = {v = 1} local function mk(p, q) return function() t.v += K return p, q, S .. t.v, N end end local x = mk(1) local i, fs = 0, {} while i < 3 do i += 1 local k = i fs[i] = function() return k end end return x(), fs[1](), fs[3](), i]===],
+	[===[local co = coroutine.wrap(function(a) local b = coroutine.yield(function() return a end) return function() return a, b end end) local f1 = co(1) local f2 = co(2) local v = 1 do local v = 2 local function f() return v end v = f() + 1 end return f1(), f2(), (function() return v end)()]===],
 }

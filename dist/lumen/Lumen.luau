@@ -588,7 +588,7 @@ local CLASS_SWAP_NAMES = {
 	string = true, class = true,
 }
 
-local function parse(src: string, chunkName: string)
+local function parse(src: string, chunkName: string, forClosures: boolean?)
 	local K, V, L, O, lineStarts = lex(src)
 	local p = 1
 	local fs -- the function currently being parsed
@@ -615,6 +615,7 @@ local function parse(src: string, chunkName: string)
 	end
 	-- Plain locals' nodes -> their variable, for upvalues (see resolve).
 	local upvalueVars = {}
+	local localRefs = {} -- every read of a local, for the closure compiler (see parse's end)
 
 	----------------------------------------------------------------- helpers
 
@@ -861,6 +862,9 @@ local function parse(src: string, chunkName: string)
 		local var = findLocal(parent, name)
 		if var then
 			var.captured = true -- this local must now live in a shared box
+			if var.defining then
+				var.selfCaptured = true -- a local function referring to itself
+			end
 			key = var
 			desc = { fromParentLocal = true, index = var.slot }
 		else
@@ -915,7 +919,11 @@ local function parse(src: string, chunkName: string)
 			if watched and watched[var] then
 				watchedRefs[#watchedRefs + 1] = { var = var, upvalue = false }
 			end
-			return { k = "LocalVar", var = var }
+			local node = { k = "LocalVar", var = var }
+			if forClosures then
+				localRefs[#localRefs + 1] = node
+			end
+			return node
 		end
 		local index, upvalueVar = findUpvalue(fs, name)
 		if index then
@@ -2019,7 +2027,10 @@ local function parse(src: string, chunkName: string)
 			local vars = newLocals({ name })
 			vars[1].const = isConst
 			activate(vars) -- visible inside its own body, for recursion
-			return { k = "LocalFunction", var = vars[1], func = funcBody(false, name, line, open) }
+			vars[1].defining = true
+			local func = funcBody(false, name, line, open)
+			vars[1].defining = nil
+			return { k = "LocalFunction", var = vars[1], func = func }
 		end
 		if hasAttributes then
 			failAt(L[p], format("Expected 'function' after local declaration with attribute, but got %s instead", quoted(p)))
@@ -2610,6 +2621,32 @@ local function parse(src: string, chunkName: string)
 			if foldedLocals[var] then
 				local _, value = constValue(node)
 				node.k, node.index, node.value = "Const", nil, value
+			end
+		end
+	end
+	if forClosures and not usesClasses and not exports then
+		-- For the closure compiler. A captured local that nothing assigns to
+		-- after its declaration is captured by value: no box to allocate and
+		-- none to read through. (A local function that refers to itself is
+		-- captured before it has its value, so it keeps its box.) And a
+		-- local that is a constant is read as that constant.
+		for node, var in upvalueVars do
+			if node.k == "Upvalue" and not var.reassigned and not var.selfCaptured then
+				local folds, value = constValue(node)
+				if folds then
+					node.k, node.index, node.value = "Const", nil, value
+				else
+					node.direct = true
+				end
+				var.captured = false
+			end
+		end
+		for _, node in localRefs do
+			if node.k == "LocalVar" and not node.var.reassigned then
+				local folds, value = constValue(node)
+				if folds then
+					node.k, node.var, node.value = "Const", nil, value
+				end
 			end
 		end
 	end
@@ -4412,7 +4449,7 @@ local function newCompiler(chunkName, usesClasses)
 			return 1, tableSlot, keySlot
 		elseif tableSlot and node.key.k == "Const" then
 			return 2, tableSlot, node.key.value
-		elseif node.obj.k == "Upvalue" and keySlot then
+		elseif node.obj.k == "Upvalue" and not node.obj.direct and keySlot then
 			return 3, node.obj.index, keySlot
 		end
 		return nil
@@ -4431,6 +4468,11 @@ local function newCompiler(chunkName, usesClasses)
 				local name, ei = objNode.name, envIndex
 				return function(r)
 					return r[UPVALUES][ei][name][key]
+				end
+			elseif objNode.k == "Upvalue" and objNode.direct then
+				local index = objNode.index
+				return function(r)
+					return r[UPVALUES][index][key]
 				end
 			elseif objNode.k == "Upvalue" then -- e.g. a module-level table used inside a function
 				local index = objNode.index
@@ -4472,6 +4514,17 @@ local function newCompiler(chunkName, usesClasses)
 			local key = compileExpr(keyNode)
 			return function(r)
 				return r[objSlot][key(r)]
+			end
+		elseif objNode.k == "Upvalue" and objNode.direct then
+			local index = objNode.index
+			if keySlot then
+				return function(r)
+					return r[UPVALUES][index][r[keySlot]]
+				end
+			end
+			local key = compileExpr(keyNode)
+			return function(r)
+				return r[UPVALUES][index][key(r)]
 			end
 		elseif objNode.k == "Upvalue" then
 			local index = objNode.index
@@ -4934,7 +4987,78 @@ local function newCompiler(chunkName, usesClasses)
 		end
 
 		-- Callee is an upvalue (a function local to an enclosing function).
-		if fnNode.k == "Upvalue" and n <= 3 then
+		if fnNode.k == "Upvalue" and fnNode.direct and n <= 3 then
+			local index = fnNode.index
+			if n == 0 then
+				return function(r)
+					local f = r[UPVALUES][index]
+					CALLEE = f
+					return f()
+				end
+			elseif n == 1 then
+				local s1 = localSlot(argNodes[1])
+				if s1 then
+					return function(r)
+						local f = r[UPVALUES][index]
+						CALLEE = f
+						return f(r[s1])
+					end
+				end
+				return function(r)
+					local f = r[UPVALUES][index]
+					CALLEE = f
+					return f(a1(r))
+				end
+			elseif n == 2 then
+				-- bit32.band(x, 255)-style calls: plain locals and constants
+				-- are passed without a closure call each.
+				local s1, s2 = localSlot(argNodes[1]), localSlot(argNodes[2])
+				local second = argNodes[2]
+				if second.k == "Const" then
+					local c = second.value
+					if s1 then
+						return function(r)
+							local f = r[UPVALUES][index]
+							CALLEE = f
+							return f(r[s1], c)
+						end
+					end
+					return function(r)
+						local f = r[UPVALUES][index]
+						CALLEE = f
+						return f(a1(r), c)
+					end
+				elseif s1 and s2 then
+					return function(r)
+						local f = r[UPVALUES][index]
+						CALLEE = f
+						return f(r[s1], r[s2])
+					end
+				elseif s1 then
+					return function(r)
+						local f = r[UPVALUES][index]
+						CALLEE = f
+						return f(r[s1], a2(r))
+					end
+				elseif s2 then
+					return function(r)
+						local f = r[UPVALUES][index]
+						CALLEE = f
+						return f(a1(r), r[s2])
+					end
+				end
+				return function(r)
+					local f = r[UPVALUES][index]
+					CALLEE = f
+					return f(a1(r), a2(r))
+				end
+			end
+			return function(r)
+				local f = r[UPVALUES][index]
+				CALLEE = f
+				return f(a1(r), a2(r), a3(r))
+			end
+		elseif fnNode.k == "Upvalue" and n <= 3 then
 			local index = fnNode.index
 			if n == 0 then
 				return function(r)
@@ -5049,6 +5173,26 @@ local function newCompiler(chunkName, usesClasses)
 				end
 				return function(r)
 					local f = r[tableSlot][key]
+					CALLEE = f
+					return f(a1(r), a2(r), a3(r))
+				end
+			elseif fnNode.obj.k == "Upvalue" and fnNode.obj.direct then
+				local index = fnNode.obj.index
+				if n == 1 then
+					return function(r)
+						local f = r[UPVALUES][index][key]
+						CALLEE = f
+						return f(a1(r))
+					end
+				elseif n == 2 then
+					return function(r)
+						local f = r[UPVALUES][index][key]
+						CALLEE = f
+						return f(a1(r), a2(r))
+					end
+				end
+				return function(r)
+					local f = r[UPVALUES][index][key]
 					CALLEE = f
 					return f(a1(r), a2(r), a3(r))
 				end
@@ -5659,6 +5803,11 @@ local function newCompiler(chunkName, usesClasses)
 			end
 		elseif k == "Upvalue" then
 			local index = node.index
+			if node.direct then -- never assigned after it is declared: the value itself is captured
+				return function(r)
+					return r[UPVALUES][index]
+				end
+			end
 			return function(r)
 				return r[UPVALUES][index][1]
 			end
@@ -7666,7 +7815,7 @@ end
 ]]
 
 local BYTECODE_SIGNATURE = "\27LSB"
-local BYTECODE_VERSION = 5 -- 2: lines and chunk name for runtime errors; 3: operator lines; 4: IfLocalExpr; 5: classes
+local BYTECODE_VERSION = 6 -- 2: lines and chunk name for runtime errors; 3: operator lines; 4: IfLocalExpr; 5: classes; 6: Captured
 local OLDEST_BYTECODE_VERSION = 3 -- an older version is a newer one without its newest node kinds, so it still loads
 
 -- Every node kind and its fields, as "name:type". The types are:
@@ -7715,10 +7864,11 @@ local NODE_KINDS = {
 		"Class",
 		"line:line name:string var:var? target:node? hidden:var super:node? open:bool fields:strings privateFields:count memberNames:set members:members",
 	},
+	{ "Captured", "index:uint" }, -- an Upvalue whose value itself was captured (its `direct` flag)
 }
 
 -- How many node kinds each bytecode version knows.
-local KIND_COUNTS = { [3] = 29, [4] = 30, [5] = 33 }
+local KIND_COUNTS = { [3] = 29, [4] = 30, [5] = 33, [6] = 34 }
 
 -- Lookups built from NODE_KINDS: kind name -> number, number -> fields.
 local KIND_NUMBER, KIND_INFO = {}, {}
@@ -7907,7 +8057,7 @@ local function encode(proto)
 	end
 
 	writeNode = function(node)
-		local number = KIND_NUMBER[node.k]
+		local number = KIND_NUMBER[if node.direct then "Captured" else node.k]
 		uint(number)
 		for _, field in KIND_INFO[number].fields do
 			writeField(field.type, node[field.name])
@@ -8173,6 +8323,9 @@ local function decode(data: string)
 		end
 		local node = { k = info.kind }
 		local kind = info.kind
+		if kind == "Captured" then
+			node.k, node.direct = "Upvalue", true
+		end
 		if (kind == "Break" or kind == "Continue") and not inLoop then
 			fail(string.lower(kind) .. " outside a loop")
 		end
@@ -8251,7 +8404,7 @@ function Lumen.compile(source: string, chunkName: string?)
 	if type(source) ~= "string" then
 		return nil, "source must be a string, got " .. type(source)
 	end
-	local ok, result = pcall(parse, source, chunkId(chunkName or source))
+	local ok, result = pcall(parse, source, chunkId(chunkName or source), true)
 	if ok then
 		return result
 	end

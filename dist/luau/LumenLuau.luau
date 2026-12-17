@@ -541,7 +541,7 @@ local CLASS_SWAP_NAMES = {
 	string = true, class = true,
 }
 
-local function parse(src: string, chunkName: string)
+local function parse(src: string, chunkName: string, forClosures: boolean?)
 	local K, V, L, O, lineStarts = lex(src)
 	local p = 1
 	local fs -- the function currently being parsed
@@ -568,6 +568,7 @@ local function parse(src: string, chunkName: string)
 	end
 	-- Plain locals' nodes -> their variable, for upvalues (see resolve).
 	local upvalueVars = {}
+	local localRefs = {} -- every read of a local, for the closure compiler (see parse's end)
 
 	----------------------------------------------------------------- helpers
 
@@ -814,6 +815,9 @@ local function parse(src: string, chunkName: string)
 		local var = findLocal(parent, name)
 		if var then
 			var.captured = true -- this local must now live in a shared box
+			if var.defining then
+				var.selfCaptured = true -- a local function referring to itself
+			end
 			key = var
 			desc = { fromParentLocal = true, index = var.slot }
 		else
@@ -868,7 +872,11 @@ local function parse(src: string, chunkName: string)
 			if watched and watched[var] then
 				watchedRefs[#watchedRefs + 1] = { var = var, upvalue = false }
 			end
-			return { k = "LocalVar", var = var }
+			local node = { k = "LocalVar", var = var }
+			if forClosures then
+				localRefs[#localRefs + 1] = node
+			end
+			return node
 		end
 		local index, upvalueVar = findUpvalue(fs, name)
 		if index then
@@ -1972,7 +1980,10 @@ local function parse(src: string, chunkName: string)
 			local vars = newLocals({ name })
 			vars[1].const = isConst
 			activate(vars) -- visible inside its own body, for recursion
-			return { k = "LocalFunction", var = vars[1], func = funcBody(false, name, line, open) }
+			vars[1].defining = true
+			local func = funcBody(false, name, line, open)
+			vars[1].defining = nil
+			return { k = "LocalFunction", var = vars[1], func = func }
 		end
 		if hasAttributes then
 			failAt(L[p], format("Expected 'function' after local declaration with attribute, but got %s instead", quoted(p)))
@@ -2563,6 +2574,32 @@ local function parse(src: string, chunkName: string)
 			if foldedLocals[var] then
 				local _, value = constValue(node)
 				node.k, node.index, node.value = "Const", nil, value
+			end
+		end
+	end
+	if forClosures and not usesClasses and not exports then
+		-- For the closure compiler. A captured local that nothing assigns to
+		-- after its declaration is captured by value: no box to allocate and
+		-- none to read through. (A local function that refers to itself is
+		-- captured before it has its value, so it keeps its box.) And a
+		-- local that is a constant is read as that constant.
+		for node, var in upvalueVars do
+			if node.k == "Upvalue" and not var.reassigned and not var.selfCaptured then
+				local folds, value = constValue(node)
+				if folds then
+					node.k, node.index, node.value = "Const", nil, value
+				else
+					node.direct = true
+				end
+				var.captured = false
+			end
+		end
+		for _, node in localRefs do
+			if node.k == "LocalVar" and not node.var.reassigned then
+				local folds, value = constValue(node)
+				if folds then
+					node.k, node.var, node.value = "Const", nil, value
+				end
 			end
 		end
 	end

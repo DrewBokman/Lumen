@@ -125,7 +125,7 @@ print(add(2, 3))
 
 ```text
 "\27LSB"                      4 bytes  signature
-varint   version              BYTECODE_VERSION = 5
+varint   version              BYTECODE_VERSION = 6
 varint   flags                1 if the script uses class syntax (version 5 on)
 varint   string count
   varint length, bytes        × count  (string table, 1-based)
@@ -173,6 +173,7 @@ set on every byte but the last. `300` is `ac 02`.
 | 31 | `ClassGlobal` | `name:string` (version 5 on, as are the next two) |
 | 32 | `Private` | `line owner:node obj:node slot:uint static:bool stash:var?` |
 | 33 | `Class` | `line name:string var:var? target:node? hidden:var super:node? open:bool fields:strings privateFields:count memberNames:set members:members` |
+| 34 | `Captured` | `index:uint` (version 6 on): an `Upvalue` whose value itself was captured, with no box |
 
 **Field types:**
 
@@ -217,7 +218,7 @@ hold the upvalues, varargs and return values (see
 
 ```text
 1b 4c 53 42                   "\27LSB"
-05                            version 5
+06                            version 6
 00                            flags: no class syntax
 05                            5 strings
   01 2b                         [1] "+"

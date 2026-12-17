@@ -217,9 +217,17 @@ registers are in real Luau, so the frame stays small.
 
 ### Captured locals live in boxes
 
-A local that no closure captures is just `r[slot]`. A captured local holds a
-**box**, a one-element table `{ value }`, and every closure that captures it
-holds the same box.
+A local that no closure captures is just `r[slot]`. A captured local that
+something assigns to after its declaration holds a **box**, a one-element
+table `{ value }`, and every closure that captures it holds the same box.
+
+A captured local that nothing assigns to again (most of them: local
+functions, required modules, parameters, loop variables) needs no box. The
+closure takes a copy of the value when it is created, since the value can
+never change. That saves an allocation where the local is declared and an
+index every time it is read. A local function that refers to itself is the
+exception: it is captured before it has its value, so it keeps a box. A
+local that is a constant, such as `local Scale = 3`, is simply read as `3`.
 
 Declaring a captured local always creates a **new** box. Because a loop body
 re-declares its locals on every iteration, each iteration gets its own

@@ -4119,6 +4119,47 @@ local function newCompiler(chunkName, usesClasses)
 		return nil
 	end
 
+	-- `d = a op b` where `a` is a plain local and `b` a plain local or a
+	-- constant: the operator and the store in one closure (nil if the value
+	-- is not of that shape).
+	local function fusedStore(slot, valueNode)
+		if valueNode.k ~= "Binary" then
+			return nil
+		end
+		local a, op, right = localSlot(valueNode.left), valueNode.op, valueNode.right
+		if not a then
+			return nil
+		end
+		local fn
+		if right.k == "Const" then
+			local c = right.value
+			if op == "+" then fn = function(r) r[slot] = r[a] + c end
+			elseif op == "-" then fn = function(r) r[slot] = r[a] - c end
+			elseif op == "*" then fn = function(r) r[slot] = r[a] * c end
+			elseif op == "/" then fn = function(r) r[slot] = r[a] / c end
+			elseif op == "//" then fn = function(r) r[slot] = r[a] // c end
+			elseif op == "%" then fn = function(r) r[slot] = r[a] % c end
+			elseif op == "^" then fn = function(r) r[slot] = r[a] ^ c end
+			elseif op == ".." then fn = function(r) r[slot] = r[a] .. c end
+			end
+		else
+			local b = localSlot(right)
+			if not b then
+				return nil
+			end
+			if op == "+" then fn = function(r) r[slot] = r[a] + r[b] end
+			elseif op == "-" then fn = function(r) r[slot] = r[a] - r[b] end
+			elseif op == "*" then fn = function(r) r[slot] = r[a] * r[b] end
+			elseif op == "/" then fn = function(r) r[slot] = r[a] / r[b] end
+			elseif op == "//" then fn = function(r) r[slot] = r[a] // r[b] end
+			elseif op == "%" then fn = function(r) r[slot] = r[a] % r[b] end
+			elseif op == "^" then fn = function(r) r[slot] = r[a] ^ r[b] end
+			elseif op == ".." then fn = function(r) r[slot] = r[a] .. r[b] end
+			end
+		end
+		return fn and mark(fn, valueNode.line)
+	end
+
 	-- Compiles a list of expressions where the last one may expand to many
 	-- values (as in call arguments, `return a, f()` or `local a, b = f()`).
 	-- The result returns a table of the values, and how many there are.
@@ -4790,6 +4831,45 @@ local function newCompiler(chunkName, usesClasses)
 		local fnSlot = localSlot(fnNode)
 		if fnNode.k == "Global" and n <= 3 and not FENV_NAMES[fnNode.name] then
 			local name, ei = fnNode.name, envIndex
+			-- pcall(f, ...) where pcall is Luau's own: the script function
+			-- it calls would start an xpcall of its own to place errors, so
+			-- make that xpcall here and enter the function directly.
+			local lastArg = argNodes[n]
+			if name == "pcall" and n >= 1 and lastArg.k ~= "Call" and lastArg.k ~= "Method" and lastArg.k ~= "Vararg" then
+				if n == 1 then
+					return function(r)
+						local f = r[UPVALUES][ei].pcall
+						local target = a1(r)
+						if f == pcall then
+							CALLEE = target
+							return xpcall(target, locateError)
+						end
+						CALLEE = f
+						return f(target)
+					end
+				elseif n == 2 then
+					return function(r)
+						local f = r[UPVALUES][ei].pcall
+						local target, x = a1(r), a2(r)
+						if f == pcall then
+							CALLEE = target
+							return xpcall(target, locateError, x)
+						end
+						CALLEE = f
+						return f(target, x)
+					end
+				end
+				return function(r)
+					local f = r[UPVALUES][ei].pcall
+					local target, x, y = a1(r), a2(r), a3(r)
+					if f == pcall then
+						CALLEE = target
+						return xpcall(target, locateError, x, y)
+					end
+					CALLEE = f
+					return f(target, x, y)
+				end
+			end
 			if n == 0 then
 				return function(r)
 					local f = r[UPVALUES][ei][name]
@@ -5007,6 +5087,46 @@ local function newCompiler(chunkName, usesClasses)
 				local f = fn(r)
 				CALLEE = f
 				return f(a1(r), a2(r), a3(r))
+			end
+		end
+		-- Four to eight arguments, written out: no table of values to
+		-- build and unpack.
+		if n <= 8 then
+			local b = {}
+			for i = 1, n do
+				b[i] = if i == n then compileMulti(argNodes[i]) else compileExpr(argNodes[i])
+			end
+			local b1, b2, b3, b4, b5, b6, b7, b8 = b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8]
+			if n == 4 then
+				return function(r)
+					local f = fn(r)
+					CALLEE = f
+					return f(b1(r), b2(r), b3(r), b4(r))
+				end
+			elseif n == 5 then
+				return function(r)
+					local f = fn(r)
+					CALLEE = f
+					return f(b1(r), b2(r), b3(r), b4(r), b5(r))
+				end
+			elseif n == 6 then
+				return function(r)
+					local f = fn(r)
+					CALLEE = f
+					return f(b1(r), b2(r), b3(r), b4(r), b5(r), b6(r))
+				end
+			elseif n == 7 then
+				return function(r)
+					local f = fn(r)
+					CALLEE = f
+					return f(b1(r), b2(r), b3(r), b4(r), b5(r), b6(r), b7(r))
+				end
+			elseif n == 8 then
+				return function(r)
+					local f = fn(r)
+					CALLEE = f
+					return f(b1(r), b2(r), b3(r), b4(r), b5(r), b6(r), b7(r), b8(r))
+				end
 			end
 		end
 		return function(r)
@@ -5661,6 +5781,10 @@ local function newCompiler(chunkName, usesClasses)
 					r[slot] = { (e(r)) }
 				end
 			end
+			local fused = fusedStore(slot, valueNode)
+			if fused then
+				return fused
+			end
 			local kind, a, b = simpleIndex(valueNode)
 			if kind == 1 then
 				return mark(function(r) r[slot] = r[a][r[b]] end, valueNode.line)
@@ -5763,6 +5887,10 @@ local function newCompiler(chunkName, usesClasses)
 				local slot = target.var.slot
 				-- x = y + 1, s = s .. part: do the operator and the store in one closure.
 				local valueNode = exprs[1]
+				local fused = fusedStore(slot, valueNode)
+				if fused then
+					return fused
+				end
 				local leftSlot = valueNode.k == "Binary" and localSlot(valueNode.left)
 				local op = valueNode.op
 				if leftSlot and (op == "+" or op == "-" or op == "*" or op == "/" or op == "..") then
@@ -5889,6 +6017,41 @@ local function newCompiler(chunkName, usesClasses)
 			end
 		elseif target.k == "LocalVar" and not target.var.captured then
 			local slot = target.var.slot
+			-- x += 1, x *= y: the operator and the store in one closure.
+			local valueNode = node.value
+			local other = localSlot(valueNode)
+			if valueNode.k == "Const" then
+				local c = valueNode.value
+				if op == "+" then return function(r) r[slot] += c end
+				elseif op == "-" then return function(r) r[slot] -= c end
+				elseif op == "*" then return function(r) r[slot] *= c end
+				elseif op == "/" then return function(r) r[slot] /= c end
+				elseif op == "//" then return function(r) r[slot] //= c end
+				elseif op == "%" then return function(r) r[slot] %= c end
+				elseif op == "^" then return function(r) r[slot] ^= c end
+				elseif op == ".." then return function(r) r[slot] ..= c end
+				end
+			elseif other then
+				if op == "+" then return function(r) r[slot] += r[other] end
+				elseif op == "-" then return function(r) r[slot] -= r[other] end
+				elseif op == "*" then return function(r) r[slot] *= r[other] end
+				elseif op == "/" then return function(r) r[slot] /= r[other] end
+				elseif op == "//" then return function(r) r[slot] //= r[other] end
+				elseif op == "%" then return function(r) r[slot] %= r[other] end
+				elseif op == "^" then return function(r) r[slot] ^= r[other] end
+				elseif op == ".." then return function(r) r[slot] ..= r[other] end
+				end
+			else
+				if op == "+" then return function(r) r[slot] += value(r) end
+				elseif op == "-" then return function(r) r[slot] -= value(r) end
+				elseif op == "*" then return function(r) r[slot] *= value(r) end
+				elseif op == "/" then return function(r) r[slot] /= value(r) end
+				elseif op == "//" then return function(r) r[slot] //= value(r) end
+				elseif op == "%" then return function(r) r[slot] %= value(r) end
+				elseif op == "^" then return function(r) r[slot] ^= value(r) end
+				elseif op == ".." then return function(r) r[slot] ..= value(r) end
+				end
+			end
 			if op == "+" then
 				return function(r)
 					r[slot] += value(r)
@@ -6110,6 +6273,33 @@ local function newCompiler(chunkName, usesClasses)
 				elseif op == ">" then fn = function(r) if r[s] > c then return thenFn(r) end return end
 				elseif op == "==" then fn = function(r) if r[s] == c then return thenFn(r) end return end
 				elseif op == "~=" then fn = function(r) if r[s] ~= c then return thenFn(r) end return end
+				end
+			end
+			if fn then
+				return mark(fn, condNode.line)
+			end
+		end
+		-- if a < b then, with two plain locals.
+		s = condNode.k == "Binary" and localSlot(condNode.left)
+		local t = s and localSlot(condNode.right)
+		if t then
+			local op = condNode.op
+			local fn
+			if elseFn then
+				if op == "<=" then fn = function(r) if r[s] <= r[t] then return thenFn(r) end return elseFn(r) end
+				elseif op == "<" then fn = function(r) if r[s] < r[t] then return thenFn(r) end return elseFn(r) end
+				elseif op == ">=" then fn = function(r) if r[s] >= r[t] then return thenFn(r) end return elseFn(r) end
+				elseif op == ">" then fn = function(r) if r[s] > r[t] then return thenFn(r) end return elseFn(r) end
+				elseif op == "==" then fn = function(r) if r[s] == r[t] then return thenFn(r) end return elseFn(r) end
+				elseif op == "~=" then fn = function(r) if r[s] ~= r[t] then return thenFn(r) end return elseFn(r) end
+				end
+			else
+				if op == "<=" then fn = function(r) if r[s] <= r[t] then return thenFn(r) end return end
+				elseif op == "<" then fn = function(r) if r[s] < r[t] then return thenFn(r) end return end
+				elseif op == ">=" then fn = function(r) if r[s] >= r[t] then return thenFn(r) end return end
+				elseif op == ">" then fn = function(r) if r[s] > r[t] then return thenFn(r) end return end
+				elseif op == "==" then fn = function(r) if r[s] == r[t] then return thenFn(r) end return end
+				elseif op == "~=" then fn = function(r) if r[s] ~= r[t] then return thenFn(r) end return end
 				end
 			end
 			if fn then
@@ -6637,6 +6827,24 @@ local function newCompiler(chunkName, usesClasses)
 				end
 				return second(r)
 			end
+		elseif n == 3 then
+			local first, second, third = list[1], list[2], list[3]
+			return function(r)
+				local signal = first(r) or second(r)
+				if signal then
+					return signal
+				end
+				return third(r)
+			end
+		elseif n == 4 then
+			local first, second, third, fourth = list[1], list[2], list[3], list[4]
+			return function(r)
+				local signal = first(r) or second(r) or third(r)
+				if signal then
+					return signal
+				end
+				return fourth(r)
+			end
 		end
 		return function(r)
 			for i = 1, n do
@@ -6833,7 +7041,62 @@ local function newCompiler(chunkName, usesClasses)
 			sourceIndex[i] = desc.index
 		end
 
+		-- The body as entered from outside the script, under xpcall (see
+		-- protect). One per function, not per closure: it is given the
+		-- closure's upvalues.
+		local function run(upvalues, ...)
+			-- Arguments land straight in their slots (4, 5, ...). Any
+			-- extra ones sit in later slots, which every local overwrites
+			-- when it is declared.
+			local varargs = if isVararg then pack(select(paramCount + 1, ...)) else false
+			local r = { upvalues, varargs, false, ... }
+			for i = 1, capturedCount do
+				local slot = capturedParams[i]
+				r[slot] = { r[slot] }
+			end
+
+			for i = 1, statementCount do
+				local signal = statements[i](r)
+				if signal == RETURN_ONE then
+					return r[RESULT]
+				elseif signal == RETURN_MANY then
+					local values = r[RESULT]
+					return unpack(values, 1, values.n)
+				end
+			end
+			if tail then
+				return tail(r)
+			elseif tailCond then
+				if tailCond(r) then
+					return thenValue(r)
+				end
+				return elseValue(r)
+			end
+			return
+		end
+
+		-- What an entry function answers when debug.info, getfenv or setfenv
+		-- ask about it. Kept out of the entry function so that it holds fewer
+		-- upvalues and is cheaper to create.
+		local function special(upvalues, a, b)
+			if a == INFO_SENTINEL then
+				return shortName, definedLine, paramCount, isVararg, chunkName
+			end
+			if b ~= nil then
+				upvalues[myEnvIndex] = adoptEnvironment(b)
+			end
+			return upvalues[myEnvIndex]
+		end
+
+		-- A function that captures nothing is made once and handed out again
+		-- while its environment is the creating function's, as Luau does.
+		local canShare = upvalueCount == 0 and not usesClasses and proto.name ~= "main chunk"
+		local sharedEntry, sharedUpvalues = nil, nil
+
 		return function(parent)
+			if sharedEntry ~= nil and sharedUpvalues[myEnvIndex] == parent[UPVALUES][parentEnvIndex] then
+				return sharedEntry
+			end
 			-- Collect the boxes this function shares with its parent.
 			local upvalues = create(myEnvIndex)
 			for i = 1, upvalueCount do
@@ -6847,43 +7110,12 @@ local function newCompiler(chunkName, usesClasses)
 			-- that created it.
 			upvalues[myEnvIndex] = parent[UPVALUES][parentEnvIndex]
 
-			local function run(...)
-				-- Arguments land straight in their slots (4, 5, ...). Any
-				-- extra ones sit in later slots, which every local overwrites
-				-- when it is declared.
-				local varargs = if isVararg then pack(select(paramCount + 1, ...)) else false
-				local r = { upvalues, varargs, false, ... }
-				for i = 1, capturedCount do
-					local slot = capturedParams[i]
-					r[slot] = { r[slot] }
-				end
-
-				for i = 1, statementCount do
-					local signal = statements[i](r)
-					if signal == RETURN_ONE then
-						return r[RESULT]
-					elseif signal == RETURN_MANY then
-						local values = r[RESULT]
-						return unpack(values, 1, values.n)
-					end
-				end
-				if tail then
-					return tail(r)
-				elseif tailCond then
-					if tailCond(r) then
-						return thenValue(r)
-					end
-					return elseValue(r)
-				end
-				return
-			end
-
-			-- A function with up to three parameters and no `...` takes
+			-- A function with up to eight parameters and no `...` takes
 			-- them as parameters of its own: its frame is then built in
 			-- one step, which a vararg function cannot do. Each of these
 			-- is `entry` below with the arguments spelled out.
 			local entry
-			if isVararg or paramCount > 3 then
+			if isVararg or paramCount > 8 then
 				entry = function(...)
 					-- Called from inside the script: run directly (the body is repeated
 					-- here, not called, to save a Luau stack frame per script call and
@@ -6920,17 +7152,11 @@ local function newCompiler(chunkName, usesClasses)
 						end
 						return
 					end
-					if (...) == INFO_SENTINEL then -- debug.info / debug.traceback asking about this function
-						return shortName, definedLine, paramCount, isVararg, chunkName
+					local first = ...
+					if first == INFO_SENTINEL or first == ENV_SENTINEL then -- debug.info, getfenv or setfenv asking
+						return special(upvalues, ...)
 					end
-					if (...) == ENV_SENTINEL then -- getfenv/setfenv on this function
-						local _, newEnv = ...
-						if newEnv ~= nil then
-							upvalues[myEnvIndex] = adoptEnvironment(newEnv)
-						end
-						return upvalues[myEnvIndex]
-					end
-					return protect(run, ...)
+					return protect(run, upvalues, ...)
 				end
 
 			elseif paramCount == 0 then
@@ -6962,15 +7188,10 @@ local function newCompiler(chunkName, usesClasses)
 						end
 						return
 					end
-					if a == INFO_SENTINEL then
-						return shortName, definedLine, paramCount, isVararg, chunkName
-					elseif a == ENV_SENTINEL then
-						if b ~= nil then
-							upvalues[myEnvIndex] = adoptEnvironment(b)
-						end
-						return upvalues[myEnvIndex]
+					if a == INFO_SENTINEL or a == ENV_SENTINEL then
+						return special(upvalues, a, b)
 					end
-					return protect(run, a, b)
+					return protect(run, upvalues, a, b)
 				end
 			elseif paramCount == 1 then
 				entry = function(a, b)
@@ -7001,15 +7222,10 @@ local function newCompiler(chunkName, usesClasses)
 						end
 						return
 					end
-					if a == INFO_SENTINEL then
-						return shortName, definedLine, paramCount, isVararg, chunkName
-					elseif a == ENV_SENTINEL then
-						if b ~= nil then
-							upvalues[myEnvIndex] = adoptEnvironment(b)
-						end
-						return upvalues[myEnvIndex]
+					if a == INFO_SENTINEL or a == ENV_SENTINEL then
+						return special(upvalues, a, b)
 					end
-					return protect(run, a, b)
+					return protect(run, upvalues, a, b)
 				end
 			elseif paramCount == 2 then
 				entry = function(a, b)
@@ -7040,17 +7256,12 @@ local function newCompiler(chunkName, usesClasses)
 						end
 						return
 					end
-					if a == INFO_SENTINEL then
-						return shortName, definedLine, paramCount, isVararg, chunkName
-					elseif a == ENV_SENTINEL then
-						if b ~= nil then
-							upvalues[myEnvIndex] = adoptEnvironment(b)
-						end
-						return upvalues[myEnvIndex]
+					if a == INFO_SENTINEL or a == ENV_SENTINEL then
+						return special(upvalues, a, b)
 					end
-					return protect(run, a, b)
+					return protect(run, upvalues, a, b)
 				end
-			else
+			elseif paramCount == 3 then
 				entry = function(a, b, c)
 					if CALLEE == entry or SITES[info(2, "f")] ~= nil then
 						CALLEE = nil
@@ -7079,23 +7290,191 @@ local function newCompiler(chunkName, usesClasses)
 						end
 						return
 					end
-					if a == INFO_SENTINEL then
-						return shortName, definedLine, paramCount, isVararg, chunkName
-					elseif a == ENV_SENTINEL then
-						if b ~= nil then
-							upvalues[myEnvIndex] = adoptEnvironment(b)
-						end
-						return upvalues[myEnvIndex]
+					if a == INFO_SENTINEL or a == ENV_SENTINEL then
+						return special(upvalues, a, b)
 					end
-					return protect(run, a, b, c)
+					return protect(run, upvalues, a, b, c)
+				end
+			elseif paramCount == 4 then
+				entry = function(a, b, c, d)
+					if CALLEE == entry or SITES[info(2, "f")] ~= nil then
+						CALLEE = nil
+						local r = { upvalues, false, false, a, b, c, d }
+						for i = 1, capturedCount do
+							local slot = capturedParams[i]
+							r[slot] = { r[slot] }
+						end
+
+						for i = 1, statementCount do
+							local signal = statements[i](r)
+							if signal == RETURN_ONE then
+								return r[RESULT]
+							elseif signal == RETURN_MANY then
+								local values = r[RESULT]
+								return unpack(values, 1, values.n)
+							end
+						end
+						if tail then
+							return tail(r)
+						elseif tailCond then
+							if tailCond(r) then
+								return thenValue(r)
+							end
+							return elseValue(r)
+						end
+						return
+					end
+					if a == INFO_SENTINEL or a == ENV_SENTINEL then
+						return special(upvalues, a, b)
+					end
+					return protect(run, upvalues, a, b, c, d)
+				end
+			elseif paramCount == 5 then
+				entry = function(a, b, c, d, e)
+					if CALLEE == entry or SITES[info(2, "f")] ~= nil then
+						CALLEE = nil
+						local r = { upvalues, false, false, a, b, c, d, e }
+						for i = 1, capturedCount do
+							local slot = capturedParams[i]
+							r[slot] = { r[slot] }
+						end
+
+						for i = 1, statementCount do
+							local signal = statements[i](r)
+							if signal == RETURN_ONE then
+								return r[RESULT]
+							elseif signal == RETURN_MANY then
+								local values = r[RESULT]
+								return unpack(values, 1, values.n)
+							end
+						end
+						if tail then
+							return tail(r)
+						elseif tailCond then
+							if tailCond(r) then
+								return thenValue(r)
+							end
+							return elseValue(r)
+						end
+						return
+					end
+					if a == INFO_SENTINEL or a == ENV_SENTINEL then
+						return special(upvalues, a, b)
+					end
+					return protect(run, upvalues, a, b, c, d, e)
+				end
+			elseif paramCount == 6 then
+				entry = function(a, b, c, d, e, f)
+					if CALLEE == entry or SITES[info(2, "f")] ~= nil then
+						CALLEE = nil
+						local r = { upvalues, false, false, a, b, c, d, e, f }
+						for i = 1, capturedCount do
+							local slot = capturedParams[i]
+							r[slot] = { r[slot] }
+						end
+
+						for i = 1, statementCount do
+							local signal = statements[i](r)
+							if signal == RETURN_ONE then
+								return r[RESULT]
+							elseif signal == RETURN_MANY then
+								local values = r[RESULT]
+								return unpack(values, 1, values.n)
+							end
+						end
+						if tail then
+							return tail(r)
+						elseif tailCond then
+							if tailCond(r) then
+								return thenValue(r)
+							end
+							return elseValue(r)
+						end
+						return
+					end
+					if a == INFO_SENTINEL or a == ENV_SENTINEL then
+						return special(upvalues, a, b)
+					end
+					return protect(run, upvalues, a, b, c, d, e, f)
+				end
+			elseif paramCount == 7 then
+				entry = function(a, b, c, d, e, f, g)
+					if CALLEE == entry or SITES[info(2, "f")] ~= nil then
+						CALLEE = nil
+						local r = { upvalues, false, false, a, b, c, d, e, f, g }
+						for i = 1, capturedCount do
+							local slot = capturedParams[i]
+							r[slot] = { r[slot] }
+						end
+
+						for i = 1, statementCount do
+							local signal = statements[i](r)
+							if signal == RETURN_ONE then
+								return r[RESULT]
+							elseif signal == RETURN_MANY then
+								local values = r[RESULT]
+								return unpack(values, 1, values.n)
+							end
+						end
+						if tail then
+							return tail(r)
+						elseif tailCond then
+							if tailCond(r) then
+								return thenValue(r)
+							end
+							return elseValue(r)
+						end
+						return
+					end
+					if a == INFO_SENTINEL or a == ENV_SENTINEL then
+						return special(upvalues, a, b)
+					end
+					return protect(run, upvalues, a, b, c, d, e, f, g)
+				end
+			else
+				entry = function(a, b, c, d, e, f, g, h)
+					if CALLEE == entry or SITES[info(2, "f")] ~= nil then
+						CALLEE = nil
+						local r = { upvalues, false, false, a, b, c, d, e, f, g, h }
+						for i = 1, capturedCount do
+							local slot = capturedParams[i]
+							r[slot] = { r[slot] }
+						end
+
+						for i = 1, statementCount do
+							local signal = statements[i](r)
+							if signal == RETURN_ONE then
+								return r[RESULT]
+							elseif signal == RETURN_MANY then
+								local values = r[RESULT]
+								return unpack(values, 1, values.n)
+							end
+						end
+						if tail then
+							return tail(r)
+						elseif tailCond then
+							if tailCond(r) then
+								return thenValue(r)
+							end
+							return elseValue(r)
+						end
+						return
+					end
+					if a == INFO_SENTINEL or a == ENV_SENTINEL then
+						return special(upvalues, a, b)
+					end
+					return protect(run, upvalues, a, b, c, d, e, f, g, h)
 				end
 			end
 
-			local variant = if isVararg or paramCount > 3 then 4 else paramCount
+			local variant = if isVararg or paramCount > 8 then 9 else paramCount
 			if not ENTRY_KNOWN[variant] then
 				ENTRY_KNOWN[variant] = true
 				ENTRY_LINES[info(entry, "l")] = true
 				RUN_LINE = info(run, "l")
+			end
+			if canShare then
+				sharedEntry, sharedUpvalues = entry, upvalues
 			end
 			return entry
 		end

@@ -286,6 +286,11 @@ local function write(path, contents)
 	if not fs.isDir(folder) then
 		fs.writeDir(folder)
 	end
+	-- Roblox compiles a module to native code only when it says --!native.
+	-- Every function gets it: marking just some with @native would leave
+	-- the rest of the module interpreted under the luau CLI and Lune.
+	assert(string.sub(contents, 1, 14) == "--!optimize 2\n", path .. ": expected --!optimize 2 first")
+	contents = "--!native\n" .. contents
 	fs.writeFile(path, contents)
 	print(("%-28s %6d lines"):format(path, select(2, string.gsub(contents, "\n", ""))))
 end

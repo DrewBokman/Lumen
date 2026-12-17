@@ -3158,6 +3158,9 @@ local function newCompiler(chunkName, usesClasses)
 	end
 
 	-- The frame slot of a plain (not captured) local, or nil.
+	-- Field names read through `adapt` (see compileIndex).
+	local FENV_KEYS = { getfenv = true, setfenv = true }
+
 	local function localSlot(node)
 		if node.k == "LocalVar" and not node.var.captured then
 			return node.var.slot
@@ -3438,7 +3441,7 @@ local function newCompiler(chunkName, usesClasses)
 	--   3, upvalueIndex, keySlot  upvalue indexed by a plain local
 	-- Returns nil for anything else.
 	local function simpleIndex(node)
-		if node.k ~= "Index" then
+		if node.k ~= "Index" or (node.key.k == "Const" and FENV_KEYS[node.key.value]) then
 			return nil
 		end
 		local tableSlot, keySlot = localSlot(node.obj), localSlot(node.key)
@@ -3454,6 +3457,14 @@ local function newCompiler(chunkName, usesClasses)
 
 	local function compileIndex(node)
 		local objNode, keyNode = node.obj, node.key
+		if keyNode.k == "Const" and FENV_KEYS[keyNode.value] then
+			-- env.getfenv, _G.setfenv: the real functions do not know script
+			-- functions, so these give the stand-ins, as the bare names do.
+			local obj, key = compileExpr(objNode), keyNode.value
+			return function(r)
+				return adapt(key, obj(r)[key])
+			end
+		end
 		local objSlot = localSlot(objNode)
 		if keyNode.k == "Const" then
 			local key = keyNode.value
@@ -4129,7 +4140,7 @@ local function newCompiler(chunkName, usesClasses)
 		end
 
 		-- Callee is a constant field of a local or upvalue table: lib.f(x), t[1](x).
-		if fnNode.k == "Index" and fnNode.key.k == "Const" and n >= 1 and n <= 3 then
+		if fnNode.k == "Index" and fnNode.key.k == "Const" and n >= 1 and n <= 3 and not FENV_KEYS[fnNode.key.value] then
 			local key = fnNode.key.value
 			local tableSlot = localSlot(fnNode.obj)
 			if tableSlot then

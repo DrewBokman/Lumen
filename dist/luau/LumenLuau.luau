@@ -5734,6 +5734,9 @@ local LumenVM = (function()
 				if type(target) ~= "function" and type(target) ~= "number" then
 					error("invalid argument #1 to 'info' (function or level expected)", 2)
 				end
+				if type(target) == "number" and target < 0 then
+					error("invalid argument #1 to 'info' (level can't be negative)", 2)
+				end
 				error("missing argument #2 to 'info' (string expected)", 2)
 			end
 			if type(target) == "function" then
@@ -7341,7 +7344,11 @@ local LumenVM = (function()
 		local function fieldAfter(j, a, from)
 			local insn = code[j]
 			if insn and band(insn, 255) == OP.GETTABLEKS and band(rshift(insn, 16), 255) == a and sameLine(from, j) then
-				return band(rshift(insn, 8), 255) + R, k[code[j + 1] + 1], resolve(j + 2)
+				local key = k[code[j + 1] + 1]
+				if key == "getfenv" or key == "setfenv" then
+					return nil -- read through adapt, by the instruction's own closure
+				end
+				return band(rshift(insn, 8), 255) + R, key, resolve(j + 2)
 			end
 			return nil
 		end
@@ -7474,7 +7481,10 @@ local LumenVM = (function()
 			elseif op == OP.GETTABLEKS or op == OP.GETUDATAKS then
 				local key = k[(if op == OP.GETUDATAKS then band(aux, 0xffff) else aux) + 1]
 				local ra2, key2, after = fieldAfter(i + 2, a, i)
-				if ra2 then -- `a.b.c`
+				if key == "getfenv" or key == "setfenv" then
+					-- env.getfenv, _G.setfenv: the stand-ins, as for the bare names.
+					fn = function(s) s[ra] = adapt(key, s[rb][key]) return nxt end
+				elseif ra2 then -- `a.b.c`
 					fn = function(s) local v = s[rb][key] s[ra] = v s[ra2] = v[key2] return after end
 					fixedTo = after
 				else

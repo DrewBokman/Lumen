@@ -325,6 +325,9 @@ local function infoStandIn(native)
 			if type(target) ~= "function" and type(target) ~= "number" then
 				error("invalid argument #1 to 'info' (function or level expected)", 2)
 			end
+			if type(target) == "number" and target < 0 then
+				error("invalid argument #1 to 'info' (level can't be negative)", 2)
+			end
 			error("missing argument #2 to 'info' (string expected)", 2)
 		end
 		if type(target) == "function" then

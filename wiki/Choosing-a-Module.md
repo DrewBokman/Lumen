@@ -53,7 +53,7 @@ flowchart TD
 | Made by | `Lumen.toBytecode` | `LumenLuau.compile`, `luau-compile`, Lune |
 | Read by | Lumen only | LumenVM, LumenLuau, native Luau, other Luau tools |
 | Size (1,050-line script) | **36 KB** | 54 KB |
-| Load time | 13 ms | **4.4 ms** (~3× faster) |
+| Load time | 20 ms | **5.0 ms** (~4× faster) |
 | What it is | Lumen's syntax tree, saved | Luau's own compiler format |
 
 > [!NOTE]
@@ -79,9 +79,9 @@ interpreted, as Roblox runs scripts):
 | Your situation | Pick |
 |---|---|
 | Compile once, run once | `Lumen(source)` — making bytecode then loading it takes longer than compiling directly. |
-| Compile on the server, load on clients | **Lumen** bytecode: saves about a third of each load (13 ms vs 20) and keeps Lumen's running speed. |
+| Compile on the server, load on clients | **Lumen** bytecode: saves about 40% of each load (20 ms vs 35) and keeps Lumen's running speed. |
 | Many saved scripts, each loaded often and run briefly | **LumenLuau**: its bytecode loads 3× faster, which can outweigh slower running. |
-| Code that runs for a long time | **Lumen**: its 1.4× lead (up to 1.8× on varargs and string methods) keeps growing. |
+| Code that runs for a long time | **Lumen**: its 1.4× lead (up to 2× on caught errors and iteration) keeps growing. |
 | You need real Luau bytecode | **LumenLuau** to make it, **LumenVM** to run it. |
 
 ---

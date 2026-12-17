@@ -144,7 +144,7 @@ See [Bytecode](Bytecode).
 Lumen is tested to behave like native Luau, not just to run the same
 programs:
 
-- **Same results** on all 103 conformance snippets, in every module, in a
+- **Same results** on all 126 conformance snippets, in every module, in a
   plain and a Roblox-like environment.
 - **Same evaluation order**: operands left to right, method lookup after
   arguments, assignment targets before values.
@@ -166,9 +166,9 @@ programs:
 
 ## Performance
 
-- Compiles about **3×** faster than Yueliang, and **45–70×** faster than the
+- Compiles about **2.3×** faster than Yueliang, and about **24×** faster than the
   real Luau compiler transpiled to Luau.
-- Runs **4–7×** faster than FiOne; LumenVM runs Luau bytecode about **4×**
+- Runs about **4×** faster than FiOne overall; LumenVM runs Luau bytecode about **4×**
   faster than Fiu and loads it about **2×** faster.
 - Zero-cost error locations: nothing extra runs until an error is raised.
 - About **10,000** calls of recursion depth (Yueliang + FiOne: ~6,600).

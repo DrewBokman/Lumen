@@ -51,7 +51,7 @@ There are two ways to run a script here, and two bytecode formats.
   the closure tree for the whole script.
 - **Luau bytecode** (`LumenLuau.compile`) is the format of Luau's own
   compiler, which native Luau, LumenVM and other Luau tools load. It is
-  larger, but it loads about 3× faster: it is flat and simple to read, and
+  larger, but it loads about 4× faster: it is flat and simple to read, and
   LumenVM builds a function's closures only when the function first runs.
 
 Bytecode changes how long a script takes to get ready, never how fast it
@@ -76,12 +76,12 @@ What this means in practice:
 
 - **Compile once, run once:** call `Lumen(source)`. Making bytecode and then
   loading it takes longer than compiling directly.
-- **Compile on the server, load on clients:** Lumen bytecode saves about a
-  third of each load (13 ms against 20) and keeps Lumen's running speed.
+- **Compile on the server, load on clients:** Lumen bytecode saves about
+  40% of each load (20 ms against 35) and keeps Lumen's running speed.
 - **Many saved scripts, each loaded often and run briefly:** LumenLuau's
-  bytecode loads 3× faster, which can outweigh its slower running.
-- **Code that runs for a long time:** Lumen. Its 1.4× lead (up to 1.8× on
-  varargs and string methods) is the difference that keeps growing.
+  bytecode loads 4× faster, which can outweigh its slower running.
+- **Code that runs for a long time:** Lumen. Its 1.4× lead (up to 2× on
+  caught errors and iteration) is the difference that keeps growing.
 - **You need real Luau bytecode:** LumenLuau to make it, LumenVM to run it.
 
 All four pass every test and behave the same: errors name the script's
@@ -91,9 +91,9 @@ script's own functions.
 
 ## Why Lumen
 
-- **Fast to compile.** About 3× faster than Yueliang, and 45–70× faster than
+- **Fast to compile.** About 2.3× faster than Yueliang, and about 24× faster than
   loaders built on the real Luau compiler transpiled to Luau.
-- **Fast to run.** 4–7× faster than FiOne, because scripts become closures
+- **Fast to run.** About 4× faster than FiOne overall (2.5–8.5× by workload), because scripts become closures
   instead of bytecode decoded by an interpreter loop. On Luau bytecode,
   LumenVM is about 4× faster than Fiu, the interpreter other Luau-in-Luau
   loaders use.
@@ -281,44 +281,46 @@ LumenLuau instead:
 ## Benchmarks
 
 <!-- benchmark:start -->
-|  | Native | **Lumen** | **LumenLuau** | **LumenLite** | **LumenVM** (Luau bytecode) | Adonis (Yueliang + FiOne) | LuauVM | vLuau |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Compile a 1,050-line script | 3.6 | 20 | 39 | 21 | 7.9 | 66 | 1,369 | 939 |
-| That script: compile it to bytecode | 3.5 | 24 | 35 | – | 3.5 | – | – | – |
-| That script: bytecode size | 53 KB | 36 KB | 54 KB | – | 53 KB | – | – | – |
-| That script: load it from bytecode | 0.06 | 13 | 4.4 | – | 4.3 | – | – | – |
-| Cold start: compile and run a 15-line script once | 0.05 | 0.19 | 0.63 | 0.27 | 0.37 | 0.71 | 13 | 9.4 |
-| Closures and method calls | 18 | 191 | 236 | 202 | 232 | 1,159 | 1,510 | 1,303 |
-| Recursive fib(24) | 4.8 | 61 | 80 | 57 | 81 | 389 | 500 | 434 |
-| Caught errors | 194 | 458 | 464 | 466 | 466 | 2,520 | 2,597 | 481 |
-| Tight arithmetic loop | 37 | 245 | 365 | 249 | 367 | 1,276 | 2,242 | 2,248 |
-| Strings | 25 | 64 | 102 | 68 | 100 | 251 | 416 | 408 |
-| Tables | 24 | 153 | 200 | 156 | 201 | 613 | 863 | 845 |
-| Module-level table used in a function | 10 | 142 | 242 | 145 | 95 | 1,039 | 1,411 | 1,270 |
-| Inheritance and method dispatch | 21 | 132 | 186 | 134 | 190 | – | 1,122 | 989 |
-| Sort with a script comparator | 37 | 554 | 699 | 558 | 737 | 2,040 | 2,445 | 2,092 |
-| Coroutines (resume and yield) | 68 | 93 | 112 | 93 | 112 | 259 | 324 | 314 |
-| Varargs and select | 8.9 | 170 | 298 | 171 | 302 | 677 | 1,138 | 1,128 |
-| Iteration (pairs, ipairs, next) | 9.8 | 95 | 149 | 97 | 150 | 330 | 538 | 559 |
-| Floating-point math | 37 | 355 | 499 | 353 | 448 | 1,285 | 2,073 | 2,048 |
-| String methods | 23 | 63 | 107 | 62 | 107 | – | 322 | 324 |
-| Large code: compile `Lumen.luau` (5,423 lines of modern Luau) | 13 | 47 | 87 | 47 | 27 | can't parse | 3,580 | 2,663 |
-| Large code: that `Lumen.luau` compiling the 1,050-line script | 17 | 181 | 238 | 181 | 178 | – | 737 | failed |
-| Large code: that `Lumen.luau` running fib(18) | 3.1 | 47 | 62 | 49 | 60 | – | 234 | failed |
-| Time to `require` the module | – | 16 | 16 | 12 | 7.1 | 18 | 320 | 339 |
-| Tests passed (out of 103) | – | 103 | 103 | 103 | 103 | 75 | 89 | 90 |
-| Deepest recursion | 19,994 | 9,991 | 9,991 | 9,991 | 9,991 | 6,662 | 6,663 | 19,993 |
+|  | Native | **Lumen** | **LumenLuau** | **LumenLite** | **LumenVM** (Luau bytecode) | Adonis (Yueliang + FiOne) | vLuau |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Compile a 1,050-line script | 5.2 | 35 | 55 | 35 | 11 | 82 | 841 |
+| That script: compile it to bytecode | 5.1 | 38 | 49 | – | 5.5 | – | – |
+| That script: bytecode size | 53 KB | 36 KB | 52 KB | – | 53 KB | – | – |
+| That script: load it from bytecode | 0.08 | 20 | 5.0 | – | 5.1 | – | – |
+| Cold start: compile and run a 15-line script once | 0.07 | 0.34 | 0.93 | 0.85 | 0.53 | 0.85 | 8.5 |
+| Closures and method calls | 18 | 191 | 256 | 203 | 259 | 1,196 | 1,471 |
+| Recursive fib(24) | 5.2 | 57 | 92 | 60 | 92 | 451 | 535 |
+| Caught errors | 28 | 75 | 155 | 77 | 154 | 584 | 348 |
+| Tight arithmetic loop | 37 | 266 | 350 | 292 | 346 | 1,151 | 2,882 |
+| Strings | 53 | 97 | 124 | 86 | 120 | 246 | 539 |
+| Tables | 35 | 142 | 186 | 146 | 200 | 519 | 1,078 |
+| Module-level table used in a function | 7.3 | 131 | 253 | 136 | 83 | 1,107 | 1,607 |
+| Inheritance and method dispatch | 20 | 133 | 217 | 140 | 214 | – | 1,305 |
+| Sort with a script comparator | 50 | 663 | 813 | 668 | 821 | 2,408 | 2,426 |
+| Coroutines (resume and yield) | 81 | 92 | 115 | 92 | 112 | 250 | 361 |
+| Varargs and select | 21 | 181 | 324 | 177 | 300 | 721 | 1,332 |
+| Iteration (pairs, ipairs, next) | 37 | 76 | 153 | 81 | 144 | 336 | 669 |
+| Floating-point math | 38 | 351 | 505 | 353 | 416 | 1,153 | 2,823 |
+| String methods | 30 | 75 | 128 | 73 | 114 | – | 412 |
+| Large code: compile `Lumen.luau` (8,570 lines of modern Luau) | 25 | 159 | 242 | 156 | 52 | can't parse | 3,204 |
+| Large code: that `Lumen.luau` compiling the 1,050-line script | 32 | 270 | 367 | 254 | 317 | – | failed |
+| Large code: that `Lumen.luau` running fib(18) | 3.1 | 40 | 63 | 41 | 68 | – | failed |
+| Time to `require` the module | – | 30 | 27 | 26 | 12 | 29 | 721 |
+| Tests passed (out of 126) | – | 126 | 126 | 126 | 126 | 83 | 108 |
+| Deepest recursion | 19,994 | 9,993 | 9,991 | 9,993 | 9,991 | 6,662 | 19,993 |
 
-_Generated by `lune run tests/benchmark` on 2026-12-13. Interpreted (native code generation off), as Roblox runs ordinary scripts. Times in milliseconds, lower is better: best of 3 runs, or of 5 for compiling. Tests are the snippets in `tests/cases.luau`, compared with native Luau. No script or loader here can turn off Luau's fast built-ins for the others (see the top of `tests/benchmark.luau`)._
+_Generated by `lune run tests/benchmark` on 2026-12-17. Interpreted (native code generation off), as Roblox runs ordinary scripts. Times in milliseconds, lower is better: best of 3 runs, or of 5 for compiling. Tests are the snippets in `tests/cases.luau`, compared with native Luau. No script or loader here can turn off Luau's fast built-ins for the others (see the top of `tests/benchmark.luau`)._
+
+_Not included in this run: LuauVM. Download them with `lune run tests/fetch-competitors`._
 <!-- benchmark:end -->
 
 **Reading the table.** Lumen and LumenLite share a compiler, so they run at
 the same speed. LumenLuau and LumenVM share a runtime, so they do too.
 LumenVM's column runs bytecode from Luau's own compiler (native code, at
 `-O2`, which also inlines small functions: hence its lead on "Module-level
-table"), so its compile row is mostly Luau's. LuauVM and vLuau run the real
+table"), so its compile row is mostly Luau's. vLuau runs the real
 Luau compiler, transpiled to Luau (LuauCeption), with the Fiu bytecode
-interpreter. Adonis fails two of the workloads. For what the numbers mean
+interpreter; LuauVM is built the same way and was not part of this run. Adonis fails two of the workloads. For what the numbers mean
 when choosing a module, see [Which module?](#which-module).
 
 `tests/bytecode-benchmark.luau` compares Luau bytecode runners alone: native

@@ -182,7 +182,9 @@ WORKLOADS = [
 def main():
     columns, rows = read_table()
     OUT.mkdir(parents=True, exist_ok=True)
-    order = ["Native", "Lumen", "LumenLite", "LumenVM", "LumenLuau", "Adonis", "vLuau", "LuauVM"]
+    # A loader the benchmark run did not include has no column.
+    order = [n for n in ["Native", "Lumen", "LumenLite", "LumenVM", "LumenLuau", "Adonis", "vLuau", "LuauVM"] if n in columns]
+    off_scale = [n for n in ("vLuau", "LuauVM") if n in columns]
 
     # 1. Compiling a 1,050-line script.
     compile_row = rows["Compile a 1,050-line script"]
@@ -196,8 +198,9 @@ def main():
         items,
         unit=" ms",
         legend=LEGEND,
-        note=f"Off this scale: vLuau {fmt(compile_row['vLuau'])} ms and LuauVM {fmt(compile_row['LuauVM'])} ms "
-        "(the real Luau compiler transpiled to Luau).",
+        note="Off this scale: "
+        + " and ".join(f"{n} {fmt(compile_row[n])} ms" for n in off_scale)
+        + " (the real Luau compiler transpiled to Luau).",
     )
 
     # 2. Total running time over the workloads every loader finishes.

@@ -7,7 +7,7 @@ compiler with their own virtual machines. LuauCompila ships two: a plain
 `VM`, and `BakedVM`, which has a generated handler for each instruction
 variant.
 
-For Adonis (Yueliang + FiOne), LuauVM and vLuau, see
+For Adonis (Yueliang + FiOne) and vLuau, see
 [Performance](Performance).
 
 ## At a glance

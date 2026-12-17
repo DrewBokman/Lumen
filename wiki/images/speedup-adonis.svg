@@ -5,52 +5,54 @@
 <text x="24" y="56" font-size="13" fill="#666666">Adonis's time divided by Lumen's, per workload; higher is better</text>
 <line x1="304.0" y1="82" x2="304.0" y2="496" stroke="#e6e6e6" stroke-width="1"/>
 <text x="304.0" y="514" font-size="11.5" fill="#666666" text-anchor="middle">0×</text>
-<line x1="410.5" y1="82" x2="410.5" y2="496" stroke="#e6e6e6" stroke-width="1"/>
-<text x="410.5" y="514" font-size="11.5" fill="#666666" text-anchor="middle">2×</text>
-<line x1="517.0" y1="82" x2="517.0" y2="496" stroke="#e6e6e6" stroke-width="1"/>
-<text x="517.0" y="514" font-size="11.5" fill="#666666" text-anchor="middle">4×</text>
-<line x1="623.5" y1="82" x2="623.5" y2="496" stroke="#e6e6e6" stroke-width="1"/>
-<text x="623.5" y="514" font-size="11.5" fill="#666666" text-anchor="middle">6×</text>
+<line x1="389.2" y1="82" x2="389.2" y2="496" stroke="#e6e6e6" stroke-width="1"/>
+<text x="389.2" y="514" font-size="11.5" fill="#666666" text-anchor="middle">2×</text>
+<line x1="474.4" y1="82" x2="474.4" y2="496" stroke="#e6e6e6" stroke-width="1"/>
+<text x="474.4" y="514" font-size="11.5" fill="#666666" text-anchor="middle">4×</text>
+<line x1="559.6" y1="82" x2="559.6" y2="496" stroke="#e6e6e6" stroke-width="1"/>
+<text x="559.6" y="514" font-size="11.5" fill="#666666" text-anchor="middle">6×</text>
+<line x1="644.8" y1="82" x2="644.8" y2="496" stroke="#e6e6e6" stroke-width="1"/>
+<text x="644.8" y="514" font-size="11.5" fill="#666666" text-anchor="middle">8×</text>
 <line x1="730.0" y1="82" x2="730.0" y2="496" stroke="#e6e6e6" stroke-width="1"/>
-<text x="730.0" y="514" font-size="11.5" fill="#666666" text-anchor="middle">8×</text>
+<text x="730.0" y="514" font-size="11.5" fill="#666666" text-anchor="middle">10×</text>
 <text x="292" y="109.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Module-level table used in a function</text>
-<path d="M304.0,95.0 H689.6 Q693.6,95.0 693.6,99.0 V111.0 Q693.6,115.0 689.6,115.0 H304.0 Z" fill="#257de0"/>
-<text x="700.6" y="109.5" font-size="12.5" fill="#191919">7.3×</text>
+<path d="M304.0,95.0 H660.0 Q664.0,95.0 664.0,99.0 V111.0 Q664.0,115.0 660.0,115.0 H304.0 Z" fill="#257de0"/>
+<text x="671.0" y="109.5" font-size="12.5" fill="#191919">8.5×</text>
 <text x="292" y="143.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Recursive fib(24)</text>
-<path d="M304.0,129.0 H639.6 Q643.6,129.0 643.6,133.0 V145.0 Q643.6,149.0 639.6,149.0 H304.0 Z" fill="#257de0"/>
-<text x="650.6" y="143.5" font-size="12.5" fill="#191919">6.4×</text>
-<text x="292" y="177.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Closures and method calls</text>
-<path d="M304.0,163.0 H623.1 Q627.1,163.0 627.1,167.0 V179.0 Q627.1,183.0 623.1,183.0 H304.0 Z" fill="#257de0"/>
-<text x="634.1" y="177.5" font-size="12.5" fill="#191919">6.1×</text>
-<text x="292" y="211.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Caught errors</text>
-<path d="M304.0,197.0 H593.0 Q597.0,197.0 597.0,201.0 V213.0 Q597.0,217.0 593.0,217.0 H304.0 Z" fill="#257de0"/>
-<text x="604.0" y="211.5" font-size="12.5" fill="#191919">5.5×</text>
-<text x="292" y="245.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Tight arithmetic loop</text>
-<path d="M304.0,231.0 H577.3 Q581.3,231.0 581.3,235.0 V247.0 Q581.3,251.0 577.3,251.0 H304.0 Z" fill="#257de0"/>
-<text x="588.3" y="245.5" font-size="12.5" fill="#191919">5.2×</text>
-<text x="292" y="279.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Tables</text>
-<path d="M304.0,265.0 H513.3 Q517.3,265.0 517.3,269.0 V281.0 Q517.3,285.0 513.3,285.0 H304.0 Z" fill="#257de0"/>
-<text x="524.3" y="279.5" font-size="12.5" fill="#191919">4.0×</text>
+<path d="M304.0,129.0 H637.1 Q641.1,129.0 641.1,133.0 V145.0 Q641.1,149.0 637.1,149.0 H304.0 Z" fill="#257de0"/>
+<text x="648.1" y="143.5" font-size="12.5" fill="#191919">7.9×</text>
+<text x="292" y="177.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Caught errors</text>
+<path d="M304.0,163.0 H631.7 Q635.7,163.0 635.7,167.0 V179.0 Q635.7,183.0 631.7,183.0 H304.0 Z" fill="#257de0"/>
+<text x="642.7" y="177.5" font-size="12.5" fill="#191919">7.8×</text>
+<text x="292" y="211.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Closures and method calls</text>
+<path d="M304.0,197.0 H566.8 Q570.8,197.0 570.8,201.0 V213.0 Q570.8,217.0 566.8,217.0 H304.0 Z" fill="#257de0"/>
+<text x="577.8" y="211.5" font-size="12.5" fill="#191919">6.3×</text>
+<text x="292" y="245.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Iteration</text>
+<path d="M304.0,231.0 H488.3 Q492.3,231.0 492.3,235.0 V247.0 Q492.3,251.0 488.3,251.0 H304.0 Z" fill="#257de0"/>
+<text x="499.3" y="245.5" font-size="12.5" fill="#191919">4.4×</text>
+<text x="292" y="279.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Tight arithmetic loop</text>
+<path d="M304.0,265.0 H484.3 Q488.3,265.0 488.3,269.0 V281.0 Q488.3,285.0 484.3,285.0 H304.0 Z" fill="#257de0"/>
+<text x="495.3" y="279.5" font-size="12.5" fill="#191919">4.3×</text>
 <text x="292" y="313.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Varargs and select</text>
-<path d="M304.0,299.0 H512.1 Q516.1,299.0 516.1,303.0 V315.0 Q516.1,319.0 512.1,319.0 H304.0 Z" fill="#257de0"/>
-<text x="523.1" y="313.5" font-size="12.5" fill="#191919">4.0×</text>
-<text x="292" y="347.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Strings</text>
-<path d="M304.0,333.0 H508.8 Q512.8,333.0 512.8,337.0 V349.0 Q512.8,353.0 508.8,353.0 H304.0 Z" fill="#257de0"/>
-<text x="519.8" y="347.5" font-size="12.5" fill="#191919">3.9×</text>
+<path d="M304.0,299.0 H469.7 Q473.7,299.0 473.7,303.0 V315.0 Q473.7,319.0 469.7,319.0 H304.0 Z" fill="#257de0"/>
+<text x="480.7" y="313.5" font-size="12.5" fill="#191919">4.0×</text>
+<text x="292" y="347.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Tables</text>
+<path d="M304.0,333.0 H455.7 Q459.7,333.0 459.7,337.0 V349.0 Q459.7,353.0 455.7,353.0 H304.0 Z" fill="#257de0"/>
+<text x="466.7" y="347.5" font-size="12.5" fill="#191919">3.7×</text>
 <text x="292" y="381.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Sort with a script comparator</text>
-<path d="M304.0,367.0 H496.1 Q500.1,367.0 500.1,371.0 V383.0 Q500.1,387.0 496.1,387.0 H304.0 Z" fill="#257de0"/>
-<text x="507.1" y="381.5" font-size="12.5" fill="#191919">3.7×</text>
+<path d="M304.0,367.0 H454.7 Q458.7,367.0 458.7,371.0 V383.0 Q458.7,387.0 454.7,387.0 H304.0 Z" fill="#257de0"/>
+<text x="465.7" y="381.5" font-size="12.5" fill="#191919">3.6×</text>
 <text x="292" y="415.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Floating-point math</text>
-<path d="M304.0,401.0 H492.8 Q496.8,401.0 496.8,405.0 V417.0 Q496.8,421.0 492.8,421.0 H304.0 Z" fill="#257de0"/>
-<text x="503.8" y="415.5" font-size="12.5" fill="#191919">3.6×</text>
-<text x="292" y="449.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Iteration</text>
-<path d="M304.0,435.0 H485.0 Q489.0,435.0 489.0,439.0 V451.0 Q489.0,455.0 485.0,455.0 H304.0 Z" fill="#257de0"/>
-<text x="496.0" y="449.5" font-size="12.5" fill="#191919">3.5×</text>
-<text x="292" y="483.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Coroutines</text>
-<path d="M304.0,469.0 H448.3 Q452.3,469.0 452.3,473.0 V485.0 Q452.3,489.0 448.3,489.0 H304.0 Z" fill="#257de0"/>
-<text x="459.3" y="483.5" font-size="12.5" fill="#191919">2.8×</text>
-<line x1="357.2" y1="82" x2="357.2" y2="496" stroke="#666666" stroke-width="1.5" stroke-dasharray="6 4"/>
-<text x="362.2" y="79" font-size="11.5" fill="#666666">same speed</text>
+<path d="M304.0,401.0 H439.9 Q443.9,401.0 443.9,405.0 V417.0 Q443.9,421.0 439.9,421.0 H304.0 Z" fill="#257de0"/>
+<text x="450.9" y="415.5" font-size="12.5" fill="#191919">3.3×</text>
+<text x="292" y="449.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Coroutines</text>
+<path d="M304.0,435.0 H415.8 Q419.8,435.0 419.8,439.0 V451.0 Q419.8,455.0 415.8,455.0 H304.0 Z" fill="#257de0"/>
+<text x="426.8" y="449.5" font-size="12.5" fill="#191919">2.7×</text>
+<text x="292" y="483.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Strings</text>
+<path d="M304.0,469.0 H408.0 Q412.0,469.0 412.0,473.0 V485.0 Q412.0,489.0 408.0,489.0 H304.0 Z" fill="#257de0"/>
+<text x="419.0" y="483.5" font-size="12.5" fill="#191919">2.5×</text>
+<line x1="346.6" y1="82" x2="346.6" y2="496" stroke="#666666" stroke-width="1.5" stroke-dasharray="6 4"/>
+<text x="351.6" y="79" font-size="11.5" fill="#666666">same speed</text>
 <line x1="304" y1="82" x2="304" y2="496" stroke="#bdbdbd" stroke-width="1"/>
 <text x="24" y="546" font-size="11.5" fill="#666666">Adonis fails the other two workloads (inheritance and string methods).</text>
 </svg>

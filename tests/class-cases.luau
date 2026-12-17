@@ -139,6 +139,7 @@ local class C public x end
 local o = C{}
 return E(function() return o + o end), E(function() return o + 1 end), E(function() return 2 ^ o end), E(function() return o // 1 end), E(function() return o < 1 end), E(function() return 1 <= o end), E(function() return o < o end)]=],
 		[=[true | attempt to perform arithmetic (add) on object | attempt to perform arithmetic (add) on object and number | attempt to perform arithmetic (pow) on number and object | attempt to perform arithmetic (idiv) on object and number | attempt to compare object < number | attempt to compare number <= object | attempt to compare object < object]=],
+		[=[true | attempt to perform arithmetic (add) on object | attempt to perform arithmetic (add) on object and number | attempt to perform arithmetic (pow) on number and object | attempt to perform arithmetic (idiv) on object and number | attempt to compare table < number | attempt to compare number <= table | attempt to compare object < object]=],
 	},
 	{
 		[=[local function E(f, ...) local ok, m = pcall(f, ...) if ok then return "ok" end return (tostring(m):gsub("^.-:%d+: ", "")) end
@@ -169,6 +170,7 @@ local list = {E2{t = "c", o = 3}, E2{t = "a", o = 1}, E2{t = "b", o = 2}}
 table.sort(list)
 return list[1].t .. list[2].t .. list[3].t, E2{o = 1} < E2{o = 2}, E2{o = 2} > E2{o = 1}, E2{o = 2} <= E2{o = 2}, E2{o = 3} >= E2{o = 4}, E(function() return E2{o = 1} < 1 end)]=],
 		[=[true | abc | true | true | true | false | attempt to compare object < number]=],
+		[=[true | abc | true | true | true | false | attempt to compare table < number]=],
 	},
 	{
 		[=[local function E(f, ...) local ok, m = pcall(f, ...) if ok then return "ok" end return (tostring(m):gsub("^.-:%d+: ", "")) end

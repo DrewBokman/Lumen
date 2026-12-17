@@ -2868,10 +2868,161 @@ local function analyze(main)
 	return fenvUsed
 end
 
+-- Classes. Luau has no released bytecode for them, so class syntax becomes
+-- ordinary code that calls LumenVM's class runtime: LumenVM gives a LOADK
+-- of CLASS_RUNTIME_KEY that runtime, and one of a CLASS_CELL_PREFIX string
+-- a table of its own, where a declaration keeps its class. Native Luau
+-- cannot run the result.
+local CLASS_RUNTIME_KEY = "\0Lumen class runtime"
+local CLASS_CELL_PREFIX = "\0Lumen class cell "
+
+-- Rewrites the class nodes of `main`'s tree in place:
+--   ClassGlobal            runtime.classGlobal(name, value)
+--   x._field               class.views[slot][x], which reads and assigns
+--   x:_method(...)         class.privateCall(slot, static, x, ...)
+--   class A ... end        the statements classStatements gives
+local function lowerClasses(main)
+	local seen = {}
+	local cells = 0
+
+	local function const(value)
+		return { k = "Const", value = value }
+	end
+	local function index(obj, key, line)
+		return { k = "Index", obj = obj, key = const(key), line = line }
+	end
+	local function runtime(name, line)
+		return index(const(CLASS_RUNTIME_KEY), name, line)
+	end
+	local function become(node, replacement)
+		table.clear(node)
+		for key, value in replacement do
+			node[key] = value
+		end
+	end
+
+	local function classStatements(node)
+		local line = node.line
+		local hidden = { k = "LocalVar", var = node.hidden }
+		local fields, members = {}, {}
+		for i, field in node.fields do
+			fields[i] = { value = const(field) }
+		end
+		local names = {}
+		for name in node.memberNames do
+			names[#names + 1] = name
+		end
+		table.sort(names)
+		for i, name in names do
+			members[i] = { key = const(name), value = const(true) }
+		end
+		local shape = {
+			k = "Table",
+			items = {
+				{ key = const("name"), value = const(node.name) },
+				{ key = const("fields"), value = { k = "Table", items = fields } },
+				{ key = const("privateFields"), value = const(node.privateFields) },
+				{ key = const("members"), value = { k = "Table", items = members } },
+			},
+		}
+		local cell = const(nil)
+		if not node.super then
+			cells += 1
+			cell = const(CLASS_CELL_PREFIX .. cells)
+		end
+		local declare = {
+			k = "Call",
+			line = line,
+			fn = runtime("declare", line),
+			args = { cell, shape, node.super or const(nil), const(node.super ~= nil), const(node.open == true) },
+		}
+		local out = { { k = "Local", line = line, vars = { node.hidden }, exprs = { { k = "Paren", inner = declare } } } }
+		if node.var then
+			out[#out + 1] = { k = "Local", line = line, vars = { node.var }, exprs = { index(hidden, "proxy", line) } }
+		end
+		for _, member in node.members do
+			if member.slot then
+				out[#out + 1] = {
+					k = "Assign",
+					line = line,
+					targets = { { k = "Index", obj = index(hidden, "privateMethods", line), key = const(member.slot), line = line } },
+					exprs = { member.func },
+				}
+			else
+				out[#out + 1] = {
+					k = "CallStatement",
+					line = line,
+					call = { k = "Call", line = line, fn = runtime("addMethod", line), args = { hidden, const(member.name), member.func } },
+				}
+			end
+		end
+		if node.target then
+			out[#out + 1] = { k = "Assign", line = line, targets = { node.target }, exprs = { index(hidden, "proxy", line) } }
+		end
+		return out
+	end
+
+	local function walk(t)
+		if seen[t] then
+			return
+		end
+		seen[t] = true
+		local k = t.k
+		if k == "Call" and t.fn.k == "Private" and t.fn.stash then
+			local private = t.fn
+			local args = { const(private.slot), const(private.static), private.obj }
+			for i = 2, #t.args do
+				args[#args + 1] = t.args[i]
+			end
+			t.fn = index(private.owner, "privateCall", private.line)
+			t.args = args
+		end
+		for _, value in t do
+			if type(value) == "table" then
+				walk(value)
+			end
+		end
+		if k == "ClassGlobal" then
+			local call = {
+				k = "Call",
+				fn = runtime("classGlobal"),
+				args = { const(t.name), { k = "Global", name = t.name } },
+			}
+			become(t, { k = "Paren", inner = call })
+		elseif k == "Private" then
+			local views = index(t.owner, if t.static then "staticViews" else "views", t.line)
+			become(t, { k = "Index", obj = { k = "Index", obj = views, key = const(t.slot), line = t.line }, key = t.obj, line = t.line })
+		elseif k == nil and #t > 0 then
+			-- a list: a class declaration in it becomes several statements
+			local hasClass = false
+			for _, item in t do
+				hasClass = hasClass or (type(item) == "table" and item.k == "Class")
+			end
+			if hasClass then
+				local out = {}
+				for _, item in t do
+					if type(item) == "table" and item.k == "Class" then
+						local statements = classStatements(item)
+						table.move(statements, 1, #statements, #out + 1, out)
+					else
+						out[#out + 1] = item
+					end
+				end
+				table.clear(t)
+				table.move(out, 1, #out, 1, t)
+			end
+		end
+	end
+	walk(main)
+end
+
 -- Compiles the syntax tree of a whole script (from parse) to Luau bytecode.
 -- Errors as "chunk:line: message" when a function needs more registers than
 -- Luau allows.
 local function compileLuau(main, chunkName: string): string
+	if main.usesClasses then
+		lowerClasses(main)
+	end
 	local fenvUsed = analyze(main)
 	local protos = {} -- every function's compiled form, children before parents
 	local strings, stringIds = {}, {}
@@ -4632,6 +4783,11 @@ local LumenVM = (function()
 		end
 	end
 	
+	-- See "Classes" below.
+	local CLASS_RUNTIME_KEY = "\0Lumen class runtime"
+	local CLASS_CELL_PREFIX = "\0Lumen class cell "
+	local CLASS_RUNTIME
+	
 	local function readBytecode(data: string, chunk: string)
 		local buf = buffer.fromstring(data)
 		local size = buffer.len(buf)
@@ -4750,7 +4906,15 @@ local LumenVM = (function()
 					k[i] = readf64(buf, pos)
 					pos += 8
 				elseif tag == 3 then
-					k[i] = str()
+					local value = str()
+					if string.byte(value, 1) == 0 then -- what LumenLuau compiles class syntax to
+						if value == CLASS_RUNTIME_KEY then
+							value = CLASS_RUNTIME
+						elseif string.sub(value, 1, #CLASS_CELL_PREFIX) == CLASS_CELL_PREFIX then
+							value = {}
+						end
+					end
+					k[i] = value
 				elseif tag == 4 then -- import: resolved by GETIMPORT at run time
 					pos += 4
 				elseif tag == 5 or tag == 8 then -- table template (8: with constant values)
@@ -6152,6 +6316,47 @@ local LumenVM = (function()
 		end
 		return value
 	end
+	
+	-- Classes. LumenLuau compiles class syntax to ordinary bytecode that calls
+	-- CLASS_RUNTIME, which a LOADK of the string CLASS_RUNTIME_KEY gives it; a
+	-- LOADK of a CLASS_CELL_PREFIX string gives a table of the constant's own,
+	-- where a declaration keeps its class.
+	-- `views[slot][x]` reads or assigns private field `slot` of `x`, as code
+	-- in class `rec` does.
+	local function privateViews(rec, static)
+		return hostSetmetatable({}, {
+			__index = function(views, slot)
+				local view = hostSetmetatable({}, {
+					__index = function(_, x)
+						return privateGet(rec, slot, static, x)
+					end,
+					__newindex = function(_, x, value)
+						privateSet(rec, slot, x, value)
+					end,
+				})
+				views[slot] = view
+				return view
+			end,
+		})
+	end
+	
+	CLASS_RUNTIME = table.freeze({
+		classGlobal = classGlobal,
+		addMethod = addClassMethod,
+		declare = function(cell, shape, superValue, hasSuper, open)
+			local rec = declareClass(shape, cell and cell[1], superValue, hasSuper, open)
+			if cell then
+				cell[1] = rec
+			end
+			if not rec.views then
+				rec.views, rec.staticViews = privateViews(rec, false), privateViews(rec, true)
+				rec.privateCall = function(slot, static, x, ...)
+					return privateGet(rec, slot, static, x)(x, ...)
+				end
+			end
+			return rec
+		end,
+	})
 	
 	-- Called by the error handler, locateError: when nothing on this thread
 	-- will catch the error, the thread dies with it. Native Luau keeps a dead

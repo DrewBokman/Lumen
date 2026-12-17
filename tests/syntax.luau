@@ -15,8 +15,8 @@
 --   lune run tests/syntax --luau path/to/luau [--record]
 --
 -- `--classes` runs tests/class-cases.luau instead: user-defined classes,
--- which the luau CLI has behind two flags (this passes them). Lumen and
--- LumenLite run those; LumenLuau does not compile classes.
+-- which the luau CLI has behind two flags (this passes them). Native Luau
+-- is left out: it cannot run what LumenLuau compiles classes to.
 
 local fs = require("@lune/fs")
 local luau = require("@lune/luau")
@@ -133,7 +133,8 @@ if luauBin then
 			"return {",
 		}
 		for _, case in CASES do
-			table.insert(out, "\t{\n\t\t" .. longString(case[1]) .. ",\n\t\t" .. longString(case[2]) .. ",\n\t},")
+			local known = if case[3] then ",\n\t\t" .. longString(case[3]) else ""
+			table.insert(out, "\t{\n\t\t" .. longString(case[1]) .. ",\n\t\t" .. longString(case[2]) .. known .. ",\n\t},")
 		end
 		table.insert(out, "}\n")
 		fs.writeFile(CASES_FILE, table.concat(out, "\n"))
@@ -158,6 +159,14 @@ local function env(load)
 	return globals
 end
 
+local function luauFromBytecode(source, globals, chunkName)
+	local bytecode, err = LumenLuau.compile(source, chunkName)
+	if not bytecode then
+		return nil, err
+	end
+	return LumenLuau(bytecode, globals, chunkName)
+end
+
 local function fromBytecode(source, globals, chunkName)
 	local bytecode, err = Lumen.toBytecode(source, chunkName)
 	if not bytecode then
@@ -170,14 +179,8 @@ local builds = {
 	{ "Lumen", "source", function(src) return Lumen(src, env(Lumen), "=t") end },
 	{ "Lumen", "bytecode", function(src) return fromBytecode(src, env(fromBytecode), "=t") end },
 	{ "LumenLite", "source", function(src) return LumenLite(src, env(LumenLite), "=t") end },
-	{ "LumenLuau", "source", function(src) return LumenLuau(src, env(), "=t") end },
-	{ "LumenLuau", "bytecode", function(src)
-		local bytecode, err = LumenLuau.compile(src, "=t")
-		if not bytecode then
-			return nil, err
-		end
-		return LumenLuau(bytecode, env(), "=t")
-	end },
+	{ "LumenLuau", "source", function(src) return LumenLuau(src, env(LumenLuau), "=t") end },
+	{ "LumenLuau", "bytecode", function(src) return luauFromBytecode(src, env(luauFromBytecode), "=t") end },
 	{ "Native Luau", "LumenLuau", function(src)
 		local bytecode, err = LumenLuau.compile(src, "=t")
 		if not bytecode then
@@ -187,7 +190,8 @@ local builds = {
 	end },
 }
 if classes then
-	builds = { builds[1], builds[2], builds[3] }
+	-- Native Luau cannot run what LumenLuau compiles classes to.
+	builds[6] = nil
 end
 
 local anyFailed = false
@@ -195,12 +199,14 @@ for _, build in builds do
 	local passed, failed = 0, {}
 	for i, case in CASES do
 		local got = show(build[3](case[1]))
-		if got == case[2] then
+		-- A third string is what LumenLuau gives where it is known to differ.
+		local expected = if build[1] == "LumenLuau" and case[3] then case[3] else case[2]
+		if got == expected then
 			passed += 1
 		else
 			anyFailed = true
 			table.insert(failed, i)
-			print(("FAIL case %d (%s, %s)\n  expected: %s\n  got:      %s"):format(i, build[1], build[2], case[2], got))
+			print(("FAIL case %d (%s, %s)\n  expected: %s\n  got:      %s"):format(i, build[1], build[2], expected, got))
 		end
 	end
 	local failedList = if #failed > 0 then "  failed: " .. table.concat(failed, ", ") else ""

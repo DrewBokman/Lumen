@@ -276,6 +276,11 @@ local function markBoxes(sites)
 	end
 end
 
+-- See "Classes" below.
+local CLASS_RUNTIME_KEY = "\0Lumen class runtime"
+local CLASS_CELL_PREFIX = "\0Lumen class cell "
+local CLASS_RUNTIME
+
 local function readBytecode(data: string, chunk: string)
 	local buf = buffer.fromstring(data)
 	local size = buffer.len(buf)
@@ -394,7 +399,15 @@ local function readBytecode(data: string, chunk: string)
 				k[i] = readf64(buf, pos)
 				pos += 8
 			elseif tag == 3 then
-				k[i] = str()
+				local value = str()
+				if string.byte(value, 1) == 0 then -- what LumenLuau compiles class syntax to
+					if value == CLASS_RUNTIME_KEY then
+						value = CLASS_RUNTIME
+					elseif string.sub(value, 1, #CLASS_CELL_PREFIX) == CLASS_CELL_PREFIX then
+						value = {}
+					end
+				end
+				k[i] = value
 			elseif tag == 4 then -- import: resolved by GETIMPORT at run time
 				pos += 4
 			elseif tag == 5 or tag == 8 then -- table template (8: with constant values)
@@ -794,6 +807,47 @@ local function frameAtLevel(level)
 end
 
 --#include Sandbox.luau
+
+-- Classes. LumenLuau compiles class syntax to ordinary bytecode that calls
+-- CLASS_RUNTIME, which a LOADK of the string CLASS_RUNTIME_KEY gives it; a
+-- LOADK of a CLASS_CELL_PREFIX string gives a table of the constant's own,
+-- where a declaration keeps its class.
+-- `views[slot][x]` reads or assigns private field `slot` of `x`, as code
+-- in class `rec` does.
+local function privateViews(rec, static)
+	return hostSetmetatable({}, {
+		__index = function(views, slot)
+			local view = hostSetmetatable({}, {
+				__index = function(_, x)
+					return privateGet(rec, slot, static, x)
+				end,
+				__newindex = function(_, x, value)
+					privateSet(rec, slot, x, value)
+				end,
+			})
+			views[slot] = view
+			return view
+		end,
+	})
+end
+
+CLASS_RUNTIME = table.freeze({
+	classGlobal = classGlobal,
+	addMethod = addClassMethod,
+	declare = function(cell, shape, superValue, hasSuper, open)
+		local rec = declareClass(shape, cell and cell[1], superValue, hasSuper, open)
+		if cell then
+			cell[1] = rec
+		end
+		if not rec.views then
+			rec.views, rec.staticViews = privateViews(rec, false), privateViews(rec, true)
+			rec.privateCall = function(slot, static, x, ...)
+				return privateGet(rec, slot, static, x)(x, ...)
+			end
+		end
+		return rec
+	end,
+})
 
 -- Called by the error handler, locateError: when nothing on this thread
 -- will catch the error, the thread dies with it. Native Luau keeps a dead

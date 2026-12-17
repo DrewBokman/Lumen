@@ -2786,7 +2786,7 @@ local FINISH_LINE = info(finishProtected, "l")
 	table, so setfenv can change one function, even while it runs, and the
 	functions it creates afterwards inherit the change, as in native Luau.
 
-	A script function is recognised by where it is defined (ENTRY_LINE and
+	A script function is recognised by where it is defined (ENTRY_LINES and
 	RUN_LINE below), so nothing extra is stored per closure. Its environment
 	is read or written by calling it with ENV_SENTINEL, which scripts cannot
 	reach.
@@ -2799,7 +2799,7 @@ local FINISH_LINE = info(finishProtected, "l")
 	keeps Luau's optimisations on for it.
 ]]
 local ENV_SENTINEL = {}
-local ENTRY_LINE, RUN_LINE -- set when the first script function is made
+local ENTRY_LINES, ENTRY_KNOWN, RUN_LINE = {}, {}, nil -- filled in as script functions are made (entry has several forms)
 
 -- What a function on the stack is, cached per function so that walking the
 -- stack costs one debug.info call a frame: one of the KIND_ numbers for this
@@ -2813,7 +2813,7 @@ local function frameKind(fn)
 		local source, defined = info(fn, "sl")
 		if source ~= MODULE_SOURCE then
 			kind = source
-		elseif defined == ENTRY_LINE then
+		elseif ENTRY_LINES[defined] then
 			kind = KIND_ENTRY
 		elseif defined == RUN_LINE then
 			kind = KIND_RUN
@@ -2822,7 +2822,7 @@ local function frameKind(fn)
 		else
 			kind = KIND_OTHER
 		end
-		if ENTRY_LINE ~= nil then -- before the first script function, entry and run are unknown
+		if RUN_LINE ~= nil then -- before the first script function, entry and run are unknown
 			FRAME_KINDS[fn] = kind
 		end
 	end
@@ -5875,57 +5875,224 @@ local function newCompiler(chunkName, usesClasses)
 				return
 			end
 
-			local function entry(...)
-				-- Called from inside the script: run directly (the body is repeated
-				-- here, not called, to save a Luau stack frame per script call and
-				-- so allow deeper recursion). Called from anywhere else: run under
-				-- xpcall so errors name script lines.
-				if CALLEE == entry or SITES[info(2, "f")] ~= nil then
-					CALLEE = nil
-					-- Arguments land straight in their slots (4, 5, ...). Any
-					-- extra ones sit in later slots, which every local overwrites
-					-- when it is declared.
-					local varargs = if isVararg then pack(select(paramCount + 1, ...)) else false
-					local r = { upvalues, varargs, false, ... }
-					for i = 1, capturedCount do
-						local slot = capturedParams[i]
-						r[slot] = { r[slot] }
-					end
+			-- A function with up to three parameters and no `...` takes
+			-- them as parameters of its own: its frame is then built in
+			-- one step, which a vararg function cannot do. Each of these
+			-- is `entry` below with the arguments spelled out.
+			local entry
+			if isVararg or paramCount > 3 then
+				entry = function(...)
+					-- Called from inside the script: run directly (the body is repeated
+					-- here, not called, to save a Luau stack frame per script call and
+					-- so allow deeper recursion). Called from anywhere else: run under
+					-- xpcall so errors name script lines.
+					if CALLEE == entry or SITES[info(2, "f")] ~= nil then
+						CALLEE = nil
+						-- Arguments land straight in their slots (4, 5, ...). Any
+						-- extra ones sit in later slots, which every local overwrites
+						-- when it is declared.
+						local varargs = if isVararg then pack(select(paramCount + 1, ...)) else false
+						local r = { upvalues, varargs, false, ... }
+						for i = 1, capturedCount do
+							local slot = capturedParams[i]
+							r[slot] = { r[slot] }
+						end
 
-					for i = 1, statementCount do
-						local signal = statements[i](r)
-						if signal == RETURN_ONE then
-							return r[RESULT]
-						elseif signal == RETURN_MANY then
-							local values = r[RESULT]
-							return unpack(values, 1, values.n)
+						for i = 1, statementCount do
+							local signal = statements[i](r)
+							if signal == RETURN_ONE then
+								return r[RESULT]
+							elseif signal == RETURN_MANY then
+								local values = r[RESULT]
+								return unpack(values, 1, values.n)
+							end
 						end
-					end
-					if tail then
-						return tail(r)
-					elseif tailCond then
-						if tailCond(r) then
-							return thenValue(r)
+						if tail then
+							return tail(r)
+						elseif tailCond then
+							if tailCond(r) then
+								return thenValue(r)
+							end
+							return elseValue(r)
 						end
-						return elseValue(r)
+						return
 					end
-					return
-				end
-				if (...) == INFO_SENTINEL then -- debug.info / debug.traceback asking about this function
-					return shortName, definedLine, paramCount, isVararg, chunkName
-				end
-				if (...) == ENV_SENTINEL then -- getfenv/setfenv on this function
-					local _, newEnv = ...
-					if newEnv ~= nil then
-						upvalues[myEnvIndex] = adoptEnvironment(newEnv)
+					if (...) == INFO_SENTINEL then -- debug.info / debug.traceback asking about this function
+						return shortName, definedLine, paramCount, isVararg, chunkName
 					end
-					return upvalues[myEnvIndex]
+					if (...) == ENV_SENTINEL then -- getfenv/setfenv on this function
+						local _, newEnv = ...
+						if newEnv ~= nil then
+							upvalues[myEnvIndex] = adoptEnvironment(newEnv)
+						end
+						return upvalues[myEnvIndex]
+					end
+					return protect(run, ...)
 				end
-				return protect(run, ...)
+
+			elseif paramCount == 0 then
+				entry = function(a, b)
+					if CALLEE == entry or SITES[info(2, "f")] ~= nil then
+						CALLEE = nil
+						local r = { upvalues, false, false }
+						for i = 1, capturedCount do
+							local slot = capturedParams[i]
+							r[slot] = { r[slot] }
+						end
+
+						for i = 1, statementCount do
+							local signal = statements[i](r)
+							if signal == RETURN_ONE then
+								return r[RESULT]
+							elseif signal == RETURN_MANY then
+								local values = r[RESULT]
+								return unpack(values, 1, values.n)
+							end
+						end
+						if tail then
+							return tail(r)
+						elseif tailCond then
+							if tailCond(r) then
+								return thenValue(r)
+							end
+							return elseValue(r)
+						end
+						return
+					end
+					if a == INFO_SENTINEL then
+						return shortName, definedLine, paramCount, isVararg, chunkName
+					elseif a == ENV_SENTINEL then
+						if b ~= nil then
+							upvalues[myEnvIndex] = adoptEnvironment(b)
+						end
+						return upvalues[myEnvIndex]
+					end
+					return protect(run, a, b)
+				end
+			elseif paramCount == 1 then
+				entry = function(a, b)
+					if CALLEE == entry or SITES[info(2, "f")] ~= nil then
+						CALLEE = nil
+						local r = { upvalues, false, false, a }
+						for i = 1, capturedCount do
+							local slot = capturedParams[i]
+							r[slot] = { r[slot] }
+						end
+
+						for i = 1, statementCount do
+							local signal = statements[i](r)
+							if signal == RETURN_ONE then
+								return r[RESULT]
+							elseif signal == RETURN_MANY then
+								local values = r[RESULT]
+								return unpack(values, 1, values.n)
+							end
+						end
+						if tail then
+							return tail(r)
+						elseif tailCond then
+							if tailCond(r) then
+								return thenValue(r)
+							end
+							return elseValue(r)
+						end
+						return
+					end
+					if a == INFO_SENTINEL then
+						return shortName, definedLine, paramCount, isVararg, chunkName
+					elseif a == ENV_SENTINEL then
+						if b ~= nil then
+							upvalues[myEnvIndex] = adoptEnvironment(b)
+						end
+						return upvalues[myEnvIndex]
+					end
+					return protect(run, a, b)
+				end
+			elseif paramCount == 2 then
+				entry = function(a, b)
+					if CALLEE == entry or SITES[info(2, "f")] ~= nil then
+						CALLEE = nil
+						local r = { upvalues, false, false, a, b }
+						for i = 1, capturedCount do
+							local slot = capturedParams[i]
+							r[slot] = { r[slot] }
+						end
+
+						for i = 1, statementCount do
+							local signal = statements[i](r)
+							if signal == RETURN_ONE then
+								return r[RESULT]
+							elseif signal == RETURN_MANY then
+								local values = r[RESULT]
+								return unpack(values, 1, values.n)
+							end
+						end
+						if tail then
+							return tail(r)
+						elseif tailCond then
+							if tailCond(r) then
+								return thenValue(r)
+							end
+							return elseValue(r)
+						end
+						return
+					end
+					if a == INFO_SENTINEL then
+						return shortName, definedLine, paramCount, isVararg, chunkName
+					elseif a == ENV_SENTINEL then
+						if b ~= nil then
+							upvalues[myEnvIndex] = adoptEnvironment(b)
+						end
+						return upvalues[myEnvIndex]
+					end
+					return protect(run, a, b)
+				end
+			else
+				entry = function(a, b, c)
+					if CALLEE == entry or SITES[info(2, "f")] ~= nil then
+						CALLEE = nil
+						local r = { upvalues, false, false, a, b, c }
+						for i = 1, capturedCount do
+							local slot = capturedParams[i]
+							r[slot] = { r[slot] }
+						end
+
+						for i = 1, statementCount do
+							local signal = statements[i](r)
+							if signal == RETURN_ONE then
+								return r[RESULT]
+							elseif signal == RETURN_MANY then
+								local values = r[RESULT]
+								return unpack(values, 1, values.n)
+							end
+						end
+						if tail then
+							return tail(r)
+						elseif tailCond then
+							if tailCond(r) then
+								return thenValue(r)
+							end
+							return elseValue(r)
+						end
+						return
+					end
+					if a == INFO_SENTINEL then
+						return shortName, definedLine, paramCount, isVararg, chunkName
+					elseif a == ENV_SENTINEL then
+						if b ~= nil then
+							upvalues[myEnvIndex] = adoptEnvironment(b)
+						end
+						return upvalues[myEnvIndex]
+					end
+					return protect(run, a, b, c)
+				end
 			end
 
-			if ENTRY_LINE == nil then
-				ENTRY_LINE, RUN_LINE = info(entry, "l"), info(run, "l")
+			local variant = if isVararg or paramCount > 3 then 4 else paramCount
+			if not ENTRY_KNOWN[variant] then
+				ENTRY_KNOWN[variant] = true
+				ENTRY_LINES[info(entry, "l")] = true
+				RUN_LINE = info(run, "l")
 			end
 			return entry
 		end

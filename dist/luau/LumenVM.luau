@@ -1254,6 +1254,550 @@ local function adoptEnvironment(env)
 	return env
 end
 
+--------------------------------------------------------------------------------
+-- Classes
+--------------------------------------------------------------------------------
+--[[
+	Luau's user-defined classes add two value types, "class" and "object",
+	that the host cannot make. Here both are host tables with metatables:
+
+	  class     an empty table; its metatable finds static methods, builds
+	            an instance when called and refuses everything else.
+	  instance  a table holding its public fields under their names and its
+	            private fields under keys only the declaring class knows.
+	            All instances of a class share one metatable, which holds
+	            the class's metamethods.
+
+	A script that uses class syntax reads type, typeof, getmetatable, the
+	raw* functions, pairs, table.* and string.format through CLASS_SWAP, so
+	it sees what native Luau gives for classes and objects. A script without
+	class syntax that is handed one sees a table.
+]]
+local MT_CLASS = setmetatable({}, { __mode = "k" }) -- class metatable -> record
+local MT_OBJECT = setmetatable({}, { __mode = "k" }) -- instance metatable -> record
+local hostGetmetatable, hostSetmetatable, hostType, hostTypeof = getmetatable, setmetatable, type, typeof
+local hostRawget, hostRawset, hostSelect, hostTostring = rawget, rawset, select, tostring
+
+local function objectRecord(v)
+	if hostType(v) == "table" then
+		local mt = hostGetmetatable(v)
+		return mt ~= nil and MT_OBJECT[mt] or nil
+	end
+	return nil
+end
+
+local function classRecord(v)
+	if hostType(v) == "table" then
+		local mt = hostGetmetatable(v)
+		return mt ~= nil and MT_CLASS[mt] or nil
+	end
+	return nil
+end
+
+-- typeof, with "class" and "object".
+local function kindOf(v)
+	if hostType(v) == "table" then
+		local mt = hostGetmetatable(v)
+		if mt ~= nil then
+			if MT_OBJECT[mt] then
+				return "object"
+			elseif MT_CLASS[mt] then
+				return "class"
+			end
+		end
+	end
+	return hostTypeof(v)
+end
+
+local CLASS_METAMETHODS = {
+	__call = true, __concat = true, __unm = true, __add = true, __sub = true, __mul = true,
+	__div = true, __mod = true, __pow = true, __tostring = true, __eq = true, __lt = true,
+	__le = true, __iter = true, __len = true, __idiv = true,
+}
+local CLASS_COMPARISONS = { __eq = true, __lt = true, __le = true }
+local CLASS_STUBS = setmetatable({}, { __mode = "k" }) -- the metamethods below, which only raise errors
+
+-- The metamethod `event` of a value, if it has a real one.
+local function handlerOf(v, event)
+	local t = hostType(v)
+	if t ~= "table" and t ~= "userdata" then
+		return nil
+	end
+	local mt = hostGetmetatable(v)
+	if hostType(mt) ~= "table" then
+		return nil
+	end
+	local h = hostRawget(mt, event)
+	if h == nil or CLASS_STUBS[h] then
+		return nil
+	end
+	return h
+end
+
+local function arithmeticStub(event, op)
+	local function stub(a, b)
+		local h = handlerOf(a, event) or handlerOf(b, event)
+		if h then
+			return h(a, b)
+		end
+		local ka, kb = kindOf(a), kindOf(b)
+		if event == "__concat" then
+			error(format("attempt to concatenate %s with %s", ka, kb))
+		elseif event == "__unm" or ka == kb then
+			error(format("attempt to perform arithmetic (%s) on %s", op, ka))
+		end
+		error(format("attempt to perform arithmetic (%s) on %s and %s", op, ka, kb))
+	end
+	CLASS_STUBS[stub] = true
+	return stub
+end
+
+local CLASS_STUB_TABLE = {
+	__add = arithmeticStub("__add", "add"), __sub = arithmeticStub("__sub", "sub"),
+	__mul = arithmeticStub("__mul", "mul"), __div = arithmeticStub("__div", "div"),
+	__idiv = arithmeticStub("__idiv", "idiv"), __mod = arithmeticStub("__mod", "mod"),
+	__pow = arithmeticStub("__pow", "pow"), __unm = arithmeticStub("__unm", "unm"),
+	__concat = arithmeticStub("__concat", "concat"),
+	__len = function(a)
+		error(format("attempt to get length of a %s value", kindOf(a)))
+	end,
+	__iter = function(a)
+		error(format("attempt to iterate over a %s value", kindOf(a)))
+	end,
+	__lt = function(a, b)
+		error(format("attempt to compare %s < %s", kindOf(a), kindOf(b)))
+	end,
+	__le = function(a, b)
+		error(format("attempt to compare %s <= %s", kindOf(a), kindOf(b)))
+	end,
+	__tostring = function(a)
+		local mt = hostGetmetatable(a)
+		hostSetmetatable(a, nil)
+		local text = hostTostring(a)
+		hostSetmetatable(a, mt)
+		return (MT_CLASS[mt] and "class" or "object") .. sub(text, 6)
+	end,
+}
+for _, stub in CLASS_STUB_TABLE do
+	CLASS_STUBS[stub] = true
+end
+local OBJECT_CALL_STUB = function()
+	error("attempt to call a object value")
+end
+CLASS_STUBS[OBJECT_CALL_STUB] = true
+
+-- a < b, a <= b and so on where an operand is a table: the host never
+-- calls a metamethod for operands of different types, or with different
+-- metamethods, and its message would say "table".
+local function classCompare(a, b, event)
+	local ra = objectRecord(a) or classRecord(a)
+	local rb = objectRecord(b) or classRecord(b)
+	if ra or rb then
+		local ha, hb = handlerOf(a, event), handlerOf(b, event)
+		if not (ha and ha == hb) then
+			error(format("attempt to compare %s %s %s", kindOf(a), event == "__lt" and "<" or "<=", kindOf(b)))
+		end
+	end
+	if event == "__lt" then
+		return a < b
+	end
+	return a <= b
+end
+
+local function missingKey(what, key)
+	if hostType(key) == "string" then
+		error(format("this %s does not have a key named '%s'", what, key), 2)
+	end
+	error(format("cannot index %s with a %s", what, kindOf(key)), 2)
+end
+
+-- The constructor every class without an __init gets.
+local function defaultInit(rec, level, count, self, props)
+	local name = rec.name
+	if rec.userInit then
+		error(format("Class %s must define a constructor because it is derived from a class that defines one", name), level)
+	elseif rec.privateTotal > 0 then
+		if rec.super then
+			error(format("Class %s must define a constructor because it or a class it inherits from has private fields", name), level)
+		end
+		error(format("Class %s must define a constructor because it has private fields", name), level)
+	elseif count ~= 2 then
+		error(format("The constructor of %s must be called with 2 arguments.  Got %d", name, count), level)
+	end
+	local selfRec = objectRecord(self)
+	if not selfRec then
+		error(format("%s.__init must be called with an instance of the class as its first argument", name), level)
+	elseif selfRec ~= rec then
+		error(format("Cannot call %s.__init on an instance of class %s", name, selfRec.name), level)
+	end
+	local fields = rec.fields
+	if fields[1] then
+		local t = hostType(props)
+		if t ~= "table" and t ~= "string" and t ~= "userdata" and t ~= "vector" and t ~= "buffer" then
+			error(format("attempt to index %s with '%s'", t, fields[1]), 0)
+		end
+		for _, field in fields do
+			hostRawset(self, field, props[field])
+		end
+	end
+end
+
+-- The call a construction is making to a script's __init, handed to
+-- INIT_BOUNDARY's __index, which reads it before it calls anything.
+local initFunction, initCount, initFirst, initSecond, initRest
+local INIT_BOUNDARY = hostSetmetatable({}, {
+	__index = function(_, object)
+		local init, count = initFunction, initCount
+		initFunction = nil
+		if count == 0 then
+			init(object)
+		elseif count == 1 then
+			local first = initFirst
+			initFirst = nil
+			init(object, first)
+		elseif count == 2 then
+			local first, second = initFirst, initSecond
+			initFirst, initSecond = nil, nil
+			init(object, first, second)
+		else
+			local rest = initRest
+			initRest = nil
+			init(object, unpack(rest, 1, count))
+		end
+		return nil
+	end,
+})
+
+local function newClassRecord(name, super)
+	local rec = {
+		name = name,
+		super = super,
+		open = false,
+		ancestors = {}, -- this record and each one it extends
+		fields = {}, -- public instance fields, in order
+		isField = {},
+		statics = {}, -- public methods, as the class sees them
+		lookup = {}, -- public methods, as an instance sees them
+		metas = {}, -- the class's own and inherited metamethods
+		privateKeys = {}, -- private field slot -> its key in an instance
+		privateMethods = {},
+		privateTotal = 0,
+		userInit = false, -- a class it extends defines __init
+	}
+	local statics, lookup, isField = rec.statics, rec.lookup, rec.isField
+	rec.ancestors[rec] = true
+
+	local classMT = table.clone(CLASS_STUB_TABLE)
+	hostSetmetatable(statics, {
+		__index = function(_, key)
+			missingKey("class", key)
+		end,
+	})
+	classMT.__index = statics
+	classMT.__newindex = function(_, key)
+		if hostType(key) == "string" then
+			error(format("attempt to index class with '%s'", key))
+		end
+		error(format("attempt to index class with %s", kindOf(key)))
+	end
+	local instMT = table.clone(CLASS_STUB_TABLE)
+	instMT.__call = OBJECT_CALL_STUB
+	classMT.__call = function(_, ...)
+		local object = hostSetmetatable({}, instMT)
+		local init = statics.__init
+		if init == rec.defaultInit then
+			defaultInit(rec, 0, hostSelect("#", ...) + 1, object, ...)
+		else
+			-- Native Luau runs __init from C, so it cannot yield. Reading
+			-- a key through __index gives the same boundary here.
+			local count = hostSelect("#", ...)
+			initFunction, initCount = init, count
+			if count == 1 then
+				initFirst = ...
+			elseif count == 2 then
+				initFirst, initSecond = ...
+			elseif count > 2 then
+				initRest = { ... }
+			end
+			local _ = INIT_BOUNDARY[object]
+		end
+		return object
+	end
+	hostSetmetatable(lookup, {
+		__index = function(_, key)
+			if isField[key] then
+				return nil
+			end
+			missingKey("object", key)
+		end,
+	})
+	instMT.__index = lookup
+	instMT.__newindex = function(object, key, value)
+		if isField[key] then
+			hostRawset(object, key, value)
+		elseif hostType(key) == "string" and hostRawget(lookup, key) ~= nil then
+			error(format("attempt to index object with '%s'", key))
+		else
+			missingKey("object", key)
+		end
+	end
+	rec.instMT, rec.classMT = instMT, classMT
+	rec.proxy = hostSetmetatable({}, classMT)
+	MT_CLASS[classMT] = rec
+	MT_OBJECT[instMT] = rec
+
+	if super then
+		for ancestor in super.ancestors do
+			rec.ancestors[ancestor] = true
+		end
+		for i, field in super.fields do
+			rec.fields[i] = field
+			isField[field] = true
+		end
+		rec.privateTotal = super.privateTotal
+		rec.userInit = super.userInit or super.statics.__init ~= super.defaultInit
+	end
+	return rec
+end
+
+-- Runs a class declaration. `shape` is what the declaration says: name,
+-- fields (public field names), privateFields (a count) and members (every
+-- member's name). `cached` is the record an earlier run of a declaration
+-- without `extends` made: Luau keeps one class per declaration.
+local function declareClass(shape, cached, superValue, hasSuper, open)
+	local rec = cached
+	if hasSuper then
+		local super = classRecord(superValue)
+		if not super then
+			error(format("attempt to extend a %s value", kindOf(superValue)), 2)
+		elseif not super.open then
+			error(format("Non-open class '%s' cannot be extended", super.name), 2)
+		end
+		for _, field in super.fields do
+			if shape.members[field] then
+				error(format("Cannot override instance member '%s' of parent class '%s' in child class '%s'", field, super.name, shape.name), 2)
+			end
+		end
+		rec = newClassRecord(shape.name, super)
+		for name, fn in super.lookup do
+			if not shape.members[name] and name ~= "__init" then
+				rec.statics[name] = fn
+				rec.lookup[name] = fn
+			end
+		end
+		for event, fn in super.metas do
+			rec.metas[event] = fn
+			rec.instMT[event] = fn
+		end
+	elseif not rec then
+		rec = newClassRecord(shape.name, nil)
+	end
+	if rec ~= cached then
+		for _, field in shape.fields do
+			rec.fields[#rec.fields + 1] = field
+			rec.isField[field] = true
+			-- a field hides a method the class it extends has
+			rec.statics[field] = nil
+			rec.lookup[field] = nil
+		end
+		for slot = 1, shape.privateFields do
+			rec.privateKeys[slot] = {}
+		end
+		rec.privateTotal += shape.privateFields
+		local function init(...)
+			return defaultInit(rec, 1, hostSelect("#", ...), ...)
+		end
+		rec.defaultInit = init
+		STANDIN_NAMES[init] = "luaR_defaultcreateobject"
+		rec.statics.__init = init
+		rec.lookup.__init = init
+	end
+	rec.open = open
+	return rec
+end
+
+local function addClassMethod(rec, name, fn)
+	if CLASS_METAMETHODS[name] then
+		if CLASS_COMPARISONS[name] and rec.metas[name] then
+			error(format("Overriding comparison metamethods is not allowed ('%s' in class '%s')", name, rec.name), 2)
+		end
+		rec.metas[name] = fn
+		rec.instMT[name] = fn
+	end
+	rec.statics[name] = fn
+	rec.lookup[name] = fn
+end
+
+-- x._name inside a method of the class `owner` (a record).
+local function privateGet(owner, slot, static, x)
+	local rec = objectRecord(x)
+	if rec then
+		if not rec.ancestors[owner] then
+			error("attempt to illegally access private field", 2)
+		elseif static then
+			return owner.privateMethods[slot]
+		end
+		return hostRawget(x, owner.privateKeys[slot])
+	end
+	rec = classRecord(x)
+	if not rec then
+		error(format("attempt to access private field of a %s value", kindOf(x)), 2)
+	elseif not rec.ancestors[owner] then
+		error("attempt to illegally access private field of a class", 2)
+	elseif not static then
+		error("attempt to access private instance field of a class", 2)
+	end
+	return owner.privateMethods[slot]
+end
+
+local function privateSet(owner, slot, x, value)
+	local rec = objectRecord(x)
+	if not rec then
+		error(format("attempt to assign private field of a %s value", kindOf(x)), 2)
+	elseif not rec.ancestors[owner] then
+		error("attempt to assign private field of an object with a different class", 2)
+	end
+	hostRawset(x, owner.privateKeys[slot], value)
+end
+
+-- What a script with class syntax gets in place of built-ins that would
+-- treat a class or an object as the table it is here.
+local CLASS_SWAP = setmetatable({}, { __mode = "k" })
+do
+	local function refuse(name, native, expected)
+		return function(...)
+			local t = ...
+			if hostType(t) == "table" then
+				local kind = kindOf(t)
+				if kind ~= "table" then
+					if expected then
+						error(format("invalid argument #1 to '%s' (%s)", name, expected), 2)
+					end
+					error(format("invalid argument #1 to '%s' (table expected, got %s)", name, kind), 2)
+				end
+			end
+			return native(...)
+		end
+	end
+	local function kindStandIn(native)
+		return function(...)
+			local v = ...
+			if hostType(v) == "table" then
+				local kind = kindOf(v)
+				if kind ~= "table" then
+					return kind
+				end
+			end
+			return native(...)
+		end
+	end
+	CLASS_SWAP[type] = kindStandIn(type)
+	CLASS_SWAP[typeof] = kindStandIn(typeof)
+	CLASS_SWAP[getmetatable] = function(...)
+		local v = ...
+		if hostType(v) == "table" and kindOf(v) ~= "table" then
+			return nil
+		end
+		return getmetatable(...)
+	end
+	for _, name in { "setmetatable", "rawget", "rawset", "next", "pairs", "ipairs" } do
+		local native = getfenv(0)[name] or _G[name]
+		if native then
+			CLASS_SWAP[native] = refuse(name, native)
+		end
+	end
+	CLASS_SWAP[rawlen] = refuse("rawlen", rawlen, "table or string expected")
+
+	local tableLibrary = {}
+	for name, native in table do
+		tableLibrary[name] = native
+	end
+	for _, name in { "insert", "remove", "concat", "sort", "unpack", "freeze", "isfrozen", "clone", "clear", "find", "move", "maxn", "getn", "foreach", "foreachi" } do
+		if table[name] then
+			tableLibrary[name] = refuse(name, table[name])
+		end
+	end
+	CLASS_SWAP[table] = table.freeze(tableLibrary)
+
+	local stringLibrary = {}
+	for name, native in string do
+		stringLibrary[name] = native
+	end
+	stringLibrary.format = function(fmt, ...)
+		local count = hostSelect("#", ...)
+		local args = nil
+		for i = 1, count do
+			local v = hostSelect(i, ...)
+			if hostType(v) == "table" and kindOf(v) ~= "table" then
+				-- find the i-th conversion
+				local at, seen, star = 1, 0, false
+				if hostType(fmt) == "string" then
+					while true do
+						local percent = find(fmt, "%", at, true)
+						if not percent then
+							break
+						end
+						if sub(fmt, percent + 1, percent + 1) == "%" then
+							at = percent + 2
+						else
+							seen += 1
+							if seen == i then
+								star = sub(fmt, percent + 1, percent + 1) == "*"
+								break
+							end
+							at = percent + 1
+						end
+					end
+				end
+				if not star then
+					error(format("invalid argument #%d to 'format' (string expected, got %s)", i + 1, kindOf(v)), 2)
+				end
+			end
+		end
+		return format(fmt, ...)
+	end
+	CLASS_SWAP[string] = table.freeze(stringLibrary)
+end
+
+local CLASS_LIBRARY = table.freeze({
+	isinstance = function(...)
+		local count = hostSelect("#", ...)
+		if count == 0 then
+			error("missing argument #1", 2)
+		elseif count == 1 then
+			error("missing argument #2 to 'isinstance' (class expected)", 2)
+		end
+		local v, class = ...
+		local rec = classRecord(class)
+		if not rec then
+			error(format("invalid argument #2 to 'isinstance' (class expected, got %s)", kindOf(class)), 2)
+		end
+		local own = objectRecord(v)
+		return own ~= nil and own.ancestors[rec] == true
+	end,
+	classof = function(...)
+		if hostSelect("#", ...) == 0 then
+			error("missing argument #1", 2)
+		end
+		local rec = objectRecord((...))
+		return rec and rec.proxy or nil
+	end,
+})
+
+local function classGlobal(name, value)
+	if value == nil then
+		if name == "class" then
+			return CLASS_LIBRARY
+		end
+		return nil
+	end
+	local swapped = CLASS_SWAP[value]
+	if swapped ~= nil then
+		return swapped
+	end
+	return value
+end
+
 -- Called by the error handler, locateError: when nothing on this thread
 -- will catch the error, the thread dies with it. Native Luau keeps a dead
 -- thread's frames where the error happened, for debug.traceback(thread) and

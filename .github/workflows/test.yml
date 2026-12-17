@@ -41,3 +41,6 @@ jobs:
 
       - name: Syntax tests
         run: lune run tests/syntax
+
+      - name: Class tests
+        run: lune run tests/syntax --classes

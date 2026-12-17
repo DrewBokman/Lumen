@@ -573,6 +573,13 @@ local function invoke(o, name, ...)
 	return f(o, ...)
 end
 
+-- Names a script with class syntax reads through CLASS_SWAP.
+local CLASS_SWAP_NAMES = {
+	type = true, typeof = true, getmetatable = true, setmetatable = true, rawget = true,
+	rawset = true, rawlen = true, next = true, pairs = true, ipairs = true, table = true,
+	string = true, class = true,
+}
+
 local function parse(src: string, chunkName: string)
 	local K, V, L, O, lineStarts = lex(src)
 	local p = 1
@@ -875,6 +882,12 @@ local function parse(src: string, chunkName: string)
 	local exports = nil
 	local EXPORTS_NAME = "(exports)" -- not a valid name, so no script can refer to it
 
+	-- Classes. classStack holds the class declarations around the code being
+	-- parsed, innermost last; inMethodBody says a method's body is. There,
+	-- x._name reads a private member (see privateAccess).
+	local classStack, inMethodBody, usesClasses, classCount = {}, false, false, 0
+	local privateNodes, swapGlobals = {}, {}
+
 	local resolve
 	resolve = function(name)
 		if exports then
@@ -902,7 +915,11 @@ local function parse(src: string, chunkName: string)
 			upvalueVars[node] = upvalueVar
 			return node
 		end
-		return { k = "Global", name = name }
+		local node = { k = "Global", name = name }
+		if CLASS_SWAP_NAMES[name] then
+			swapGlobals[#swapGlobals + 1] = node
+		end
+		return node
 	end
 
 	------------------------------------------------- types (read and ignored)
@@ -1062,7 +1079,7 @@ local function parse(src: string, chunkName: string)
 
 	-- A function's parameters and body, after its name: token `open` is the
 	-- `function` keyword, on `line`.
-	local function funcBody(isMethod, name, line, open)
+	local function funcBody(isMethod, name, line, open, classMethod)
 		local f = openFunction()
 		if K[p] == "<" then
 			skipGenericParams()
@@ -1081,6 +1098,9 @@ local function parse(src: string, chunkName: string)
 					break
 				end
 				names[#names + 1] = expectName("variable name")
+				if classMethod and #names == 1 and names[1] == "self" and K[p] == ":" then
+					failAt(L[p], "The 'self' parameter cannot have a type annotation")
+				end
 				skipOptionalAnnotation()
 			until not accept(",")
 		end
@@ -1183,6 +1203,24 @@ local function parse(src: string, chunkName: string)
 		failAt(L[p], format("Expected identifier when parsing expression, got %s", quoted(p)))
 	end
 
+	local function isPrivateName(name)
+		return sub(name, 1, 1) == "_" and sub(name, 2, 2) ~= "_"
+	end
+
+	-- obj._name in a method body: which class declares _name is known only
+	-- once every class around it has been parsed (see parse's end), so the
+	-- node keeps a reference to each of those classes.
+	local function privateAccess(obj, name, line)
+		local refs = {}
+		for i = #classStack, 1, -1 do
+			local info = classStack[i]
+			refs[#refs + 1] = { info = info, ref = resolve(info.hidden) }
+		end
+		local node = { k = "Private", obj = obj, name = name, line = line, refs = refs }
+		privateNodes[#privateNodes + 1] = node
+		return node
+	end
+
 	local function suffixedExpr()
 		local startLine = L[p]
 		local e = primaryExpr()
@@ -1192,7 +1230,12 @@ local function parse(src: string, chunkName: string)
 			local line = L[p]
 			if k == "." then
 				p += 1
-				e = { k = "Index", obj = e, key = { k = "Const", value = expectName() }, line = line }
+				local key = expectName()
+				if inMethodBody and isPrivateName(key) then
+					e = privateAccess(e, key, line)
+				else
+					e = { k = "Index", obj = e, key = { k = "Const", value = key }, line = line }
+				end
 			elseif k == "[" then
 				local open = p
 				p += 1
@@ -1212,7 +1255,19 @@ local function parse(src: string, chunkName: string)
 				if K[p] == "<" and K[p + 1] == "<" then
 					skipTypeInstantiation()
 				end
-				e = { k = "Method", obj = e, name = name, args = callArgs(startLine, line, true), line = line }
+				if inMethodBody and isPrivateName(name) then
+					-- o:_m(...): read the private member, keeping `o` in a
+					-- hidden local to pass as the first argument.
+					local self = newLocals({ "\0self" })
+					activate(self)
+					local fn = privateAccess(e, name, line)
+					fn.stash = self[1]
+					local args = callArgs(startLine, line, true)
+					table.insert(args, 1, { k = "LocalVar", var = self[1] })
+					e = { k = "Call", fn = fn, args = args, line = line }
+				else
+					e = { k = "Method", obj = e, name = name, args = callArgs(startLine, line, true), line = line }
+				end
 			elseif k == "(" or k == "string" or k == "{" then
 				e = { k = "Call", fn = e, args = callArgs(startLine, L[p - 1], false), line = line }
 			elseif k == "<" and K[p + 1] == "<" then
@@ -1545,8 +1600,13 @@ local function parse(src: string, chunkName: string)
 
 	local function checkAssignable(e, line)
 		local k = e.k
-		if (k ~= "LocalVar" and k ~= "Upvalue" and k ~= "Global" and k ~= "Index") or instantiated[e] then
+		if (k ~= "LocalVar" and k ~= "Upvalue" and k ~= "Global" and k ~= "Index" and k ~= "Private") or instantiated[e] then
 			failAt(line, "Assigned expression must be a variable or a field")
+		end
+		if k == "Private" then
+			e.assigned = true
+		elseif k == "Global" then
+			e.written = true
 		end
 	end
 
@@ -1561,6 +1621,9 @@ local function parse(src: string, chunkName: string)
 		local var = if e.k == "LocalVar" then e.var else upvalueVars[e]
 		if var then
 			var.reassigned = true
+		end
+		if e.k == "Global" then
+			e.written = true
 		end
 	end
 
@@ -1772,7 +1835,176 @@ local function parse(src: string, chunkName: string)
 
 	-- After `local` or `const` (which started on `line`): `function name
 	-- body`, or names and values.
+	local ALLOWED_METAMETHODS = {
+		__init = true, __call = true, __concat = true, __unm = true, __add = true, __sub = true,
+		__mul = true, __div = true, __mod = true, __pow = true, __tostring = true, __eq = true,
+		__lt = true, __le = true, __iter = true, __len = true, __idiv = true,
+	}
+	local REFUSED_METAMETHODS = { __index = true, __newindex = true, __mode = true, __metatable = true, __type = true }
+
+	-- Whether `class Name` or `open class` starts at token i.
+	local function atClass(i)
+		if K[i] ~= "name" or K[i + 1] ~= "name" then
+			return false
+		end
+		return V[i] == "class" or (V[i] == "open" and V[i + 1] == "class")
+	end
+
+	-- A class declaration, with `class` (and `open`) just read. `mode` says
+	-- what the class's name is: "assign" for a bare `class A` (it assigns
+	-- the local or global A), or "local", "const" or "export".
+	local function classDeclaration(line, mode, isOpen)
+		usesClasses = true
+		local name = expectName("class name")
+		local super = nil
+		if K[p] == "name" and V[p] == "extends" then
+			p += 1
+			if K[p] ~= "name" then
+				failAt(L[p], format("Expected identifier when parsing class reference expression, got %s", quoted(p)))
+			end
+			super = resolve(expectName())
+			local superLine = L[p]
+			if accept(".") then
+				local key = expectName()
+				if inMethodBody and isPrivateName(key) then
+					super = privateAccess(super, key, superLine)
+				else
+					super = { k = "Index", obj = super, key = { k = "Const", value = key }, line = superLine }
+				end
+			elseif K[p] == "[" then
+				local open = p
+				p += 1
+				local key = expr()
+				expectMatch("]", open)
+				super = { k = "Index", obj = super, key = key, line = superLine }
+			end
+		end
+		-- A hidden local holds the class for the private accesses in its
+		-- methods; then the class's own name, which the methods can see.
+		classCount += 1
+		local hidden = newLocals({ "\0class" .. classCount })
+		activate(hidden)
+		local target, var = nil, nil
+		if mode == "assign" then
+			target = resolve(name)
+			checkNotConst(target, line)
+		else
+			local vars = newLocals({ name })
+			vars[1].const = mode ~= "local"
+			activate(vars)
+			var = vars[1]
+		end
+
+		local info = { name = name, hidden = hidden[1].name, privateFields = {}, privateMethods = {} }
+		local members, memberNames, fields = {}, {}, {}
+		local privateFieldCount, privateMethodCount = 0, 0
+		classStack[#classStack + 1] = info
+		while K[p] ~= "end" do
+			local private, qualified = false, false
+			if K[p] == "name" and (V[p] == "public" or V[p] == "private") then
+				private = V[p] == "private"
+				qualified = true
+				p += 1
+			end
+			if K[p] == "function" then
+				local open = p
+				local methodLine = L[p]
+				p += 1
+				local nameLine = L[p]
+				local method = expectName("method name")
+				if private then
+					if sub(method, 1, 1) ~= "_" then
+						failAt(nameLine, "Private class properties must begin with '_'")
+					elseif sub(method, 2, 2) == "_" then
+						failAt(nameLine, "Private class properties cannot start with '__'")
+					end
+				elseif isPrivateName(method) then
+					failAt(nameLine, "Public class properties cannot begin with '_'")
+				elseif sub(method, 1, 2) == "__" and not ALLOWED_METAMETHODS[method] then
+					if REFUSED_METAMETHODS[method] then
+						failAt(nameLine, format("Classes cannot define '%s' as a metamethod", method))
+					end
+					failAt(nameLine, format("Cannot use '%s' as a method name: names starting with '__' are reserved", method))
+				end
+				if memberNames[method] then
+					failAt(nameLine, format("Duplicate class member '%s'", method))
+				end
+				memberNames[method] = true
+				local slot = nil
+				if private then
+					privateMethodCount += 1
+					if privateMethodCount > 255 then
+						failAt(nameLine, "Exceeded the maximum of 255 private methods in a class")
+					end
+					slot = privateMethodCount
+					info.privateMethods[method] = slot
+				end
+				local outer = inMethodBody
+				inMethodBody = true
+				local func = funcBody(false, method, methodLine, open, true)
+				inMethodBody = outer
+				members[#members + 1] = { name = method, slot = slot, func = func }
+			elseif qualified then
+				local nameLine = L[p]
+				local field = expectName("class property name")
+				skipOptionalAnnotation()
+				if private then
+					if sub(field, 1, 1) ~= "_" then
+						failAt(nameLine, "Private class properties must begin with '_'")
+					elseif sub(field, 2, 2) == "_" then
+						failAt(nameLine, "Private class properties cannot start with '__'")
+					end
+				elseif isPrivateName(field) then
+					failAt(nameLine, "Public class properties cannot begin with '_'")
+				elseif sub(field, 1, 2) == "__" then
+					failAt(nameLine, "Class properties cannot start with '__'")
+				end
+				if memberNames[field] then
+					failAt(nameLine, format("Duplicate class member '%s'", field))
+				end
+				memberNames[field] = true
+				if private then
+					privateFieldCount += 1
+					if privateFieldCount > 255 then
+						failAt(nameLine, "Exceeded the maximum of 255 private fields in a class")
+					end
+					info.privateFields[field] = privateFieldCount
+				else
+					fields[#fields + 1] = field
+				end
+			elseif K[p] == "eof" then
+				failAt(L[p], "Expected 'end' when parsing class, got <eof>")
+			else
+				failAt(L[p], "Only class properties and functions can be declared within a class")
+			end
+		end
+		p += 1 -- 'end'
+		classStack[#classStack] = nil
+		return {
+			k = "Class",
+			name = name,
+			target = target,
+			var = var,
+			hidden = hidden[1],
+			super = super,
+			open = isOpen,
+			fields = fields,
+			memberNames = memberNames,
+			privateFields = privateFieldCount,
+			members = members,
+			line = line,
+		}
+	end
+
 	local function localDeclaration(line, isConst, hasAttributes)
+		if atClass(p) then
+			if hasAttributes then
+				failAt(L[p], "Attributes are not supported on class declarations")
+			end
+			local isOpen = V[p] == "open"
+			p += isOpen and 2 or 1
+			return classDeclaration(line, isConst and "const" or "local", isOpen)
+		end
 		if accept("function") then
 			local open = functionOpener()
 			local name = expectName("variable name")
@@ -1829,8 +2061,11 @@ local function parse(src: string, chunkName: string)
 		elseif hasAttributes and K[p] ~= "function" then
 			failAt(L[p], format("Expected 'function' after export declaration with attribute, but got %s instead", quoted(p)))
 		end
-		local isConst = K[p] == "name" -- export const
-		if K[p] == "local" and K[p + 1] == "function" then
+		local isClass = atClass(p)
+		local isConst = K[p] == "name" and not isClass -- export const
+		if (K[p] == "local" or isConst) and atClass(p + 1) then
+			failAt(line, format("'export' must be followed by an identifier, 'function', or a class declaration; try removing '%s'", K[p] == "local" and "local" or "const"))
+		elseif K[p] == "local" and K[p + 1] == "function" then
 			failAt(line, "'export' must be followed by an identifier or 'function'; try removing 'local'")
 		elseif isConst and K[p + 1] == "function" then
 			failAt(line, "'export' must be followed by an identifier or 'function'")
@@ -1850,7 +2085,17 @@ local function parse(src: string, chunkName: string)
 		end
 
 		local node
-		if accept("function") then
+		if isClass then
+			local isOpen = V[p] == "open"
+			p += isOpen and 2 or 1
+			local nameLine, name = L[p], V[p]
+			if K[p] == "name" then
+				claim(name, nameLine)
+			end
+			node = classDeclaration(line, "export", isOpen)
+			exports.functions[#exports.functions + 1] = node.var
+			exports.order[#exports.order + 1] = { line = nameLine, name = name }
+		elseif accept("function") then
 			local open = functionOpener()
 			local nameLine = L[p]
 			local name = expectName("variable name")
@@ -2149,7 +2394,11 @@ local function parse(src: string, chunkName: string)
 			elseif word == "const" and (hasAttributes or not isName) then
 				p += 1
 				return localDeclaration(line, true, hasAttributes)
-			elseif word == "export" and (hasAttributes or nextKind == "local" or nextKind == "function" or (nextKind == "name" and V[p + 1] == "const")) then
+			elseif not hasAttributes and atClass(p) then
+				local isOpen = word == "open"
+				p += isOpen and 2 or 1
+				return classDeclaration(line, "assign", isOpen)
+			elseif word == "export" and (hasAttributes or nextKind == "local" or nextKind == "function" or (nextKind == "name" and V[p + 1] == "const") or atClass(p + 1)) then
 				p += 1
 				return exportStatement(line, hasAttributes)
 			end
@@ -2211,6 +2460,13 @@ local function parse(src: string, chunkName: string)
 			checkAssignable(e, line)
 			p += 1
 			return { k = "CompoundAssign", target = e, op = op, value = expr() }
+		end
+		if K[statementStart] == "name" and p == statementStart + 1 then
+			if V[statementStart] == "open" then
+				failAt(line, "Incomplete statement: expected a class definition after 'open'")
+			elseif V[statementStart] == "class" then
+				failAt(L[p], format("Expected identifier when parsing class name, got %s", quoted(p)))
+			end
 		end
 		failAt(line, "Incomplete statement: expected assignment or a function call")
 	end
@@ -2279,6 +2535,36 @@ local function parse(src: string, chunkName: string)
 	local body = block()
 	if K[p] ~= "eof" then
 		failAt(L[p], format("Expected <eof>, got %s", quoted(p)))
+	end
+	-- Private accesses: the innermost class around each that declares the
+	-- name is the one it reads.
+	for _, node in privateNodes do
+		for _, entry in node.refs do
+			local info = entry.info
+			local slot = info.privateFields[node.name]
+			local static = false
+			if not slot then
+				slot = info.privateMethods[node.name]
+				static = true
+			end
+			if slot then
+				node.owner, node.slot, node.static = entry.ref, slot, static
+				break
+			end
+		end
+		if not node.owner then
+			failAt(node.line, "Attempt to access undefined private field")
+		elseif node.assigned and node.static then
+			failAt(node.line, "Attempt to assign static field of a class")
+		end
+		node.refs = nil
+	end
+	if usesClasses then
+		for _, node in swapGlobals do
+			if not node.written then
+				node.k = "ClassGlobal"
+			end
+		end
 	end
 	local foldedLocals = {} -- constant locals a continue skips, read by closures in the condition
 	for _, check in repeatChecks do
@@ -2389,6 +2675,7 @@ local function parse(src: string, chunkName: string)
 		line = 0,
 		source = chunkName,
 		usesExport = exportTable ~= nil or nil,
+		usesClasses = usesClasses or nil,
 	}
 end
 
@@ -2417,6 +2704,7 @@ local NO_VALUES = { n = 0 }
 	directly, so recursion depth and speed are barely affected.
 ]]
 local SITES = setmetatable({}, { __mode = "k" })
+local CLASS_COMPARE = { ["<"] = "__lt", [">"] = "__lt", ["<="] = "__le", [">="] = "__le" }
 local info = debug.info
 local MODULE_SOURCE = info(1, "s")
 
@@ -3141,6 +3429,550 @@ local function adoptEnvironment(env)
 	return env
 end
 
+--------------------------------------------------------------------------------
+-- Classes
+--------------------------------------------------------------------------------
+--[[
+	Luau's user-defined classes add two value types, "class" and "object",
+	that the host cannot make. Here both are host tables with metatables:
+
+	  class     an empty table; its metatable finds static methods, builds
+	            an instance when called and refuses everything else.
+	  instance  a table holding its public fields under their names and its
+	            private fields under keys only the declaring class knows.
+	            All instances of a class share one metatable, which holds
+	            the class's metamethods.
+
+	A script that uses class syntax reads type, typeof, getmetatable, the
+	raw* functions, pairs, table.* and string.format through CLASS_SWAP, so
+	it sees what native Luau gives for classes and objects. A script without
+	class syntax that is handed one sees a table.
+]]
+local MT_CLASS = setmetatable({}, { __mode = "k" }) -- class metatable -> record
+local MT_OBJECT = setmetatable({}, { __mode = "k" }) -- instance metatable -> record
+local hostGetmetatable, hostSetmetatable, hostType, hostTypeof = getmetatable, setmetatable, type, typeof
+local hostRawget, hostRawset, hostSelect, hostTostring = rawget, rawset, select, tostring
+
+local function objectRecord(v)
+	if hostType(v) == "table" then
+		local mt = hostGetmetatable(v)
+		return mt ~= nil and MT_OBJECT[mt] or nil
+	end
+	return nil
+end
+
+local function classRecord(v)
+	if hostType(v) == "table" then
+		local mt = hostGetmetatable(v)
+		return mt ~= nil and MT_CLASS[mt] or nil
+	end
+	return nil
+end
+
+-- typeof, with "class" and "object".
+local function kindOf(v)
+	if hostType(v) == "table" then
+		local mt = hostGetmetatable(v)
+		if mt ~= nil then
+			if MT_OBJECT[mt] then
+				return "object"
+			elseif MT_CLASS[mt] then
+				return "class"
+			end
+		end
+	end
+	return hostTypeof(v)
+end
+
+local CLASS_METAMETHODS = {
+	__call = true, __concat = true, __unm = true, __add = true, __sub = true, __mul = true,
+	__div = true, __mod = true, __pow = true, __tostring = true, __eq = true, __lt = true,
+	__le = true, __iter = true, __len = true, __idiv = true,
+}
+local CLASS_COMPARISONS = { __eq = true, __lt = true, __le = true }
+local CLASS_STUBS = setmetatable({}, { __mode = "k" }) -- the metamethods below, which only raise errors
+
+-- The metamethod `event` of a value, if it has a real one.
+local function handlerOf(v, event)
+	local t = hostType(v)
+	if t ~= "table" and t ~= "userdata" then
+		return nil
+	end
+	local mt = hostGetmetatable(v)
+	if hostType(mt) ~= "table" then
+		return nil
+	end
+	local h = hostRawget(mt, event)
+	if h == nil or CLASS_STUBS[h] then
+		return nil
+	end
+	return h
+end
+
+local function arithmeticStub(event, op)
+	local function stub(a, b)
+		local h = handlerOf(a, event) or handlerOf(b, event)
+		if h then
+			return h(a, b)
+		end
+		local ka, kb = kindOf(a), kindOf(b)
+		if event == "__concat" then
+			error(format("attempt to concatenate %s with %s", ka, kb))
+		elseif event == "__unm" or ka == kb then
+			error(format("attempt to perform arithmetic (%s) on %s", op, ka))
+		end
+		error(format("attempt to perform arithmetic (%s) on %s and %s", op, ka, kb))
+	end
+	CLASS_STUBS[stub] = true
+	return stub
+end
+
+local CLASS_STUB_TABLE = {
+	__add = arithmeticStub("__add", "add"), __sub = arithmeticStub("__sub", "sub"),
+	__mul = arithmeticStub("__mul", "mul"), __div = arithmeticStub("__div", "div"),
+	__idiv = arithmeticStub("__idiv", "idiv"), __mod = arithmeticStub("__mod", "mod"),
+	__pow = arithmeticStub("__pow", "pow"), __unm = arithmeticStub("__unm", "unm"),
+	__concat = arithmeticStub("__concat", "concat"),
+	__len = function(a)
+		error(format("attempt to get length of a %s value", kindOf(a)))
+	end,
+	__iter = function(a)
+		error(format("attempt to iterate over a %s value", kindOf(a)))
+	end,
+	__lt = function(a, b)
+		error(format("attempt to compare %s < %s", kindOf(a), kindOf(b)))
+	end,
+	__le = function(a, b)
+		error(format("attempt to compare %s <= %s", kindOf(a), kindOf(b)))
+	end,
+	__tostring = function(a)
+		local mt = hostGetmetatable(a)
+		hostSetmetatable(a, nil)
+		local text = hostTostring(a)
+		hostSetmetatable(a, mt)
+		return (MT_CLASS[mt] and "class" or "object") .. sub(text, 6)
+	end,
+}
+for _, stub in CLASS_STUB_TABLE do
+	CLASS_STUBS[stub] = true
+end
+local OBJECT_CALL_STUB = function()
+	error("attempt to call a object value")
+end
+CLASS_STUBS[OBJECT_CALL_STUB] = true
+
+-- a < b, a <= b and so on where an operand is a table: the host never
+-- calls a metamethod for operands of different types, or with different
+-- metamethods, and its message would say "table".
+local function classCompare(a, b, event)
+	local ra = objectRecord(a) or classRecord(a)
+	local rb = objectRecord(b) or classRecord(b)
+	if ra or rb then
+		local ha, hb = handlerOf(a, event), handlerOf(b, event)
+		if not (ha and ha == hb) then
+			error(format("attempt to compare %s %s %s", kindOf(a), event == "__lt" and "<" or "<=", kindOf(b)))
+		end
+	end
+	if event == "__lt" then
+		return a < b
+	end
+	return a <= b
+end
+
+local function missingKey(what, key)
+	if hostType(key) == "string" then
+		error(format("this %s does not have a key named '%s'", what, key), 2)
+	end
+	error(format("cannot index %s with a %s", what, kindOf(key)), 2)
+end
+
+-- The constructor every class without an __init gets.
+local function defaultInit(rec, level, count, self, props)
+	local name = rec.name
+	if rec.userInit then
+		error(format("Class %s must define a constructor because it is derived from a class that defines one", name), level)
+	elseif rec.privateTotal > 0 then
+		if rec.super then
+			error(format("Class %s must define a constructor because it or a class it inherits from has private fields", name), level)
+		end
+		error(format("Class %s must define a constructor because it has private fields", name), level)
+	elseif count ~= 2 then
+		error(format("The constructor of %s must be called with 2 arguments.  Got %d", name, count), level)
+	end
+	local selfRec = objectRecord(self)
+	if not selfRec then
+		error(format("%s.__init must be called with an instance of the class as its first argument", name), level)
+	elseif selfRec ~= rec then
+		error(format("Cannot call %s.__init on an instance of class %s", name, selfRec.name), level)
+	end
+	local fields = rec.fields
+	if fields[1] then
+		local t = hostType(props)
+		if t ~= "table" and t ~= "string" and t ~= "userdata" and t ~= "vector" and t ~= "buffer" then
+			error(format("attempt to index %s with '%s'", t, fields[1]), 0)
+		end
+		for _, field in fields do
+			hostRawset(self, field, props[field])
+		end
+	end
+end
+
+-- The call a construction is making to a script's __init, handed to
+-- INIT_BOUNDARY's __index, which reads it before it calls anything.
+local initFunction, initCount, initFirst, initSecond, initRest
+local INIT_BOUNDARY = hostSetmetatable({}, {
+	__index = function(_, object)
+		local init, count = initFunction, initCount
+		initFunction = nil
+		if count == 0 then
+			init(object)
+		elseif count == 1 then
+			local first = initFirst
+			initFirst = nil
+			init(object, first)
+		elseif count == 2 then
+			local first, second = initFirst, initSecond
+			initFirst, initSecond = nil, nil
+			init(object, first, second)
+		else
+			local rest = initRest
+			initRest = nil
+			init(object, unpack(rest, 1, count))
+		end
+		return nil
+	end,
+})
+
+local function newClassRecord(name, super)
+	local rec = {
+		name = name,
+		super = super,
+		open = false,
+		ancestors = {}, -- this record and each one it extends
+		fields = {}, -- public instance fields, in order
+		isField = {},
+		statics = {}, -- public methods, as the class sees them
+		lookup = {}, -- public methods, as an instance sees them
+		metas = {}, -- the class's own and inherited metamethods
+		privateKeys = {}, -- private field slot -> its key in an instance
+		privateMethods = {},
+		privateTotal = 0,
+		userInit = false, -- a class it extends defines __init
+	}
+	local statics, lookup, isField = rec.statics, rec.lookup, rec.isField
+	rec.ancestors[rec] = true
+
+	local classMT = table.clone(CLASS_STUB_TABLE)
+	hostSetmetatable(statics, {
+		__index = function(_, key)
+			missingKey("class", key)
+		end,
+	})
+	classMT.__index = statics
+	classMT.__newindex = function(_, key)
+		if hostType(key) == "string" then
+			error(format("attempt to index class with '%s'", key))
+		end
+		error(format("attempt to index class with %s", kindOf(key)))
+	end
+	local instMT = table.clone(CLASS_STUB_TABLE)
+	instMT.__call = OBJECT_CALL_STUB
+	classMT.__call = function(_, ...)
+		local object = hostSetmetatable({}, instMT)
+		local init = statics.__init
+		if init == rec.defaultInit then
+			defaultInit(rec, 0, hostSelect("#", ...) + 1, object, ...)
+		else
+			-- Native Luau runs __init from C, so it cannot yield. Reading
+			-- a key through __index gives the same boundary here.
+			local count = hostSelect("#", ...)
+			initFunction, initCount = init, count
+			if count == 1 then
+				initFirst = ...
+			elseif count == 2 then
+				initFirst, initSecond = ...
+			elseif count > 2 then
+				initRest = { ... }
+			end
+			local _ = INIT_BOUNDARY[object]
+		end
+		return object
+	end
+	hostSetmetatable(lookup, {
+		__index = function(_, key)
+			if isField[key] then
+				return nil
+			end
+			missingKey("object", key)
+		end,
+	})
+	instMT.__index = lookup
+	instMT.__newindex = function(object, key, value)
+		if isField[key] then
+			hostRawset(object, key, value)
+		elseif hostType(key) == "string" and hostRawget(lookup, key) ~= nil then
+			error(format("attempt to index object with '%s'", key))
+		else
+			missingKey("object", key)
+		end
+	end
+	rec.instMT, rec.classMT = instMT, classMT
+	rec.proxy = hostSetmetatable({}, classMT)
+	MT_CLASS[classMT] = rec
+	MT_OBJECT[instMT] = rec
+
+	if super then
+		for ancestor in super.ancestors do
+			rec.ancestors[ancestor] = true
+		end
+		for i, field in super.fields do
+			rec.fields[i] = field
+			isField[field] = true
+		end
+		rec.privateTotal = super.privateTotal
+		rec.userInit = super.userInit or super.statics.__init ~= super.defaultInit
+	end
+	return rec
+end
+
+-- Runs a class declaration. `shape` is what the declaration says: name,
+-- fields (public field names), privateFields (a count) and members (every
+-- member's name). `cached` is the record an earlier run of a declaration
+-- without `extends` made: Luau keeps one class per declaration.
+local function declareClass(shape, cached, superValue, hasSuper, open)
+	local rec = cached
+	if hasSuper then
+		local super = classRecord(superValue)
+		if not super then
+			error(format("attempt to extend a %s value", kindOf(superValue)), 2)
+		elseif not super.open then
+			error(format("Non-open class '%s' cannot be extended", super.name), 2)
+		end
+		for _, field in super.fields do
+			if shape.members[field] then
+				error(format("Cannot override instance member '%s' of parent class '%s' in child class '%s'", field, super.name, shape.name), 2)
+			end
+		end
+		rec = newClassRecord(shape.name, super)
+		for name, fn in super.lookup do
+			if not shape.members[name] and name ~= "__init" then
+				rec.statics[name] = fn
+				rec.lookup[name] = fn
+			end
+		end
+		for event, fn in super.metas do
+			rec.metas[event] = fn
+			rec.instMT[event] = fn
+		end
+	elseif not rec then
+		rec = newClassRecord(shape.name, nil)
+	end
+	if rec ~= cached then
+		for _, field in shape.fields do
+			rec.fields[#rec.fields + 1] = field
+			rec.isField[field] = true
+			-- a field hides a method the class it extends has
+			rec.statics[field] = nil
+			rec.lookup[field] = nil
+		end
+		for slot = 1, shape.privateFields do
+			rec.privateKeys[slot] = {}
+		end
+		rec.privateTotal += shape.privateFields
+		local function init(...)
+			return defaultInit(rec, 1, hostSelect("#", ...), ...)
+		end
+		rec.defaultInit = init
+		STANDIN_NAMES[init] = "luaR_defaultcreateobject"
+		rec.statics.__init = init
+		rec.lookup.__init = init
+	end
+	rec.open = open
+	return rec
+end
+
+local function addClassMethod(rec, name, fn)
+	if CLASS_METAMETHODS[name] then
+		if CLASS_COMPARISONS[name] and rec.metas[name] then
+			error(format("Overriding comparison metamethods is not allowed ('%s' in class '%s')", name, rec.name), 2)
+		end
+		rec.metas[name] = fn
+		rec.instMT[name] = fn
+	end
+	rec.statics[name] = fn
+	rec.lookup[name] = fn
+end
+
+-- x._name inside a method of the class `owner` (a record).
+local function privateGet(owner, slot, static, x)
+	local rec = objectRecord(x)
+	if rec then
+		if not rec.ancestors[owner] then
+			error("attempt to illegally access private field", 2)
+		elseif static then
+			return owner.privateMethods[slot]
+		end
+		return hostRawget(x, owner.privateKeys[slot])
+	end
+	rec = classRecord(x)
+	if not rec then
+		error(format("attempt to access private field of a %s value", kindOf(x)), 2)
+	elseif not rec.ancestors[owner] then
+		error("attempt to illegally access private field of a class", 2)
+	elseif not static then
+		error("attempt to access private instance field of a class", 2)
+	end
+	return owner.privateMethods[slot]
+end
+
+local function privateSet(owner, slot, x, value)
+	local rec = objectRecord(x)
+	if not rec then
+		error(format("attempt to assign private field of a %s value", kindOf(x)), 2)
+	elseif not rec.ancestors[owner] then
+		error("attempt to assign private field of an object with a different class", 2)
+	end
+	hostRawset(x, owner.privateKeys[slot], value)
+end
+
+-- What a script with class syntax gets in place of built-ins that would
+-- treat a class or an object as the table it is here.
+local CLASS_SWAP = setmetatable({}, { __mode = "k" })
+do
+	local function refuse(name, native, expected)
+		return function(...)
+			local t = ...
+			if hostType(t) == "table" then
+				local kind = kindOf(t)
+				if kind ~= "table" then
+					if expected then
+						error(format("invalid argument #1 to '%s' (%s)", name, expected), 2)
+					end
+					error(format("invalid argument #1 to '%s' (table expected, got %s)", name, kind), 2)
+				end
+			end
+			return native(...)
+		end
+	end
+	local function kindStandIn(native)
+		return function(...)
+			local v = ...
+			if hostType(v) == "table" then
+				local kind = kindOf(v)
+				if kind ~= "table" then
+					return kind
+				end
+			end
+			return native(...)
+		end
+	end
+	CLASS_SWAP[type] = kindStandIn(type)
+	CLASS_SWAP[typeof] = kindStandIn(typeof)
+	CLASS_SWAP[getmetatable] = function(...)
+		local v = ...
+		if hostType(v) == "table" and kindOf(v) ~= "table" then
+			return nil
+		end
+		return getmetatable(...)
+	end
+	for _, name in { "setmetatable", "rawget", "rawset", "next", "pairs", "ipairs" } do
+		local native = getfenv(0)[name] or _G[name]
+		if native then
+			CLASS_SWAP[native] = refuse(name, native)
+		end
+	end
+	CLASS_SWAP[rawlen] = refuse("rawlen", rawlen, "table or string expected")
+
+	local tableLibrary = {}
+	for name, native in table do
+		tableLibrary[name] = native
+	end
+	for _, name in { "insert", "remove", "concat", "sort", "unpack", "freeze", "isfrozen", "clone", "clear", "find", "move", "maxn", "getn", "foreach", "foreachi" } do
+		if table[name] then
+			tableLibrary[name] = refuse(name, table[name])
+		end
+	end
+	CLASS_SWAP[table] = table.freeze(tableLibrary)
+
+	local stringLibrary = {}
+	for name, native in string do
+		stringLibrary[name] = native
+	end
+	stringLibrary.format = function(fmt, ...)
+		local count = hostSelect("#", ...)
+		local args = nil
+		for i = 1, count do
+			local v = hostSelect(i, ...)
+			if hostType(v) == "table" and kindOf(v) ~= "table" then
+				-- find the i-th conversion
+				local at, seen, star = 1, 0, false
+				if hostType(fmt) == "string" then
+					while true do
+						local percent = find(fmt, "%", at, true)
+						if not percent then
+							break
+						end
+						if sub(fmt, percent + 1, percent + 1) == "%" then
+							at = percent + 2
+						else
+							seen += 1
+							if seen == i then
+								star = sub(fmt, percent + 1, percent + 1) == "*"
+								break
+							end
+							at = percent + 1
+						end
+					end
+				end
+				if not star then
+					error(format("invalid argument #%d to 'format' (string expected, got %s)", i + 1, kindOf(v)), 2)
+				end
+			end
+		end
+		return format(fmt, ...)
+	end
+	CLASS_SWAP[string] = table.freeze(stringLibrary)
+end
+
+local CLASS_LIBRARY = table.freeze({
+	isinstance = function(...)
+		local count = hostSelect("#", ...)
+		if count == 0 then
+			error("missing argument #1", 2)
+		elseif count == 1 then
+			error("missing argument #2 to 'isinstance' (class expected)", 2)
+		end
+		local v, class = ...
+		local rec = classRecord(class)
+		if not rec then
+			error(format("invalid argument #2 to 'isinstance' (class expected, got %s)", kindOf(class)), 2)
+		end
+		local own = objectRecord(v)
+		return own ~= nil and own.ancestors[rec] == true
+	end,
+	classof = function(...)
+		if hostSelect("#", ...) == 0 then
+			error("missing argument #1", 2)
+		end
+		local rec = objectRecord((...))
+		return rec and rec.proxy or nil
+	end,
+})
+
+local function classGlobal(name, value)
+	if value == nil then
+		if name == "class" then
+			return CLASS_LIBRARY
+		end
+		return nil
+	end
+	local swapped = CLASS_SWAP[value]
+	if swapped ~= nil then
+		return swapped
+	end
+	return value
+end
+
 -- Called by the error handler, locateError: when nothing on this thread
 -- will catch the error, the thread dies with it. Native Luau keeps a dead
 -- thread's frames where the error happened, for debug.traceback(thread) and
@@ -3214,7 +4046,7 @@ local function getIterator(f, s, c)
 end
 
 -- Creates a compiler whose global reads and writes go to `env`.
-local function newCompiler(chunkName)
+local function newCompiler(chunkName, usesClasses)
 	local compileExpr, compileMulti, compileBlock, compileFunction
 
 	-- A statement list with each `do ... end` (and what `if local` and the
@@ -4242,6 +5074,32 @@ local function newCompiler(chunkName)
 	local function compileBinary(node)
 		local op, left, right = node.op, node.left, node.right
 
+		if usesClasses and CLASS_COMPARE[op] then
+			-- A class or an object compares as Luau's own would.
+			local a, b = compileExpr(left), compileExpr(right)
+			local event, swap = CLASS_COMPARE[op], op == ">" or op == ">="
+			if swap then
+				return function(r)
+					local x, y = a(r), b(r)
+					if type(x) == "table" or type(y) == "table" then
+						return classCompare(y, x, event)
+					elseif event == "__lt" then
+						return x > y
+					end
+					return x >= y
+				end
+			end
+			return function(r)
+				local x, y = a(r), b(r)
+				if type(x) == "table" or type(y) == "table" then
+					return classCompare(x, y, event)
+				elseif event == "__lt" then
+					return x < y
+				end
+				return x <= y
+			end
+		end
+
 		if op == "and" then
 			local a, b = compileExpr(left), compileExpr(right)
 			return function(r)
@@ -4548,6 +5406,25 @@ local function newCompiler(chunkName)
 			end
 		elseif k == "Index" then
 			return compileIndex(node)
+		elseif k == "ClassGlobal" then
+			local name, ei = node.name, envIndex
+			return function(r)
+				return classGlobal(name, r[UPVALUES][ei][name])
+			end
+		elseif k == "Private" then
+			local owner, obj = compileExpr(node.owner), compileExpr(node.obj)
+			local slot, static = node.slot, node.static
+			if node.stash then
+				local stash = node.stash.slot
+				return mark(function(r)
+					local o = obj(r)
+					r[stash] = o
+					return privateGet(owner(r), slot, static, o)
+				end, node.line)
+			end
+			return mark(function(r)
+				return privateGet(owner(r), slot, static, obj(r))
+			end, node.line)
 		elseif k == "Call" or k == "Method" then
 			return compileCall(node)
 		elseif k == "Vararg" then
@@ -4704,6 +5581,16 @@ local function newCompiler(chunkName)
 			local index = target.index
 			return function(r, value)
 				r[UPVALUES][index][1] = value
+			end
+		elseif target.k == "Private" then
+			local owner, obj, slot = compileExpr(target.owner), compileExpr(target.obj), target.slot
+			return function(r, value)
+				privateSet(owner(r), slot, obj(r), value)
+			end
+		elseif target.k == "Index" then
+			local obj, key = compileExpr(target.obj), compileExpr(target.key)
+			return function(r, value)
+				obj(r)[key(r)] = value
 			end
 		end
 		local name, ei = target.name, envIndex
@@ -5003,6 +5890,13 @@ local function newCompiler(chunkName)
 			end
 		end
 
+		if target.k == "Private" then
+			local owner, obj, slot = compileExpr(target.owner), compileExpr(target.obj), target.slot
+			return function(r)
+				local c, o = owner(r), obj(r)
+				privateSet(c, slot, o, arithmetic(privateGet(c, slot, false, o), value(r)))
+			end
+		end
 		local get = compileExpr(target)
 		local set = variableAssigner(target)
 		return function(r)
@@ -5166,6 +6060,13 @@ local function newCompiler(chunkName)
 	-- be nil). Comparing a plain local with a constant, or testing a plain
 	-- local, happens in the same closure instead of in one of its own.
 	local function compileIf(condNode, thenFn, elseFn)
+		if usesClasses and condNode.k == "Binary" and CLASS_COMPARE[condNode.op] then
+			local cond = compileExpr(condNode)
+			if elseFn then
+				return function(r) if cond(r) then return thenFn(r) end return elseFn(r) end
+			end
+			return function(r) if cond(r) then return thenFn(r) end return end
+		end
 		local s = localSlot(condNode)
 		if s then
 			if elseFn then
@@ -5351,6 +6252,54 @@ local function newCompiler(chunkName)
 		return RETURN_ONE, mark(compileExpr(e), nodes[1].line)
 	end
 
+	-- A class declaration: build the class (see declareClass), then make
+	-- each method and hand it over.
+	local function compileClass(node)
+		local shape = { name = node.name, fields = node.fields, privateFields = node.privateFields, members = node.memberNames }
+		local super = node.super and compileExpr(node.super)
+		local open = node.open
+		local hiddenSlot, hiddenCaptured = node.hidden.slot, node.hidden.captured
+		local slot, captured = nil, false
+		local assign = nil
+		if node.var then
+			slot, captured = node.var.slot, node.var.captured
+		else
+			assign = variableAssigner(node.target)
+		end
+		local count = #node.members
+		local makers, names, slots = {}, {}, {}
+		for i, member in node.members do
+			makers[i] = compileFunction(member.func)
+			names[i] = member.name
+			slots[i] = member.slot or false
+		end
+		local cached = nil -- one class per declaration, unless it extends
+		return mark(function(r)
+			local rec
+			if super then
+				rec = declareClass(shape, nil, super(r), true, open)
+			else
+				rec = declareClass(shape, cached, nil, false, open)
+				cached = rec
+			end
+			r[hiddenSlot] = if hiddenCaptured then { rec } else rec
+			if slot then
+				r[slot] = if captured then { rec.proxy } else rec.proxy
+			end
+			for i = 1, count do
+				local fn = makers[i](r)
+				if slots[i] then
+					rec.privateMethods[slots[i]] = fn
+				else
+					addClassMethod(rec, names[i], fn)
+				end
+			end
+			if assign then
+				assign(r, rec.proxy)
+			end
+		end, node.line)
+	end
+
 	local function compileStatementRaw(node)
 		local k = node.k
 		if k == "Local" then
@@ -5368,6 +6317,8 @@ local function newCompiler(chunkName)
 			return function(r)
 				r[slot] = make(r)
 			end
+		elseif k == "Class" then
+			return compileClass(node)
 		elseif k == "Assign" then
 			return compileAssign(node)
 		elseif k == "CompoundAssign" then
@@ -6069,7 +7020,7 @@ function Lumen.load(proto, env: { [any]: any }?)
 	-- Building the closures can still fail on a hand-made proto, or on code
 	-- nested deeply enough to run out of stack: report it, as for a parse error.
 	local ok, result = pcall(function()
-		local compileFunction = newCompiler(proto.source or "Lumen")
+		local compileFunction = newCompiler(proto.source or "Lumen", proto.usesClasses)
 		local make = compileFunction(proto)
 		-- The main chunk inherits `env` from this root "parent frame".
 		return make({ { adoptEnvironment(env or newDefaultEnvironment()) } })

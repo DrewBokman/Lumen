@@ -13,6 +13,10 @@
 -- With a luau CLI (github.com/luau-lang/luau releases), check the recorded
 -- results against it, or record them again after changing the snippets:
 --   lune run tests/syntax --luau path/to/luau [--record]
+--
+-- `--classes` runs tests/class-cases.luau instead: user-defined classes,
+-- which the luau CLI has behind two flags (this passes them). Lumen and
+-- LumenLite run those; LumenLuau does not compile classes.
 
 local fs = require("@lune/fs")
 local luau = require("@lune/luau")
@@ -21,10 +25,7 @@ local Lumen = require("../dist/lumen/Lumen")
 local LumenLite = require("../dist/lumen/LumenLite")
 local LumenLuau = require("../dist/luau/LumenLuau")
 
-local CASES_FILE = "tests/syntax-cases.luau"
-local CASES = require("./syntax-cases")
-
-local luauBin, record = nil, false
+local luauBin, record, classes = nil, false, false
 do
 	local i = 1
 	while i <= #process.args do
@@ -34,6 +35,8 @@ do
 			i += 1
 		elseif arg == "--record" then
 			record = true
+		elseif arg == "--classes" then
+			classes = true
 		else
 			error("unknown argument " .. arg)
 		end
@@ -41,6 +44,10 @@ do
 	end
 	assert(luauBin or not record, "--record needs --luau")
 end
+
+local CASES_FILE = if classes then "tests/class-cases.luau" else "tests/syntax-cases.luau"
+local CASES = if classes then require("./class-cases") else require("./syntax-cases")
+local CLI_FLAGS = if classes then { "--fflags=DebugLuauUserDefinedClasses=true,DebugLuauUserDefinedClassesRuntime=true" } else {}
 
 -- A script's results as one line; the luau CLI runs the same code.
 local SHOW = [==[
@@ -100,7 +107,9 @@ if luauBin then
 	table.insert(parts, 'for i, src in SNIPPETS do print("@" .. i .. "@" .. show(loadstring(src, "=t"))) end')
 	local wrapper = (process.env.TMPDIR or "/tmp") .. "/lumen-syntax-test.luau"
 	fs.writeFile(wrapper, table.concat(parts, "\n"))
-	local result = process.exec(luauBin, { wrapper })
+	local cliArgs = table.clone(CLI_FLAGS)
+	table.insert(cliArgs, wrapper)
+	local result = process.exec(luauBin, cliArgs)
 	fs.removeFile(wrapper)
 	local native = {}
 	for i, line in string.gmatch(result.stdout, "@(%d+)@([^\n]*)") do
@@ -120,7 +129,7 @@ if luauBin then
 		local out = {
 			"-- Snippets for tests/syntax.luau, each with what the luau CLI gives for it",
 			"-- (loadstring with chunk name \"=t\"). Recorded by",
-			"--   lune run tests/syntax --luau path/to/luau --record",
+			"--   lune run tests/syntax --luau path/to/luau --record" .. (if classes then " --classes" else ""),
 			"return {",
 		}
 		for _, case in CASES do
@@ -137,20 +146,30 @@ if luauBin then
 	end
 end
 
-local function env()
-	return setmetatable({}, { __index = getfenv() })
+-- A script's globals. `load` is the build's own loadstring, for snippets
+-- that compile more code.
+local function env(load)
+	local globals = setmetatable({}, { __index = getfenv() })
+	if load then
+		globals.loadstring = function(source, chunkName)
+			return load(source, globals, chunkName)
+		end
+	end
+	return globals
+end
+
+local function fromBytecode(source, globals, chunkName)
+	local bytecode, err = Lumen.toBytecode(source, chunkName)
+	if not bytecode then
+		return nil, err
+	end
+	return Lumen(bytecode, globals)
 end
 
 local builds = {
-	{ "Lumen", "source", function(src) return Lumen(src, env(), "=t") end },
-	{ "Lumen", "bytecode", function(src)
-		local bytecode, err = Lumen.toBytecode(src, "=t")
-		if not bytecode then
-			return nil, err
-		end
-		return Lumen(bytecode, env())
-	end },
-	{ "LumenLite", "source", function(src) return LumenLite(src, env(), "=t") end },
+	{ "Lumen", "source", function(src) return Lumen(src, env(Lumen), "=t") end },
+	{ "Lumen", "bytecode", function(src) return fromBytecode(src, env(fromBytecode), "=t") end },
+	{ "LumenLite", "source", function(src) return LumenLite(src, env(LumenLite), "=t") end },
 	{ "LumenLuau", "source", function(src) return LumenLuau(src, env(), "=t") end },
 	{ "LumenLuau", "bytecode", function(src)
 		local bytecode, err = LumenLuau.compile(src, "=t")
@@ -167,6 +186,9 @@ local builds = {
 		return luau.load(bytecode, { debugName = "t", environment = env() })
 	end },
 }
+if classes then
+	builds = { builds[1], builds[2], builds[3] }
+end
 
 local anyFailed = false
 for _, build in builds do

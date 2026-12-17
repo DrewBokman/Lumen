@@ -580,6 +580,13 @@ local function invoke(o, name, ...)
 	return f(o, ...)
 end
 
+-- Names a script with class syntax reads through CLASS_SWAP.
+local CLASS_SWAP_NAMES = {
+	type = true, typeof = true, getmetatable = true, setmetatable = true, rawget = true,
+	rawset = true, rawlen = true, next = true, pairs = true, ipairs = true, table = true,
+	string = true, class = true,
+}
+
 local function parse(src: string, chunkName: string)
 	local K, V, L, O, lineStarts = lex(src)
 	local p = 1
@@ -882,6 +889,12 @@ local function parse(src: string, chunkName: string)
 	local exports = nil
 	local EXPORTS_NAME = "(exports)" -- not a valid name, so no script can refer to it
 
+	-- Classes. classStack holds the class declarations around the code being
+	-- parsed, innermost last; inMethodBody says a method's body is. There,
+	-- x._name reads a private member (see privateAccess).
+	local classStack, inMethodBody, usesClasses, classCount = {}, false, false, 0
+	local privateNodes, swapGlobals = {}, {}
+
 	local resolve
 	resolve = function(name)
 		if exports then
@@ -909,7 +922,11 @@ local function parse(src: string, chunkName: string)
 			upvalueVars[node] = upvalueVar
 			return node
 		end
-		return { k = "Global", name = name }
+		local node = { k = "Global", name = name }
+		if CLASS_SWAP_NAMES[name] then
+			swapGlobals[#swapGlobals + 1] = node
+		end
+		return node
 	end
 
 	------------------------------------------------- types (read and ignored)
@@ -1069,7 +1086,7 @@ local function parse(src: string, chunkName: string)
 
 	-- A function's parameters and body, after its name: token `open` is the
 	-- `function` keyword, on `line`.
-	local function funcBody(isMethod, name, line, open)
+	local function funcBody(isMethod, name, line, open, classMethod)
 		local f = openFunction()
 		if K[p] == "<" then
 			skipGenericParams()
@@ -1088,6 +1105,9 @@ local function parse(src: string, chunkName: string)
 					break
 				end
 				names[#names + 1] = expectName("variable name")
+				if classMethod and #names == 1 and names[1] == "self" and K[p] == ":" then
+					failAt(L[p], "The 'self' parameter cannot have a type annotation")
+				end
 				skipOptionalAnnotation()
 			until not accept(",")
 		end
@@ -1190,6 +1210,24 @@ local function parse(src: string, chunkName: string)
 		failAt(L[p], format("Expected identifier when parsing expression, got %s", quoted(p)))
 	end
 
+	local function isPrivateName(name)
+		return sub(name, 1, 1) == "_" and sub(name, 2, 2) ~= "_"
+	end
+
+	-- obj._name in a method body: which class declares _name is known only
+	-- once every class around it has been parsed (see parse's end), so the
+	-- node keeps a reference to each of those classes.
+	local function privateAccess(obj, name, line)
+		local refs = {}
+		for i = #classStack, 1, -1 do
+			local info = classStack[i]
+			refs[#refs + 1] = { info = info, ref = resolve(info.hidden) }
+		end
+		local node = { k = "Private", obj = obj, name = name, line = line, refs = refs }
+		privateNodes[#privateNodes + 1] = node
+		return node
+	end
+
 	local function suffixedExpr()
 		local startLine = L[p]
 		local e = primaryExpr()
@@ -1199,7 +1237,12 @@ local function parse(src: string, chunkName: string)
 			local line = L[p]
 			if k == "." then
 				p += 1
-				e = { k = "Index", obj = e, key = { k = "Const", value = expectName() }, line = line }
+				local key = expectName()
+				if inMethodBody and isPrivateName(key) then
+					e = privateAccess(e, key, line)
+				else
+					e = { k = "Index", obj = e, key = { k = "Const", value = key }, line = line }
+				end
 			elseif k == "[" then
 				local open = p
 				p += 1
@@ -1219,7 +1262,19 @@ local function parse(src: string, chunkName: string)
 				if K[p] == "<" and K[p + 1] == "<" then
 					skipTypeInstantiation()
 				end
-				e = { k = "Method", obj = e, name = name, args = callArgs(startLine, line, true), line = line }
+				if inMethodBody and isPrivateName(name) then
+					-- o:_m(...): read the private member, keeping `o` in a
+					-- hidden local to pass as the first argument.
+					local self = newLocals({ "\0self" })
+					activate(self)
+					local fn = privateAccess(e, name, line)
+					fn.stash = self[1]
+					local args = callArgs(startLine, line, true)
+					table.insert(args, 1, { k = "LocalVar", var = self[1] })
+					e = { k = "Call", fn = fn, args = args, line = line }
+				else
+					e = { k = "Method", obj = e, name = name, args = callArgs(startLine, line, true), line = line }
+				end
 			elseif k == "(" or k == "string" or k == "{" then
 				e = { k = "Call", fn = e, args = callArgs(startLine, L[p - 1], false), line = line }
 			elseif k == "<" and K[p + 1] == "<" then
@@ -1552,8 +1607,13 @@ local function parse(src: string, chunkName: string)
 
 	local function checkAssignable(e, line)
 		local k = e.k
-		if (k ~= "LocalVar" and k ~= "Upvalue" and k ~= "Global" and k ~= "Index") or instantiated[e] then
+		if (k ~= "LocalVar" and k ~= "Upvalue" and k ~= "Global" and k ~= "Index" and k ~= "Private") or instantiated[e] then
 			failAt(line, "Assigned expression must be a variable or a field")
+		end
+		if k == "Private" then
+			e.assigned = true
+		elseif k == "Global" then
+			e.written = true
 		end
 	end
 
@@ -1568,6 +1628,9 @@ local function parse(src: string, chunkName: string)
 		local var = if e.k == "LocalVar" then e.var else upvalueVars[e]
 		if var then
 			var.reassigned = true
+		end
+		if e.k == "Global" then
+			e.written = true
 		end
 	end
 
@@ -1779,7 +1842,176 @@ local function parse(src: string, chunkName: string)
 
 	-- After `local` or `const` (which started on `line`): `function name
 	-- body`, or names and values.
+	local ALLOWED_METAMETHODS = {
+		__init = true, __call = true, __concat = true, __unm = true, __add = true, __sub = true,
+		__mul = true, __div = true, __mod = true, __pow = true, __tostring = true, __eq = true,
+		__lt = true, __le = true, __iter = true, __len = true, __idiv = true,
+	}
+	local REFUSED_METAMETHODS = { __index = true, __newindex = true, __mode = true, __metatable = true, __type = true }
+
+	-- Whether `class Name` or `open class` starts at token i.
+	local function atClass(i)
+		if K[i] ~= "name" or K[i + 1] ~= "name" then
+			return false
+		end
+		return V[i] == "class" or (V[i] == "open" and V[i + 1] == "class")
+	end
+
+	-- A class declaration, with `class` (and `open`) just read. `mode` says
+	-- what the class's name is: "assign" for a bare `class A` (it assigns
+	-- the local or global A), or "local", "const" or "export".
+	local function classDeclaration(line, mode, isOpen)
+		usesClasses = true
+		local name = expectName("class name")
+		local super = nil
+		if K[p] == "name" and V[p] == "extends" then
+			p += 1
+			if K[p] ~= "name" then
+				failAt(L[p], format("Expected identifier when parsing class reference expression, got %s", quoted(p)))
+			end
+			super = resolve(expectName())
+			local superLine = L[p]
+			if accept(".") then
+				local key = expectName()
+				if inMethodBody and isPrivateName(key) then
+					super = privateAccess(super, key, superLine)
+				else
+					super = { k = "Index", obj = super, key = { k = "Const", value = key }, line = superLine }
+				end
+			elseif K[p] == "[" then
+				local open = p
+				p += 1
+				local key = expr()
+				expectMatch("]", open)
+				super = { k = "Index", obj = super, key = key, line = superLine }
+			end
+		end
+		-- A hidden local holds the class for the private accesses in its
+		-- methods; then the class's own name, which the methods can see.
+		classCount += 1
+		local hidden = newLocals({ "\0class" .. classCount })
+		activate(hidden)
+		local target, var = nil, nil
+		if mode == "assign" then
+			target = resolve(name)
+			checkNotConst(target, line)
+		else
+			local vars = newLocals({ name })
+			vars[1].const = mode ~= "local"
+			activate(vars)
+			var = vars[1]
+		end
+
+		local info = { name = name, hidden = hidden[1].name, privateFields = {}, privateMethods = {} }
+		local members, memberNames, fields = {}, {}, {}
+		local privateFieldCount, privateMethodCount = 0, 0
+		classStack[#classStack + 1] = info
+		while K[p] ~= "end" do
+			local private, qualified = false, false
+			if K[p] == "name" and (V[p] == "public" or V[p] == "private") then
+				private = V[p] == "private"
+				qualified = true
+				p += 1
+			end
+			if K[p] == "function" then
+				local open = p
+				local methodLine = L[p]
+				p += 1
+				local nameLine = L[p]
+				local method = expectName("method name")
+				if private then
+					if sub(method, 1, 1) ~= "_" then
+						failAt(nameLine, "Private class properties must begin with '_'")
+					elseif sub(method, 2, 2) == "_" then
+						failAt(nameLine, "Private class properties cannot start with '__'")
+					end
+				elseif isPrivateName(method) then
+					failAt(nameLine, "Public class properties cannot begin with '_'")
+				elseif sub(method, 1, 2) == "__" and not ALLOWED_METAMETHODS[method] then
+					if REFUSED_METAMETHODS[method] then
+						failAt(nameLine, format("Classes cannot define '%s' as a metamethod", method))
+					end
+					failAt(nameLine, format("Cannot use '%s' as a method name: names starting with '__' are reserved", method))
+				end
+				if memberNames[method] then
+					failAt(nameLine, format("Duplicate class member '%s'", method))
+				end
+				memberNames[method] = true
+				local slot = nil
+				if private then
+					privateMethodCount += 1
+					if privateMethodCount > 255 then
+						failAt(nameLine, "Exceeded the maximum of 255 private methods in a class")
+					end
+					slot = privateMethodCount
+					info.privateMethods[method] = slot
+				end
+				local outer = inMethodBody
+				inMethodBody = true
+				local func = funcBody(false, method, methodLine, open, true)
+				inMethodBody = outer
+				members[#members + 1] = { name = method, slot = slot, func = func }
+			elseif qualified then
+				local nameLine = L[p]
+				local field = expectName("class property name")
+				skipOptionalAnnotation()
+				if private then
+					if sub(field, 1, 1) ~= "_" then
+						failAt(nameLine, "Private class properties must begin with '_'")
+					elseif sub(field, 2, 2) == "_" then
+						failAt(nameLine, "Private class properties cannot start with '__'")
+					end
+				elseif isPrivateName(field) then
+					failAt(nameLine, "Public class properties cannot begin with '_'")
+				elseif sub(field, 1, 2) == "__" then
+					failAt(nameLine, "Class properties cannot start with '__'")
+				end
+				if memberNames[field] then
+					failAt(nameLine, format("Duplicate class member '%s'", field))
+				end
+				memberNames[field] = true
+				if private then
+					privateFieldCount += 1
+					if privateFieldCount > 255 then
+						failAt(nameLine, "Exceeded the maximum of 255 private fields in a class")
+					end
+					info.privateFields[field] = privateFieldCount
+				else
+					fields[#fields + 1] = field
+				end
+			elseif K[p] == "eof" then
+				failAt(L[p], "Expected 'end' when parsing class, got <eof>")
+			else
+				failAt(L[p], "Only class properties and functions can be declared within a class")
+			end
+		end
+		p += 1 -- 'end'
+		classStack[#classStack] = nil
+		return {
+			k = "Class",
+			name = name,
+			target = target,
+			var = var,
+			hidden = hidden[1],
+			super = super,
+			open = isOpen,
+			fields = fields,
+			memberNames = memberNames,
+			privateFields = privateFieldCount,
+			members = members,
+			line = line,
+		}
+	end
+
 	local function localDeclaration(line, isConst, hasAttributes)
+		if atClass(p) then
+			if hasAttributes then
+				failAt(L[p], "Attributes are not supported on class declarations")
+			end
+			local isOpen = V[p] == "open"
+			p += isOpen and 2 or 1
+			return classDeclaration(line, isConst and "const" or "local", isOpen)
+		end
 		if accept("function") then
 			local open = functionOpener()
 			local name = expectName("variable name")
@@ -1836,8 +2068,11 @@ local function parse(src: string, chunkName: string)
 		elseif hasAttributes and K[p] ~= "function" then
 			failAt(L[p], format("Expected 'function' after export declaration with attribute, but got %s instead", quoted(p)))
 		end
-		local isConst = K[p] == "name" -- export const
-		if K[p] == "local" and K[p + 1] == "function" then
+		local isClass = atClass(p)
+		local isConst = K[p] == "name" and not isClass -- export const
+		if (K[p] == "local" or isConst) and atClass(p + 1) then
+			failAt(line, format("'export' must be followed by an identifier, 'function', or a class declaration; try removing '%s'", K[p] == "local" and "local" or "const"))
+		elseif K[p] == "local" and K[p + 1] == "function" then
 			failAt(line, "'export' must be followed by an identifier or 'function'; try removing 'local'")
 		elseif isConst and K[p + 1] == "function" then
 			failAt(line, "'export' must be followed by an identifier or 'function'")
@@ -1857,7 +2092,17 @@ local function parse(src: string, chunkName: string)
 		end
 
 		local node
-		if accept("function") then
+		if isClass then
+			local isOpen = V[p] == "open"
+			p += isOpen and 2 or 1
+			local nameLine, name = L[p], V[p]
+			if K[p] == "name" then
+				claim(name, nameLine)
+			end
+			node = classDeclaration(line, "export", isOpen)
+			exports.functions[#exports.functions + 1] = node.var
+			exports.order[#exports.order + 1] = { line = nameLine, name = name }
+		elseif accept("function") then
 			local open = functionOpener()
 			local nameLine = L[p]
 			local name = expectName("variable name")
@@ -2156,7 +2401,11 @@ local function parse(src: string, chunkName: string)
 			elseif word == "const" and (hasAttributes or not isName) then
 				p += 1
 				return localDeclaration(line, true, hasAttributes)
-			elseif word == "export" and (hasAttributes or nextKind == "local" or nextKind == "function" or (nextKind == "name" and V[p + 1] == "const")) then
+			elseif not hasAttributes and atClass(p) then
+				local isOpen = word == "open"
+				p += isOpen and 2 or 1
+				return classDeclaration(line, "assign", isOpen)
+			elseif word == "export" and (hasAttributes or nextKind == "local" or nextKind == "function" or (nextKind == "name" and V[p + 1] == "const") or atClass(p + 1)) then
 				p += 1
 				return exportStatement(line, hasAttributes)
 			end
@@ -2218,6 +2467,13 @@ local function parse(src: string, chunkName: string)
 			checkAssignable(e, line)
 			p += 1
 			return { k = "CompoundAssign", target = e, op = op, value = expr() }
+		end
+		if K[statementStart] == "name" and p == statementStart + 1 then
+			if V[statementStart] == "open" then
+				failAt(line, "Incomplete statement: expected a class definition after 'open'")
+			elseif V[statementStart] == "class" then
+				failAt(L[p], format("Expected identifier when parsing class name, got %s", quoted(p)))
+			end
 		end
 		failAt(line, "Incomplete statement: expected assignment or a function call")
 	end
@@ -2286,6 +2542,36 @@ local function parse(src: string, chunkName: string)
 	local body = block()
 	if K[p] ~= "eof" then
 		failAt(L[p], format("Expected <eof>, got %s", quoted(p)))
+	end
+	-- Private accesses: the innermost class around each that declares the
+	-- name is the one it reads.
+	for _, node in privateNodes do
+		for _, entry in node.refs do
+			local info = entry.info
+			local slot = info.privateFields[node.name]
+			local static = false
+			if not slot then
+				slot = info.privateMethods[node.name]
+				static = true
+			end
+			if slot then
+				node.owner, node.slot, node.static = entry.ref, slot, static
+				break
+			end
+		end
+		if not node.owner then
+			failAt(node.line, "Attempt to access undefined private field")
+		elseif node.assigned and node.static then
+			failAt(node.line, "Attempt to assign static field of a class")
+		end
+		node.refs = nil
+	end
+	if usesClasses then
+		for _, node in swapGlobals do
+			if not node.written then
+				node.k = "ClassGlobal"
+			end
+		end
 	end
 	local foldedLocals = {} -- constant locals a continue skips, read by closures in the condition
 	for _, check in repeatChecks do
@@ -2396,6 +2682,7 @@ local function parse(src: string, chunkName: string)
 		line = 0,
 		source = chunkName,
 		usesExport = exportTable ~= nil or nil,
+		usesClasses = usesClasses or nil,
 	}
 end
 
@@ -2424,6 +2711,7 @@ local NO_VALUES = { n = 0 }
 	directly, so recursion depth and speed are barely affected.
 ]]
 local SITES = setmetatable({}, { __mode = "k" })
+local CLASS_COMPARE = { ["<"] = "__lt", [">"] = "__lt", ["<="] = "__le", [">="] = "__le" }
 local info = debug.info
 local MODULE_SOURCE = info(1, "s")
 
@@ -2763,7 +3051,7 @@ local function getIterator(f, s, c)
 end
 
 -- Creates a compiler whose global reads and writes go to `env`.
-local function newCompiler(chunkName)
+local function newCompiler(chunkName, usesClasses)
 	local compileExpr, compileMulti, compileBlock, compileFunction
 
 	-- A statement list with each `do ... end` (and what `if local` and the
@@ -3791,6 +4079,32 @@ local function newCompiler(chunkName)
 	local function compileBinary(node)
 		local op, left, right = node.op, node.left, node.right
 
+		if usesClasses and CLASS_COMPARE[op] then
+			-- A class or an object compares as Luau's own would.
+			local a, b = compileExpr(left), compileExpr(right)
+			local event, swap = CLASS_COMPARE[op], op == ">" or op == ">="
+			if swap then
+				return function(r)
+					local x, y = a(r), b(r)
+					if type(x) == "table" or type(y) == "table" then
+						return classCompare(y, x, event)
+					elseif event == "__lt" then
+						return x > y
+					end
+					return x >= y
+				end
+			end
+			return function(r)
+				local x, y = a(r), b(r)
+				if type(x) == "table" or type(y) == "table" then
+					return classCompare(x, y, event)
+				elseif event == "__lt" then
+					return x < y
+				end
+				return x <= y
+			end
+		end
+
 		if op == "and" then
 			local a, b = compileExpr(left), compileExpr(right)
 			return function(r)
@@ -4097,6 +4411,25 @@ local function newCompiler(chunkName)
 			end
 		elseif k == "Index" then
 			return compileIndex(node)
+		elseif k == "ClassGlobal" then
+			local name, ei = node.name, envIndex
+			return function(r)
+				return classGlobal(name, r[UPVALUES][ei][name])
+			end
+		elseif k == "Private" then
+			local owner, obj = compileExpr(node.owner), compileExpr(node.obj)
+			local slot, static = node.slot, node.static
+			if node.stash then
+				local stash = node.stash.slot
+				return mark(function(r)
+					local o = obj(r)
+					r[stash] = o
+					return privateGet(owner(r), slot, static, o)
+				end, node.line)
+			end
+			return mark(function(r)
+				return privateGet(owner(r), slot, static, obj(r))
+			end, node.line)
 		elseif k == "Call" or k == "Method" then
 			return compileCall(node)
 		elseif k == "Vararg" then
@@ -4253,6 +4586,16 @@ local function newCompiler(chunkName)
 			local index = target.index
 			return function(r, value)
 				r[UPVALUES][index][1] = value
+			end
+		elseif target.k == "Private" then
+			local owner, obj, slot = compileExpr(target.owner), compileExpr(target.obj), target.slot
+			return function(r, value)
+				privateSet(owner(r), slot, obj(r), value)
+			end
+		elseif target.k == "Index" then
+			local obj, key = compileExpr(target.obj), compileExpr(target.key)
+			return function(r, value)
+				obj(r)[key(r)] = value
 			end
 		end
 		local name, ei = target.name, envIndex
@@ -4552,6 +4895,13 @@ local function newCompiler(chunkName)
 			end
 		end
 
+		if target.k == "Private" then
+			local owner, obj, slot = compileExpr(target.owner), compileExpr(target.obj), target.slot
+			return function(r)
+				local c, o = owner(r), obj(r)
+				privateSet(c, slot, o, arithmetic(privateGet(c, slot, false, o), value(r)))
+			end
+		end
 		local get = compileExpr(target)
 		local set = variableAssigner(target)
 		return function(r)
@@ -4715,6 +5065,13 @@ local function newCompiler(chunkName)
 	-- be nil). Comparing a plain local with a constant, or testing a plain
 	-- local, happens in the same closure instead of in one of its own.
 	local function compileIf(condNode, thenFn, elseFn)
+		if usesClasses and condNode.k == "Binary" and CLASS_COMPARE[condNode.op] then
+			local cond = compileExpr(condNode)
+			if elseFn then
+				return function(r) if cond(r) then return thenFn(r) end return elseFn(r) end
+			end
+			return function(r) if cond(r) then return thenFn(r) end return end
+		end
 		local s = localSlot(condNode)
 		if s then
 			if elseFn then
@@ -4900,6 +5257,54 @@ local function newCompiler(chunkName)
 		return RETURN_ONE, mark(compileExpr(e), nodes[1].line)
 	end
 
+	-- A class declaration: build the class (see declareClass), then make
+	-- each method and hand it over.
+	local function compileClass(node)
+		local shape = { name = node.name, fields = node.fields, privateFields = node.privateFields, members = node.memberNames }
+		local super = node.super and compileExpr(node.super)
+		local open = node.open
+		local hiddenSlot, hiddenCaptured = node.hidden.slot, node.hidden.captured
+		local slot, captured = nil, false
+		local assign = nil
+		if node.var then
+			slot, captured = node.var.slot, node.var.captured
+		else
+			assign = variableAssigner(node.target)
+		end
+		local count = #node.members
+		local makers, names, slots = {}, {}, {}
+		for i, member in node.members do
+			makers[i] = compileFunction(member.func)
+			names[i] = member.name
+			slots[i] = member.slot or false
+		end
+		local cached = nil -- one class per declaration, unless it extends
+		return mark(function(r)
+			local rec
+			if super then
+				rec = declareClass(shape, nil, super(r), true, open)
+			else
+				rec = declareClass(shape, cached, nil, false, open)
+				cached = rec
+			end
+			r[hiddenSlot] = if hiddenCaptured then { rec } else rec
+			if slot then
+				r[slot] = if captured then { rec.proxy } else rec.proxy
+			end
+			for i = 1, count do
+				local fn = makers[i](r)
+				if slots[i] then
+					rec.privateMethods[slots[i]] = fn
+				else
+					addClassMethod(rec, names[i], fn)
+				end
+			end
+			if assign then
+				assign(r, rec.proxy)
+			end
+		end, node.line)
+	end
+
 	local function compileStatementRaw(node)
 		local k = node.k
 		if k == "Local" then
@@ -4917,6 +5322,8 @@ local function newCompiler(chunkName)
 			return function(r)
 				r[slot] = make(r)
 			end
+		elseif k == "Class" then
+			return compileClass(node)
 		elseif k == "Assign" then
 			return compileAssign(node)
 		elseif k == "CompoundAssign" then
@@ -5579,6 +5986,7 @@ end
 
 	Layout (every integer is an unsigned LEB128 varint):
 	  "\27LSB"  version
+	  flags (version 5 on): 1 if the script uses class syntax
 	  string count, then each string as its length followed by its bytes
 	  the main function node
 
@@ -5587,13 +5995,14 @@ end
 ]]
 
 local BYTECODE_SIGNATURE = "\27LSB"
-local BYTECODE_VERSION = 4 -- 2: lines and chunk name for runtime errors; 3: operator lines; 4: IfLocalExpr
-local OLDEST_BYTECODE_VERSION = 3 -- version 3 is version 4 without IfLocalExpr, so it still loads
+local BYTECODE_VERSION = 5 -- 2: lines and chunk name for runtime errors; 3: operator lines; 4: IfLocalExpr; 5: classes
+local OLDEST_BYTECODE_VERSION = 3 -- an older version is a newer one without its newest node kinds, so it still loads
 
 -- Every node kind and its fields, as "name:type". The types are:
 --   node, node?, nodes, nodes?, blocks (a list of node lists), var, vars,
 --   uint, line (a uint where 0 means none), bool, string, string?, strings,
---   const, upvals, items
+--   const, upvals, items, var? (0 means none), count (a uint that may be
+--   0), members (a class's methods), set (strings, read as a set)
 local NODE_KINDS = {
 	-- expressions
 	{ "Const", "value:const" },
@@ -5628,10 +6037,23 @@ local NODE_KINDS = {
 	{ "Continue", "line:line" },
 	-- version 4
 	{ "IfLocalExpr", "var:var init:node value:node elseValue:node" },
+	-- version 5
+	{ "ClassGlobal", "name:string" },
+	{ "Private", "line:line owner:node obj:node slot:uint static:bool stash:var?" },
+	{
+		"Class",
+		"line:line name:string var:var? target:node? hidden:var super:node? open:bool fields:strings privateFields:count memberNames:set members:members",
+	},
 }
+
+-- How many node kinds each bytecode version knows.
+local KIND_COUNTS = { [3] = 29, [4] = 30, [5] = 33 }
 
 -- Lookups built from NODE_KINDS: kind name -> number, number -> fields.
 local KIND_NUMBER, KIND_INFO = {}, {}
+
+-- What a bare `class A` may assign to.
+local ASSIGNABLE_KINDS = { LocalVar = true, Upvalue = true, Global = true }
 
 -- Nodes whose body may hold break and continue.
 local LOOP_KINDS = { While = true, Repeat = true, NumericFor = true, GenericFor = true }
@@ -5747,6 +6169,31 @@ local function encode(proto)
 			end
 		elseif fieldType == "var" then
 			writeVar(value)
+		elseif fieldType == "var?" then
+			if value == nil then
+				uint(0)
+			else
+				writeVar(value)
+			end
+		elseif fieldType == "count" then
+			uint(value)
+		elseif fieldType == "set" then
+			local list = {}
+			for name in value do
+				list[#list + 1] = name
+			end
+			table.sort(list)
+			uint(#list)
+			for _, name in list do
+				str(name)
+			end
+		elseif fieldType == "members" then
+			uint(#value)
+			for _, member in value do
+				str(member.name)
+				uint(member.slot or 0)
+				writeNode(member.func)
+			end
 		elseif fieldType == "vars" then
 			uint(#value)
 			for _, var in value do
@@ -5803,6 +6250,7 @@ local function encode(proto)
 	out, n = {}, 0
 	emit(BYTECODE_SIGNATURE)
 	uint(BYTECODE_VERSION)
+	uint(if proto.usesClasses then 1 else 0)
 	uint(#strings)
 	for _, s in strings do
 		uint(#s)
@@ -5847,7 +6295,11 @@ local function decode(data: string)
 	if version < OLDEST_BYTECODE_VERSION or version > BYTECODE_VERSION then
 		fail("unsupported version " .. version .. " (expected " .. OLDEST_BYTECODE_VERSION .. " to " .. BYTECODE_VERSION .. ")")
 	end
-	local kindCount = if version == 3 then KIND_NUMBER.IfLocalExpr - 1 else #NODE_KINDS
+	local kindCount = KIND_COUNTS[version]
+	local flags = if version >= 5 then uint() else 0
+	if flags > 1 then
+		fail("unknown flags " .. flags)
+	end
 
 	local strings = {}
 	for i = 1, uint() do
@@ -5940,6 +6392,39 @@ local function decode(data: string)
 			return blocks
 		elseif fieldType == "var" then
 			return var()
+		elseif fieldType == "var?" then
+			if byte(data, pos) == 0 then
+				pos += 1
+				return nil
+			end
+			return var()
+		elseif fieldType == "count" then
+			return uint()
+		elseif fieldType == "set" then
+			local set = {}
+			for _ = 1, uint() do
+				local name = str()
+				if name == nil then
+					fail("missing string")
+				end
+				set[name] = true
+			end
+			return set
+		elseif fieldType == "members" then
+			local members = {}
+			for i = 1, uint() do
+				local name = str()
+				if name == nil then
+					fail("missing string")
+				end
+				local slot = uint()
+				local func = readNode(true)
+				if func.k ~= "Function" then
+					fail("a class member must be a function")
+				end
+				members[i] = { name = name, slot = if slot == 0 then nil else slot, func = func }
+			end
+			return members
 		elseif fieldType == "vars" then
 			local vars = {}
 			for i = 1, uint() do
@@ -6036,6 +6521,13 @@ local function decode(data: string)
 		if known and not known[node.op] then
 			fail("unknown operator " .. tostring(node.op))
 		end
+		if kind == "Class" then
+			if (node.var == nil) == (node.target == nil) then
+				fail("a class needs one name")
+			elseif node.target and not ASSIGNABLE_KINDS[node.target.k] then
+				fail("bad class target")
+			end
+		end
 		return node
 	end
 
@@ -6043,6 +6535,7 @@ local function decode(data: string)
 	if proto.k ~= "Function" then
 		fail("the main node must be a function")
 	end
+	proto.usesClasses = flags == 1 or nil
 	if pos ~= size + 1 then
 		fail("extra data after the end")
 	end
@@ -6155,7 +6648,7 @@ function Lumen.load(protoOrBytecode, env: { [any]: any }?)
 	-- Building the closures can still fail on a hand-made proto, or on code
 	-- nested deeply enough to run out of stack: report it, as for a parse error.
 	local ok, result = pcall(function()
-		local compileFunction = newCompiler(proto.source or "Lumen")
+		local compileFunction = newCompiler(proto.source or "Lumen", proto.usesClasses)
 		local make = compileFunction(proto)
 		-- The main chunk inherits `env` from this root "parent frame".
 		return make({ { adoptEnvironment(env or newDefaultEnvironment()) } })

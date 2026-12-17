@@ -114,7 +114,7 @@ Size of the Luau source each one ships:
 |  | Size | Files |
 | --- | ---: | ---: |
 | **Lumen** (compiler and runtime) | 267 KB | 1 |
-| **LumenLuau** + **LumenVM** | 369 KB | 2 |
+| **LumenLuau** + **LumenVM** | 370 KB | 2 |
 | LuauCompila compiler + VM | 577 KB | 20 |
 | LuauCompila compiler + BakedVM | 10.6 MB | 149 |
 | Ouro | 958 KB | 41 |

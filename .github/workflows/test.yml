@@ -38,3 +38,6 @@ jobs:
 
       - name: Malformed bytecode tests
         run: lune run tests/malformed-bytecode
+
+      - name: Syntax tests
+        run: lune run tests/syntax

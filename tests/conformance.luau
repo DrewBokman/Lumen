@@ -270,6 +270,7 @@ local NESTING = {
 	function(n) return "local t = {} return t" .. string.rep(".x", n) end,
 	function(n) return "return " .. string.rep("if true then 1 else ", n) .. "2" end,
 	function(n) return "return if false then 1 " .. string.rep("elseif false then 1 ", n) .. "else 2" end,
+	function(n) return "local x = 0 if x == 1 then x = 1 " .. string.rep("elseif x == 2 then x = 1 ", n) .. "end" end,
 }
 local nestingLimits = {}
 for i, make in NESTING do

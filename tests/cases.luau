@@ -145,4 +145,11 @@ lvl3() end))) return a, b, select(2, pcall(lvl2)), select(2, pcall(error, "d1"))
 	[===[local function f() return getfenv(1) end local e = { getfenv = getfenv } setfenv(f, e) return f() == e, getfenv(f) == e]===],
 	[===[local t = setmetatable({}, { __index = getfenv() }) setfenv(1, t) newGlobal = 42 return rawget(t, "newGlobal"), newGlobal]===],
 	[===[local early = function() return v end setfenv(1, setmetatable({ v = "new" }, { __index = getfenv() })) local late = function() return v end v = nil return early(), late()]===],
+	-- const declarations, explicit type instantiation, underscores in number literals
+	[===[const a = 5 const b, c = a + 1, a * 2 const function f(x) return x + a end local g = function() return a + b end return a, b, c, f(1), g()]===],
+	[===[const t = {1} t[1] = 2 t.x = 3 local const = 4 const += 1 local export = 7 export = export + 1 return t[1], t.x, const, export]===],
+	[===[local function id<T>(x: T): T return x end local o = {m = function<T>(self, x: T) return x end} return id<<number>>(4), o:m<<string>>("s"), (id)<<boolean>>(true)]===],
+	[===[return 1_000, 0x_ff, 0b1_0, 1e1_0, 1e_2, 1E+_1, 1.5_0, 1__2, 0xF_F_]===],
+	[===[local i, out = 0, {} repeat i += 1 if i % 2 == 0 then continue end out[#out + 1] = i local done = i > 6 until i > 8 return table.concat(out, ",")]===],
+	[===[local i = 0 repeat local x = i i += 1 if x == 1 then continue end until x >= 3 return i]===],
 }

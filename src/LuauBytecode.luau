@@ -142,6 +142,11 @@ local function analyze(main)
 			walkList(node.conds, context)
 			walkList(node.values, context)
 			walkExpr(node.elseValue, context)
+		elseif k == "IfLocalExpr" then
+			walkExpr(node.init, context)
+			declare(context, node.var, node.init)
+			walkExpr(node.value, context)
+			walkExpr(node.elseValue, context)
 		elseif k == "Interpolated" then
 			walkList(node.exprs, context)
 		end
@@ -833,6 +838,21 @@ local function compileLuau(main, chunkName: string): string
 				end
 				exprTo(node.elseValue, target)
 				patchAll(exits, here())
+			elseif k == "IfLocalExpr" then
+				-- As Luau compiles it: the local gets a register of its own,
+				-- seen only by the then value.
+				local scope = openScope()
+				local reg = allocate(1)
+				exprTo(node.init, reg)
+				activate(node.var, reg)
+				local otherwise = condition({ k = "LocalVar", var = node.var }, false)
+				exprTo(node.value, target)
+				closeScope(scope, true)
+				local exit = emitAD("JUMP", 0, 0)
+				patchAll(otherwise, here())
+				freeReg = saved
+				exprTo(node.elseValue, target)
+				patch(exit, here())
 			else
 				error("cannot compile " .. tostring(k))
 			end
@@ -1095,7 +1115,7 @@ local function compileLuau(main, chunkName: string): string
 			elseif k == "Binary" then
 				return node.op ~= "and" and node.op ~= "or"
 			end
-			return k ~= "Table" and k ~= "IfExpr"
+			return k ~= "Table" and k ~= "IfExpr" and k ~= "IfLocalExpr"
 		end
 
 		------------------------------------------------------------ statements
@@ -1458,6 +1478,7 @@ local function compileLuau(main, chunkName: string): string
 			constants = constants,
 			children = children,
 			lineDefined = if node.line and node.line > 0 then node.line else 1,
+			flags = if node.usesExport then 16 else 0, -- LPF_USES_EXPORT: the main chunk returns its exports
 			name = if name then stringId(name) else 0,
 		}
 		return id
@@ -1572,7 +1593,7 @@ local function compileLuau(main, chunkName: string): string
 		byte(p.numParams)
 		byte(p.numUpvalues)
 		byte(if p.isVararg then 1 else 0)
-		byte(0) -- flags
+		byte(p.flags)
 		varint(0) -- type information
 		varint(#p.code)
 		for _, word in p.code do

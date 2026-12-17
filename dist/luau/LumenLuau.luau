@@ -221,30 +221,28 @@ local function lex(src: string, chunkName: string)
 		end
 	end
 
+	-- As Luau reads a number: digits, '.' and '_', then an optional exponent
+	-- mark and sign, then any letters, digits and '_'. Every '_' is dropped
+	-- (even in or after the exponent) before the text is converted.
 	local function readNumber()
-		local s, e = find(src, "^0[xX][%x_]*", pos)
-		local text, value
-		if s then
-			text = sub(src, s, e)
-			value = tonumber((gsub(sub(text, 3), "_", "")), 16)
-		else
-			s, e = find(src, "^0[bB][01_]*", pos)
-			if s then
-				text = sub(src, s, e)
-				value = tonumber((gsub(sub(text, 3), "_", "")), 2)
-			else
-				s, e = find(src, "^[%d_]*%.?[%d_]*", pos)
-				local _, exponentEnd = find(src, "^[eE][%+%-]?%d+", e + 1)
-				if exponentEnd then
-					e = exponentEnd
-				end
-				text = sub(src, s, e)
-				value = tonumber((gsub(text, "_", "")))
+		local _, e = find(src, "^[%d%._]*", pos)
+		if find(src, "^[eE]", e + 1) then
+			e += 1
+			if find(src, "^[%+%-]", e + 1) then
+				e += 1
 			end
 		end
-		if find(src, "^[%w_]", e + 1) then
-			local _, wordEnd = find(src, "^[%w_%.]*", e + 1)
-			fail("malformed number", sub(src, pos, wordEnd))
+		_, e = find(src, "^[%w_]*", e + 1)
+		local text = sub(src, pos, e)
+		local digits = gsub(text, "_", "")
+		local prefix = sub(digits, 1, 2)
+		local value
+		if (prefix == "0x" or prefix == "0X") and #digits > 2 then
+			value = tonumber(sub(digits, 3), 16)
+		elseif (prefix == "0b" or prefix == "0B") and #digits > 2 then
+			value = tonumber(sub(digits, 3), 2)
+		elseif not find(digits, "[xXbB]") then
+			value = tonumber(digits)
 		end
 		if value == nil then
 			fail("malformed number", text)
@@ -424,6 +422,27 @@ local function parse(src: string, chunkName: string)
 
 	local expr, block, statements, parseType
 
+	-- Expressions with explicit type arguments (f<<T>>), which cannot be
+	-- assigned to.
+	local instantiated = {}
+	-- The conditions that decide whether the code being parsed runs: each
+	-- { condition, deadWhen } says Luau's compiler leaves the code out if the
+	-- condition is constant and its truth is deadWhen (`if false then`).
+	-- Whether a condition is constant is known once the whole script has
+	-- parsed (a local is constant if nothing assigns to it), so what depends
+	-- on it is checked then.
+	local guards = {}
+	local function guard(cond, deadWhen)
+		guards[#guards + 1] = { cond, deadWhen }
+	end
+	local function unguard(count)
+		for _ = 1, count or 1 do
+			guards[#guards] = nil
+		end
+	end
+	-- Plain locals' nodes -> their variable, for upvalues (see resolve).
+	local upvalueVars = {}
+
 	----------------------------------------------------------------- helpers
 
 	local function describe(i)
@@ -440,6 +459,22 @@ local function parse(src: string, chunkName: string)
 
 	local function fail(message)
 		error(format("%s:%d: %s near '%s'", chunkName, L[p], message, describe(p)), 0)
+	end
+
+	-- An error worded exactly as Luau words it, on `line`.
+	local function failAt(line, message)
+		error(format("%s:%d: %s", chunkName, line, message), 0)
+	end
+
+	-- Token `i` as Luau's messages quote it: 'then', 'x', "text" or <eof>.
+	local function quoted(i)
+		local k = K[i]
+		if k == "eof" then
+			return "<eof>"
+		elseif k == "string" then
+			return '"' .. V[i] .. '"'
+		end
+		return "'" .. describe(i) .. "'"
 	end
 
 	-- Native Luau refuses code nested more than 1,000 levels deep, counting
@@ -499,6 +534,7 @@ local function parse(src: string, chunkName: string)
 			upvalLookup = {},
 			isVararg = false,
 			loops = 0, -- how many loops we are inside (for break/continue)
+			loopStack = {}, -- those loops, innermost last (see loopBody)
 		}
 		return fs
 	end
@@ -534,6 +570,11 @@ local function parse(src: string, chunkName: string)
 
 	-- Finds `name` in an enclosing function and returns its upvalue index in
 	-- `f`, adding upvalues to every function in between as needed.
+	-- While the condition of a repeat..until loop that has a `continue` is
+	-- parsed: the loop body's locals (var -> the index of the statement
+	-- declaring it), and those the condition refers to, in order.
+	local watched, watchedRefs = nil, nil
+
 	local function findUpvalue(f, name)
 		local parent = f.parent
 		if not parent then
@@ -546,7 +587,8 @@ local function parse(src: string, chunkName: string)
 			key = var
 			desc = { fromParentLocal = true, index = var.slot }
 		else
-			local parentIndex = findUpvalue(parent, name)
+			local parentIndex
+			parentIndex, var = findUpvalue(parent, name)
 			if not parentIndex then
 				return nil
 			end
@@ -559,17 +601,44 @@ local function parse(src: string, chunkName: string)
 			f.upvals[index] = desc
 			f.upvalLookup[key] = index
 		end
-		return index
+		if watched and watched[var] then
+			watchedRefs[#watchedRefs + 1] = var
+		end
+		return index, var
 	end
 
-	local function resolve(name)
+	-- The table exported values live in (see exportStatement), once the
+	-- script exports one: { var = its hidden local, names = exported name ->
+	-- its line, functions = the locals of exported functions }.
+	local exports = nil
+	local EXPORTS_NAME = "(exports)" -- not a valid name, so no script can refer to it
+
+	local resolve
+	resolve = function(name)
+		if exports then
+			-- An exported local lives in the export table: `x` is `exports.x`.
+			local f, var = fs, nil
+			while f and not var do
+				var = findLocal(f, name)
+				f = f.parent
+			end
+			if var and var.exported then
+				local line = L[p - 1]
+				return { k = "Index", obj = resolve(EXPORTS_NAME), key = { k = "Const", value = name }, line = line, constName = if var.const then name else nil }
+			end
+		end
 		local var = findLocal(fs, name)
 		if var then
+			if watched and watched[var] then
+				watchedRefs[#watchedRefs + 1] = var
+			end
 			return { k = "LocalVar", var = var }
 		end
-		local index = findUpvalue(fs, name)
+		local index, upvalueVar = findUpvalue(fs, name)
 		if index then
-			return { k = "Upvalue", index = index }
+			local node = { k = "Upvalue", index = index, constName = if upvalueVar.const then name else nil }
+			upvalueVars[node] = upvalueVar
+			return node
 		end
 		return { k = "Global", name = name }
 	end
@@ -597,6 +666,14 @@ local function parse(src: string, chunkName: string)
 			until not accept(",")
 		end
 		expect(">")
+	end
+
+	-- <<T, U...>> after an expression or a method name.
+	local function skipTypeInstantiation()
+		local line = L[p]
+		p += 1 -- the first '<'
+		skipTypeArgs()
+		expectClosing(">", "<", line)
 	end
 
 	local function skipTableType()
@@ -798,6 +875,9 @@ local function parse(src: string, chunkName: string)
 			return { tableConstructor() }
 		end
 		local line = L[p]
+		if k == "(" and line ~= L[p - 1] then
+			failAt(line, "Ambiguous syntax: this looks like an argument list for a function call, but could also be a start of new statement; use ';' to separate statements")
+		end
 		expect("(")
 		if accept(")") then
 			return {}
@@ -844,9 +924,20 @@ local function parse(src: string, chunkName: string)
 				p += 1
 				line = L[p] -- the method name's line
 				local name = expectName()
+				if K[p] == "<" and K[p + 1] == "<" then
+					skipTypeInstantiation()
+				end
 				e = { k = "Method", obj = e, name = name, args = callArgs(), line = line }
 			elseif k == "(" or k == "string" or k == "{" then
 				e = { k = "Call", fn = e, args = callArgs(), line = line }
+			elseif k == "<" and K[p + 1] == "<" then
+				-- Explicit type arguments, f<<number>>: a type annotation only.
+				-- The result is a single value that cannot be assigned to.
+				skipTypeInstantiation()
+				if isMultiValue(e) then
+					e = { k = "Paren", inner = e }
+				end
+				instantiated[e] = true
 			else
 				depth = outerDepth
 				return e
@@ -855,20 +946,83 @@ local function parse(src: string, chunkName: string)
 		end
 	end
 
-	local function ifExpr()
-		p += 1 -- 'if'
+	local ifExpr
+
+	-- `local x = value` or `const x = value` after `if`, `elseif` or `while`:
+	-- one name, then the value. Returns the new local (not yet in scope) and
+	-- the value. `what` names the construct in Luau's messages.
+	local function conditionBinding(what)
+		local isConst = K[p] == "name"
+		p += 1 -- 'local' or 'const'
+		local name = expectName()
+		skipOptionalAnnotation()
+		if K[p] == "," then
+			failAt(L[p], format("Expected '=' after variable name in '%s local', got ','; only a single binding is allowed", what))
+		elseif K[p] ~= "=" then
+			failAt(L[p], format("Expected '=' when parsing %s local declaration, got %s", what, quoted(p)))
+		end
+		p += 1
+		local valueLine = L[p]
+		local value = expr()
+		local var = newLocals({ name })[1]
+		var.const = isConst
+		return var, value, valueLine
+	end
+
+	-- Whether `if`, `elseif` or `while` is followed by a binding (at token
+	-- `i`, by default the current one).
+	local function bindingFollows(i)
+		i = i or p
+		local k = K[i]
+		return k == "local" or (k == "name" and V[i] == "const" and K[i + 1] == "name")
+	end
+
+	-- `if local x = value then a else b`: x is visible only in `a`.
+	local function ifLocalExpr()
+		local var, value = conditionBinding("if")
+		expect("then")
+		local saved = fs.nactive
+		activate({ var })
+		local thenValue = expr()
+		fs.nactive = saved
+		local elseValue
+		if accept("elseif") then
+			deeper("expression")
+			elseValue = ifExpr()
+		else
+			expect("else")
+			elseValue = expr()
+		end
+		return { k = "IfLocalExpr", var = var, init = value, value = thenValue, elseValue = elseValue }
+	end
+
+	-- After `if` or `elseif`.
+	ifExpr = function()
 		local outerDepth = depth
+		if bindingFollows() then
+			local node = ifLocalExpr()
+			depth = outerDepth
+			return node
+		end
 		local conds, values = { expr() }, {}
 		expect("then")
 		values[1] = expr()
+		local elseValue
 		while accept("elseif") do
 			deeper("expression")
+			if bindingFollows() then
+				elseValue = ifLocalExpr()
+				break
+			end
 			conds[#conds + 1] = expr()
 			expect("then")
 			values[#values + 1] = expr()
 		end
-		expect("else")
-		local node = { k = "IfExpr", conds = conds, values = values, elseValue = expr() }
+		if not elseValue then
+			expect("else")
+			elseValue = expr()
+		end
+		local node = { k = "IfExpr", conds = conds, values = values, elseValue = elseValue }
 		depth = outerDepth
 		return node
 	end
@@ -920,6 +1074,7 @@ local function parse(src: string, chunkName: string)
 			expect("function")
 			return funcBody(false, nil, line)
 		elseif k == "if" then
+			p += 1
 			return ifExpr()
 		elseif k == "interpBegin" then
 			return interpolatedString()
@@ -976,59 +1131,348 @@ local function parse(src: string, chunkName: string)
 
 	local function checkAssignable(e)
 		local k = e.k
-		if k ~= "LocalVar" and k ~= "Upvalue" and k ~= "Global" and k ~= "Index" then
+		if (k ~= "LocalVar" and k ~= "Upvalue" and k ~= "Global" and k ~= "Index") or instantiated[e] then
 			fail("syntax error")
 		end
 	end
 
+	-- Before an assignment to `e`, which starts on `line`. Luau refuses to
+	-- assign to a const local (or an exported one), wherever the assignment
+	-- is; any other local assigned to is not a constant (see constTruth).
+	local function checkNotConst(e, line)
+		local name = e.constName or (e.k == "LocalVar" and e.var.const and e.var.name)
+		if name then
+			failAt(line, format("Variable '%s' is constant and may not be reassigned", name))
+		end
+		local var = if e.k == "LocalVar" then e.var else upvalueVars[e]
+		if var then
+			var.reassigned = true
+		end
+	end
+
+	-- What a constant condition always gives: true, false, or nil if it is
+	-- not constant. Luau's compiler skips the branches this rules out. Call
+	-- it once the whole script has parsed: a local whose value is constant
+	-- counts only if nothing ever assigns to it.
+	local function constTruth(e)
+		local k = e.k
+		if k == "Const" then
+			return e.value ~= nil and e.value ~= false
+		elseif k == "LocalVar" or k == "Upvalue" then
+			local var = if k == "LocalVar" then e.var else upvalueVars[e]
+			if var and var.parsedInit and not var.reassigned then
+				return constTruth(var.parsedInit)
+			end
+		elseif k == "Paren" then
+			return constTruth(e.inner)
+		elseif k == "Unary" and e.op == "not" then
+			local truth = constTruth(e.operand)
+			if truth == nil then
+				return nil
+			end
+			return not truth
+		elseif k == "Binary" and (e.op == "and" or e.op == "or") then
+			local left, right = constTruth(e.left), constTruth(e.right)
+			if e.op == "and" then
+				if left == false or right == false then
+					return false
+				elseif left == true then
+					return right
+				end
+			elseif left == true then
+				return true
+			elseif left == false then
+				return right
+			end
+		end
+		return nil
+	end
+
+	-- Whether code parsed under the guards in `list` (see guards) is compiled.
+	local function isLive(list)
+		for _, g in list do
+			if constTruth(g[1]) == g[2] then
+				return false
+			end
+		end
+		return true
+	end
+
+	-- Checks left until the whole script has parsed (see the repeat
+	-- statement), and the guards of each top-level return.
+	local repeatChecks, mainReturns = {}, {}
+
+	-- Loops, innermost last, of the function being parsed: a repeat loop
+	-- notes each `continue` in it (see the repeat statement).
 	local function loopBody()
 		fs.loops += 1
+		local loops = fs.loopStack
+		loops[#loops + 1] = { isRepeat = false }
 		local body = block()
+		loops[#loops] = nil
 		fs.loops -= 1
 		return body
 	end
 
+	-- Names with optional type annotations, and the line of each.
 	local function nameList()
+		local lines = { L[p] }
 		local names = { expectName() }
 		skipOptionalAnnotation()
 		while accept(",") do
+			lines[#lines + 1] = L[p]
 			names[#names + 1] = expectName()
 			skipOptionalAnnotation()
 		end
-		return names
+		return names, lines
+	end
+
+	-- Luau needs enough values for every name of a const declaration (or a
+	-- call or `...` last, which may give them).
+	local function checkConstValues(names, exprs, line)
+		local n = #exprs
+		if not ((n > 0 and isMultiValue(exprs[n])) or n == #names) then
+			failAt(line, "Missing initializer in const declaration")
+		end
+	end
+
+	-- After `local` or `const` (which started on `line`): `function name
+	-- body`, or names and values.
+	local function localDeclaration(line, isConst, hasAttributes)
+		if accept("function") then
+			local name = expectName()
+			local vars = newLocals({ name })
+			vars[1].const = isConst
+			activate(vars) -- visible inside its own body, for recursion
+			return { k = "LocalFunction", var = vars[1], func = funcBody(false, name, line) }
+		end
+		if hasAttributes then
+			failAt(L[p], format("Expected 'function' after local declaration with attribute, but got %s instead", quoted(p)))
+		end
+		local names = nameList()
+		local exprs = {}
+		if accept("=") then
+			exprs = exprList()
+		end
+		if isConst then
+			checkConstValues(names, exprs, line)
+		end
+		local vars = newLocals(names)
+		for i, var in vars do
+			var.const = isConst
+			var.parsedInit = exprs[i] -- see constTruth
+		end
+		activate(vars) -- activated after the values, so `local x = x` works
+		return { k = "Local", vars = vars, exprs = exprs }
+	end
+
+	-- What exports need at the end of the main chunk: whether a top-level
+	-- `return` was parsed, and whether one is compiled (not in code a
+	-- constant condition skips); whether a top-level `export type` was seen.
+	local mainFs, nesting = nil, 0
+	local mainReturnParsed, typeExported = false, false
+
+	local function exportTarget(name, line)
+		return { k = "Index", obj = { k = "LocalVar", var = exports.var }, key = { k = "Const", value = name }, line = line }
+	end
+
+	-- export local / export const / export function, with `export` (on
+	-- `line`) just read. An exported local lives in a table the main chunk
+	-- creates at the first export: reading or writing it reads or writes the
+	-- table (see resolve). An exported function is a const local, put in the
+	-- table when the chunk ends; then the chunk returns the table, frozen.
+	local function exportStatement(line, hasAttributes)
+		if fs ~= mainFs or nesting ~= 1 then
+			failAt(line, "'export' may only be applied to top-level statements")
+		elseif mainReturnParsed then
+			failAt(line, "Exporting values is not compatible with top-level return (export/return conflict)")
+		elseif hasAttributes and K[p] ~= "function" then
+			failAt(L[p], format("Expected 'function' after export declaration with attribute, but got %s instead", quoted(p)))
+		end
+		local isConst = K[p] == "name" -- export const
+		if K[p] == "local" and K[p + 1] == "function" then
+			failAt(line, "'export' must be followed by an identifier or 'function'; try removing 'local'")
+		elseif isConst and K[p + 1] == "function" then
+			failAt(line, "'export' must be followed by an identifier or 'function'")
+		end
+		local prelude = nil
+		if not exports then
+			local vars = newLocals({ EXPORTS_NAME })
+			activate(vars)
+			exports = { var = vars[1], names = {}, functions = {} }
+			prelude = { k = "Local", vars = vars, exprs = { { k = "Table", items = {} } }, line = line }
+		end
+		local function claim(name, nameLine)
+			if exports.names[name] then
+				failAt(nameLine, format("Duplicate exported identifier '%s'", name))
+			end
+			exports.names[name] = true
+		end
+
+		local node
+		if accept("function") then
+			local nameLine = L[p]
+			local name = expectName()
+			local vars = newLocals({ name })
+			vars[1].const = true
+			activate(vars)
+			node = { k = "LocalFunction", var = vars[1], func = funcBody(false, name, line) }
+			claim(name, nameLine)
+			exports.functions[#exports.functions + 1] = vars[1]
+		else
+			p += 1 -- 'local' or 'const'
+			local names, nameLines = nameList()
+			local exprs = {}
+			if accept("=") then
+				exprs = exprList()
+			end
+			if isConst then
+				checkConstValues(names, exprs, line)
+			end
+			local targets = {}
+			for i, name in names do
+				claim(name, nameLines[i])
+				targets[i] = exportTarget(name, line)
+			end
+			local vars = newLocals(names)
+			for _, var in vars do
+				var.exported = true -- see resolve
+				var.const = isConst
+			end
+			activate(vars)
+			node = { k = "Assign", targets = targets, exprs = exprs } -- with no values, each is nil
+		end
+		node.prelude = prelude
+		return node
+	end
+
+	local ifStatement
+
+	-- After an if statement's `then` block: `elseif ...`, `else block` or
+	-- nothing, then `end`. Returns the else block.
+	local function elsePart(line)
+		local elseBlock = nil
+		if K[p] == "elseif" then
+			p += 1
+			deeper("elseif") -- Luau parses each elseif as an if inside the last
+			local nestedLine = L[p]
+			local nested = ifStatement(line)
+			nested.line = nestedLine
+			elseBlock = { nested }
+		else
+			if accept("else") then
+				elseBlock = block()
+			end
+			expectClosing("end", "if", line)
+		end
+		return elseBlock
+	end
+
+	-- After `if` or `elseif`, up to and including `end`. The if statement
+	-- started on `line`.
+	ifStatement = function(line)
+		if bindingFollows() then
+			-- `if local x = value then ... else ... end` is
+			-- `do local x = value if x then ... else ... end end`, with x
+			-- visible only in the then block.
+			local var, value, valueLine = conditionBinding("if")
+			expect("then")
+			local saved = fs.nactive
+			activate({ var })
+			guard(value, false)
+			local thenBlock = block()
+			unguard()
+			fs.nactive = saved
+			guard(value, true)
+			local elseBlock = elsePart(line)
+			unguard()
+			return {
+				k = "Do",
+				body = {
+					{ k = "Local", vars = { var }, exprs = { value }, line = valueLine },
+					{ k = "If", conds = { { k = "LocalVar", var = var } }, blocks = { thenBlock }, elseBlock = elseBlock, line = valueLine },
+				},
+				line = valueLine,
+			}
+		end
+
+		local conds, blocks = {}, {}
+		local elseBlock = nil
+		repeat
+			local cond = expr()
+			expect("then")
+			conds[#conds + 1] = cond
+			guard(cond, false)
+			blocks[#blocks + 1] = block()
+			unguard()
+			guard(cond, true) -- what follows runs only if this is not constant true
+			if K[p] == "elseif" and bindingFollows(p + 1) then
+				p += 1
+				deeper("elseif")
+				local nestedLine = L[p]
+				local nested = ifStatement(line)
+				nested.line = nestedLine
+				unguard(#conds)
+				return { k = "If", conds = conds, blocks = blocks, elseBlock = { nested } }
+			end
+		until not (accept("elseif") and (deeper("elseif") or true))
+		if accept("else") then
+			elseBlock = block()
+		end
+		unguard(#conds)
+		expectClosing("end", "if", line)
+		return { k = "If", conds = conds, blocks = blocks, elseBlock = elseBlock }
 	end
 
 	local function statement()
+		local hasAttributes = false
 		if K[p] == "@" then
 			skipAttributes() -- e.g. @native function f() / @native local function f()
+			hasAttributes = true
+			local k = K[p]
+			if not (k == "function" or k == "local" or (k == "name" and (V[p] == "export" or V[p] == "const"))) then
+				failAt(
+					L[p],
+					format(
+						"Expected 'function', 'local function', 'const function', 'declare function' or a function type declaration after attribute, but got %s instead",
+						quoted(p)
+					)
+				)
+			end
 		end
 		local line = L[p]
 		local k = K[p]
 
 		if k == ";" then
-			p += 1
-			return nil
+			failAt(L[p], "Expected identifier when parsing expression, got ';'")
 		elseif k == "if" then
 			p += 1
-			local conds, blocks = { expr() }, {}
-			expect("then")
-			blocks[1] = block()
-			while accept("elseif") do
-				conds[#conds + 1] = expr()
-				expect("then")
-				blocks[#blocks + 1] = block()
-			end
-			local elseBlock = nil
-			if accept("else") then
-				elseBlock = block()
-			end
-			expectClosing("end", "if", line)
-			return { k = "If", conds = conds, blocks = blocks, elseBlock = elseBlock }
+			return ifStatement(line)
 		elseif k == "while" then
 			p += 1
+			if bindingFollows() then
+				-- `while local x = value do ... end` is `while true do local
+				-- x = value if not x then break end ... end`: the value is
+				-- read again each time round, and each time is a new local.
+				local var, value, valueLine = conditionBinding("while")
+				expect("do")
+				local saved = fs.nactive
+				activate({ var })
+				guard(value, false)
+				local body = loopBody()
+				unguard()
+				fs.nactive = saved
+				expectClosing("end", "while", line)
+				local test = { k = "Unary", op = "not", operand = { k = "LocalVar", var = var }, line = valueLine }
+				table.insert(body, 1, { k = "Local", vars = { var }, exprs = { value }, line = valueLine })
+				table.insert(body, 2, { k = "If", conds = { test }, blocks = { { { k = "Break", line = valueLine } } }, line = valueLine })
+				return { k = "While", cond = { k = "Const", value = true }, body = body, line = valueLine }
+			end
 			local cond = expr()
 			expect("do")
+			guard(cond, false)
 			local body = loopBody()
+			unguard()
 			expectClosing("end", "while", line)
 			return { k = "While", cond = cond, body = body }
 		elseif k == "do" then
@@ -1073,10 +1517,34 @@ local function parse(src: string, chunkName: string)
 			p += 1
 			local saved = fs.nactive
 			fs.loops += 1
-			local body = statements() -- `until` can see the body's locals
+			local loops = fs.loopStack
+			local loop = { isRepeat = true, index = 0, continues = {} }
+			loops[#loops + 1] = loop
+			local body = statements(loop) -- `until` can see the body's locals
+			loops[#loops] = nil
 			fs.loops -= 1
 			expectClosing("until", "repeat", line)
+			-- Luau's compiler refuses a condition that reads a local the first
+			-- `continue` it compiles skips: one declared after the statement
+			-- holding it. Note what the condition reads; check once it is
+			-- known which continue that is.
+			local outerWatched, outerRefs = watched, watchedRefs
+			local condLine = L[p]
+			if #loop.continues > 0 then
+				watched, watchedRefs = {}, {}
+				for i, s in body do
+					if s.k == "Local" then
+						for _, var in s.vars do
+							watched[var] = i
+						end
+					elseif s.k == "LocalFunction" then
+						watched[s.var] = i
+					end
+				end
+				repeatChecks[#repeatChecks + 1] = { continues = loop.continues, declaredAt = watched, refs = watchedRefs, line = condLine }
+			end
 			local cond = expr()
+			watched, watchedRefs = outerWatched, outerRefs
 			fs.nactive = saved
 			return { k = "Repeat", body = body, cond = cond }
 		elseif k == "function" then
@@ -1095,23 +1563,11 @@ local function parse(src: string, chunkName: string)
 					break
 				end
 			end
+			checkNotConst(target, line)
 			return { k = "Assign", targets = { target }, exprs = { funcBody(isMethod, fullName, line) } }
 		elseif k == "local" then
 			p += 1
-			if accept("function") then
-				local name = expectName()
-				local vars = newLocals({ name })
-				activate(vars) -- visible inside its own body, for recursion
-				return { k = "LocalFunction", var = vars[1], func = funcBody(false, name, line) }
-			end
-			local names = nameList()
-			local exprs = {}
-			if accept("=") then
-				exprs = exprList()
-			end
-			local vars = newLocals(names)
-			activate(vars) -- activated after the values, so `local x = x` works
-			return { k = "Local", vars = vars, exprs = exprs }
+			return localDeclaration(line, false, hasAttributes)
 		elseif k == "break" then
 			if fs.loops == 0 then
 				fail("no loop to break")
@@ -1120,12 +1576,24 @@ local function parse(src: string, chunkName: string)
 			return { k = "Break" }
 		elseif k == "name" then
 			local word = V[p]
-			if word == "continue" and not CONTINUE_IS_NAME[K[p + 1]] then
+			local nextKind = K[p + 1]
+			local isName = CONTINUE_IS_NAME[nextKind] or (nextKind == "<" and K[p + 2] == "<")
+			if word == "continue" and not isName then
 				if fs.loops == 0 then
 					fail("no loop to continue")
 				end
 				p += 1
+				local loop = fs.loopStack[#fs.loopStack]
+				if loop.isRepeat then
+					loop.continues[#loop.continues + 1] = { index = loop.index, line = line, guards = clone(guards) }
+				end
 				return { k = "Continue" }
+			elseif word == "const" and (hasAttributes or not isName) then
+				p += 1
+				return localDeclaration(line, true, hasAttributes)
+			elseif word == "export" and (hasAttributes or nextKind == "local" or nextKind == "function" or (nextKind == "name" and V[p + 1] == "const")) then
+				p += 1
+				return exportStatement(line, hasAttributes)
 			end
 			-- type declarations: [export] type Name<T> = ...   /   type function ...
 			local isExport = word == "export" and K[p + 1] == "name" and V[p + 1] == "type"
@@ -1145,6 +1613,11 @@ local function parse(src: string, chunkName: string)
 					end
 					expect("=")
 					parseType()
+					-- A module that exports types and returns nothing returns an
+					-- empty frozen table (see parse's end).
+					if isExport and fs == mainFs and nesting == 1 then
+						typeExported = true
+					end
 				end
 				return nil
 			end
@@ -1153,9 +1626,13 @@ local function parse(src: string, chunkName: string)
 		-- Expression statement: a call, or an assignment.
 		local e = suffixedExpr()
 		if K[p] == "=" or K[p] == "," then
+			checkNotConst(e, line)
 			local targets = { e }
 			while accept(",") do
-				targets[#targets + 1] = suffixedExpr()
+				local targetLine = L[p]
+				local target = suffixedExpr()
+				checkNotConst(target, targetLine)
+				targets[#targets + 1] = target
 			end
 			expect("=")
 			local exprs = exprList()
@@ -1166,6 +1643,7 @@ local function parse(src: string, chunkName: string)
 		end
 		local op = COMPOUND_OPS[K[p]]
 		if op then
+			checkNotConst(e, line)
 			checkAssignable(e)
 			p += 1
 			return { k = "CompoundAssign", target = e, op = op, value = expr() }
@@ -1176,9 +1654,12 @@ local function parse(src: string, chunkName: string)
 		return { k = "CallStatement", call = e }
 	end
 
-	statements = function()
+	-- `loop`, if given, is the repeat loop whose body this is: it learns
+	-- the index of each statement as it is parsed.
+	statements = function(loop)
 		local list = {}
 		local outerDepth = depth
+		nesting += 1
 		while not BLOCK_END[K[p]] do
 			local line = L[p]
 			depth = outerDepth
@@ -1189,19 +1670,36 @@ local function parse(src: string, chunkName: string)
 				if not BLOCK_END[K[p]] and K[p] ~= ";" then
 					exprs = exprList()
 				end
-				accept(";")
-				if not BLOCK_END[K[p]] then
-					fail("'end' expected")
+				if fs == mainFs then
+					if exports then
+						failAt(line, "Exporting values is not compatible with top-level return (export/return conflict)")
+					end
+					mainReturnParsed = true
+					mainReturns[#mainReturns + 1] = clone(guards)
 				end
+				accept(";")
 				list[#list + 1] = { k = "Return", exprs = exprs, line = line }
-				break
+				break -- nothing may follow it: the block's end must
+			end
+			if loop then
+				loop.index = #list + 1
 			end
 			local s = statement()
+			accept(";")
 			if s then
-				s.line = s.errorLine or line -- used to put the script's line in runtime errors
+				s.line = s.errorLine or s.line or line -- used to put the script's line in runtime errors
+				if s.prelude then
+					list[#list + 1] = s.prelude
+					s.prelude = nil
+				end
 				list[#list + 1] = s
+				-- As after return, nothing may follow break or continue.
+				if s.k == "Break" or s.k == "Continue" then
+					break
+				end
 			end
 		end
+		nesting -= 1
 		depth = outerDepth
 		return list
 	end
@@ -1216,9 +1714,53 @@ local function parse(src: string, chunkName: string)
 	-- The whole chunk is the body of a vararg function.
 	local main = openFunction()
 	main.isVararg = true
+	mainFs = main
 	local body = block()
 	if K[p] ~= "eof" then
 		fail("'<eof>' expected")
+	end
+	for _, check in repeatChecks do
+		for _, cont in check.continues do
+			if isLive(cont.guards) then
+				for _, var in check.refs do
+					if check.declaredAt[var] > cont.index then
+						error(
+							format(
+								"%s:%d: Local %s used in the repeat..until condition is undefined because continue statement on line %d jumps over it",
+								chunkName,
+								check.line,
+								var.name,
+								cont.line
+							),
+							0
+						)
+					end
+				end
+				break
+			end
+		end
+	end
+	local mainReturnCompiled = false
+	for _, list in mainReturns do
+		mainReturnCompiled = mainReturnCompiled or isLive(list)
+	end
+
+	-- A module that exports values returns them in a frozen table when it
+	-- reaches its end, as does one that exports types and has no top-level
+	-- return (with an empty table).
+	local exportTable = nil
+	local lastLine = L[p]
+	if exports then
+		for _, var in exports.functions do
+			body[#body + 1] = { k = "Assign", targets = { exportTarget(var.name, lastLine) }, exprs = { { k = "LocalVar", var = var } }, line = lastLine }
+		end
+		exportTable = { k = "LocalVar", var = exports.var }
+	elseif typeExported and not mainReturnCompiled then
+		exportTable = { k = "Table", items = {} }
+	end
+	if exportTable then
+		local freeze = { k = "Index", obj = { k = "Global", name = "table" }, key = { k = "Const", value = "freeze" }, line = lastLine }
+		body[#body + 1] = { k = "Return", exprs = { { k = "Call", fn = freeze, args = { exportTable }, line = lastLine } }, line = lastLine }
 	end
 	return {
 		k = "Function",
@@ -1230,6 +1772,7 @@ local function parse(src: string, chunkName: string)
 		name = "main chunk",
 		line = 0,
 		source = chunkName,
+		usesExport = exportTable ~= nil or nil,
 	}
 end
 
@@ -1370,6 +1913,11 @@ local function analyze(main)
 		elseif k == "IfExpr" then
 			walkList(node.conds, context)
 			walkList(node.values, context)
+			walkExpr(node.elseValue, context)
+		elseif k == "IfLocalExpr" then
+			walkExpr(node.init, context)
+			declare(context, node.var, node.init)
+			walkExpr(node.value, context)
 			walkExpr(node.elseValue, context)
 		elseif k == "Interpolated" then
 			walkList(node.exprs, context)
@@ -2062,6 +2610,21 @@ local function compileLuau(main, chunkName: string): string
 				end
 				exprTo(node.elseValue, target)
 				patchAll(exits, here())
+			elseif k == "IfLocalExpr" then
+				-- As Luau compiles it: the local gets a register of its own,
+				-- seen only by the then value.
+				local scope = openScope()
+				local reg = allocate(1)
+				exprTo(node.init, reg)
+				activate(node.var, reg)
+				local otherwise = condition({ k = "LocalVar", var = node.var }, false)
+				exprTo(node.value, target)
+				closeScope(scope, true)
+				local exit = emitAD("JUMP", 0, 0)
+				patchAll(otherwise, here())
+				freeReg = saved
+				exprTo(node.elseValue, target)
+				patch(exit, here())
 			else
 				error("cannot compile " .. tostring(k))
 			end
@@ -2324,7 +2887,7 @@ local function compileLuau(main, chunkName: string): string
 			elseif k == "Binary" then
 				return node.op ~= "and" and node.op ~= "or"
 			end
-			return k ~= "Table" and k ~= "IfExpr"
+			return k ~= "Table" and k ~= "IfExpr" and k ~= "IfLocalExpr"
 		end
 
 		------------------------------------------------------------ statements
@@ -2687,6 +3250,7 @@ local function compileLuau(main, chunkName: string): string
 			constants = constants,
 			children = children,
 			lineDefined = if node.line and node.line > 0 then node.line else 1,
+			flags = if node.usesExport then 16 else 0, -- LPF_USES_EXPORT: the main chunk returns its exports
 			name = if name then stringId(name) else 0,
 		}
 		return id
@@ -2801,7 +3365,7 @@ local function compileLuau(main, chunkName: string): string
 		byte(p.numParams)
 		byte(p.numUpvalues)
 		byte(if p.isVararg then 1 else 0)
-		byte(0) -- flags
+		byte(p.flags)
 		varint(0) -- type information
 		varint(#p.code)
 		for _, word in p.code do

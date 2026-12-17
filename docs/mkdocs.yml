@@ -60,6 +60,7 @@ nav:
   - Internals:
       - How It Works: How-It-Works.md
       - Performance: Performance.md
+      - Comparison: Comparison.md
   - Contributing: Contributing.md
 
 markdown_extensions:

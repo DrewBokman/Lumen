@@ -65,6 +65,7 @@ Each is **one ModuleScript with no dependencies**. Take it from
 - 🔒 **Running untrusted code?** → [Environments and Sandboxing](Environments-and-Sandboxing)
 - 📦 **Sending code from server to client?** → [Bytecode](Bytecode)
 - 📊 **Want the numbers?** → [Performance](Performance)
+- 🆚 **Weighing it against LuauCompila or Ouro?** → [Comparison](Comparison)
 - 🛠️ **Curious about the internals?** → [How It Works](How-It-Works)
 - ⚠️ **Hit something odd?** → [Limits](Limits) and [FAQ](FAQ)
 - 🤝 **Want to help?** → [Contributing](Contributing)

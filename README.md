@@ -380,6 +380,9 @@ Size of the Luau source each one ships:
 | LuauCompila compiler + BakedVM | 10.6 MB | 149 |
 | Ouro | 958 KB | 41 |
 
+Compatibility, recursion depth and a per-category breakdown are on the
+[Comparison](https://github.com/DrewBokman/Lumen/wiki/Comparison) wiki page.
+
 LuauCompila's BakedVM is the fastest of these and about forty times Lumen's
 size. Lumen runs faster than LuauCompila's plain VM when interpreted and
 slower with native code generation. LumenLuau's bytecode runs on the stock VM

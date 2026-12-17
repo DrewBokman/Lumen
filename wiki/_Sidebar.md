@@ -13,6 +13,7 @@
 
 **Deep dive**
 - 📊 [Performance](Performance)
+- 🆚 [Comparison](Comparison)
 - 🛠️ [How It Works](How-It-Works)
 - ⚠️ [Limits](Limits)
 

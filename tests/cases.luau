@@ -159,4 +159,12 @@ lvl3() end))) return a, b, select(2, pcall(lvl2)), select(2, pcall(error, "d1"))
 	[===[local k = 3 local x = 0 local function outer() local function inner() x += k return x, k end return inner end return outer()(), outer()()]===],
 	[===[local c = 5 local fs = {} for i = 1, 2 do fs[i] = function() return c end end return fs[1](), fs[2]()]===],
 	[===[local s = "ab" local t = {} function t:m() return s, self == t end local n = #s return t:m(), n, s .. s, (function() return s .. "!" end)()]===],
+	-- a method call last in a local declaration may give every local a value
+	[===[local t = {m = function(self) return 7, 8 end} local a, b = t:m() local s = "abc" local c, d = s:byte(1, 2) local function f() return b, d end return a, b, c, d, f(), b == nil, b .. ""]===],
+	-- o:name() with no method `name`
+	[===[local function msg(f, ...) local ok, e = pcall(f, ...) return ok, (string.gsub(tostring(e), "^.-:%d+: ", "")) end local t = {} local log = {} local function g() log[#log + 1] = 1 return 1 end return msg(function() return t:nope() end), msg(function() return ("s"):nope(g()) end), #log, msg(function() local u = {nope = 5} return u:nope() end), msg(function() t:nope(1, 2, 3, 4) end)]===],
+	-- do blocks run inline: locals, captures, break, continue and returns in them
+	[===[local fs, out = {}, {} for i = 1, 5 do do local v = i * 10 fs[#fs + 1] = function() v += 1 return v end if i == 2 then continue end if i == 4 then break end end out[#out + 1] = i end local function f(n) do if n > 0 then return "pos" end end do local y = n * 2 if y < 0 then return "neg" end end do return "zero" end end return table.concat(out, ","), fs[1](), fs[1](), fs[3](), f(1), f(-1), f(0)]===],
+	-- constant comparisons
+	[===[local n = 0 if 1 == 2 then n += 1 end if "a" < "b" then n += 10 end if 0 / 0 == 0 / 0 then n += 100 end if #"ab" == 2 then n += 1000 end if nil == false then n += 10000 end return n]===],
 }

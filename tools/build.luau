@@ -167,7 +167,7 @@ end
 	LumenLuau.compile(source, chunkName?) -> bytecode | nil, errorMessage
 
 	Compiles `source` to Luau bytecode. On a syntax error it returns nil and
-	a message such as `[string "MyScript"]:3: 'end' expected near '<eof>'`.
+	a message such as `[string "MyScript"]:3: Expected 'end' (to close 'function' at line 1), got <eof>`.
 ]=]
 function LumenLuau.compile(source: string, chunkName: string?)
 	if type(source) ~= "string" then

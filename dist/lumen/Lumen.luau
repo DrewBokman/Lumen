@@ -134,13 +134,22 @@ local function utf8Char(code)
 	return char(0xF0 + floor(code / 262144), 0x80 + floor(code / 4096) % 64, 0x80 + floor(code / 64) % 64, 0x80 + code % 64)
 end
 
--- Returns three parallel arrays: token kinds, token values and line numbers.
--- A kind is "name", "number", "string", "eof", one of the interpolated string
--- parts ("interpBegin", "interpMid", "interpEnd"), or the keyword or symbol
--- itself (for example "local" or "+=").
-local function lex(src: string, chunkName: string)
-	local kinds, values, lines = {}, {}, {}
-	local opens = {} -- where each '<' starts in src, for Luau's column in messages
+-- Splits Luau source code into tokens, read the way Luau's lexer reads them.
+-- Returns parallel arrays: token kinds, values, line numbers and where each
+-- token starts in src; and where each line starts. A kind is "name",
+-- "number", "string", "eof", a piece of an interpolated string
+-- ("interpSimple" for one with no expressions, or "interpBegin",
+-- "interpMid", "interpEnd"), "attribute" (@name; its value is the name) or
+-- the keyword or symbol itself (for example "local", "+=" or "@["). Text
+-- Luau's lexer cannot read becomes a token its parser reports when it meets
+-- it: a number with no value (malformed), a string with no value (a
+-- malformed escape sequence), "broken" (an unfinished string),
+-- "brokenComment", "doubleBrace" ('{{' in an interpolated string),
+-- "unicode" (a character outside ASCII, its value what Luau calls it) or any
+-- other character itself.
+local function lex(src: string)
+	local kinds, values, lines, offsets = {}, {}, {}, {}
+	local lineStarts = { 1 } -- where each line starts, unless inside a token
 	local count = 0
 	local pos, line = 1, 1
 
@@ -148,19 +157,24 @@ local function lex(src: string, chunkName: string)
 	-- closes a table or an `{expression}` inside an interpolated string.
 	local braces = {}
 
-	local function fail(message, near)
-		error(format("%s:%d: %s near '%s'", chunkName, line, message, near), 0)
-	end
-
-	local function push(kind, value, atLine)
+	local function push(kind, value, atLine, start)
 		count += 1
 		kinds[count] = kind
 		values[count] = value
 		lines[count] = atLine or line
+		offsets[count] = start or pos
+	end
+
+	-- Moves pos to `to`, counting the lines passed.
+	local function advance(to)
+		local _, newlines = gsub(sub(src, pos, to - 1), "\n", "")
+		line += newlines
+		pos = to
 	end
 
 	-- Reads [[...]] or [==[...]==] starting at `start` (the first '[').
-	-- Returns the contents, or nil if there is no long bracket there.
+	-- Returns the contents, false if the string never ends, or nil if there
+	-- is no long bracket there.
 	local function readLong(start)
 		local _, openEnd, equals = find(src, "^%[(=*)%[", start)
 		if not openEnd then
@@ -168,12 +182,11 @@ local function lex(src: string, chunkName: string)
 		end
 		local closeStart, closeEnd = find(src, "]" .. equals .. "]", openEnd + 1, true)
 		if not closeStart then
-			fail("unfinished long string or comment", "<eof>")
+			advance(#src + 1)
+			return false
 		end
 		local text = sub(src, openEnd + 1, closeStart - 1)
-		local _, newlines = gsub(text, "\n", "")
-		line += newlines
-		pos = closeEnd + 1
+		advance(closeEnd + 1)
 		-- A newline straight after the opening bracket is not part of the string.
 		if byte(text, 1) == 13 then
 			text = sub(text, byte(text, 2) == 10 and 3 or 2)
@@ -183,96 +196,147 @@ local function lex(src: string, chunkName: string)
 		return text
 	end
 
-	-- Reads a quoted string body from `start` up to one of the stop characters
-	-- in `stopClass` (a pattern class). Returns the text and the stop byte,
-	-- and leaves `pos` just after the stop character.
-	local function readQuoted(start, stopClass)
+	-- The escape sequence whose letter or digit is at `at` (just after a
+	-- backslash), as Luau decodes it: its value and where it ends (just
+	-- after), or nil if it is malformed.
+	local function escape(at)
+		local e = sub(src, at, at)
+		local simple = ESCAPES[e]
+		if simple then
+			if e == "\n" then
+				line += 1
+			end
+			return simple, at + 1
+		elseif e == "\r" then
+			if byte(src, at + 1) == 10 then
+				line += 1
+				return "\n", at + 2
+			end
+			return "\n", at + 1
+		elseif e == "z" then
+			local _, spaceEnd, space = find(src, "^([ \t\r\n\v\f]*)", at + 1)
+			if find(space, "\n", 1, true) then
+				local _, newlines = gsub(space, "\n", "")
+				line += newlines
+			end
+			return "", spaceEnd + 1
+		elseif e == "x" then
+			local hex = match(src, "^%x%x", at + 1)
+			if hex then
+				return char(tonumber(hex, 16)), at + 3
+			end
+			return nil
+		elseif e == "u" then
+			local digits = match(src, "^{(%x*)}", at + 1)
+			if not digits or #digits == 0 or #digits > 16 then
+				return nil
+			end
+			local code = 0
+			for i = 1, #digits do
+				code = (code * 16 + tonumber(sub(digits, i, i), 16)) % 4294967296 -- as a 32-bit number
+			end
+			if code >= 0x110000 then
+				return nil
+			end
+			return utf8Char(code), at + #digits + 3
+		elseif find(e, "^%d") then
+			local digits = match(src, "^%d%d?%d?", at)
+			local value = tonumber(digits)
+			if value > 255 then
+				return nil
+			end
+			return char(value), at + #digits
+		elseif e == "" then
+			return nil
+		end
+		return e, at + 1 -- Luau keeps the character of an escape it does not know: "\(" is "("
+	end
+
+	-- Reads a quoted string body from `start` up to one of the characters in
+	-- `stopClass` (a pattern class with '\\', '\r' and '\n' in it). Returns
+	-- the value (nil if an escape sequence is malformed) and the stop byte,
+	-- and leaves pos just
+	-- after the stop character. At the end of a line or of the source the
+	-- string is unfinished: then the stop byte is nil and pos is left there.
+	local function readQuoted(start, stopClass, interpolated)
 		local parts, n = {}, 0
 		local p = start
+		local good = true
 		while true do
 			local s = find(src, stopClass, p)
 			if not s then
-				fail("unfinished string", "<eof>")
+				pos = #src + 1
+				return nil
 			end
 			local c = byte(src, s)
 			n += 1
 			parts[n] = sub(src, p, s - 1)
-			if c == 10 then
-				fail("unfinished string", sub(src, start - 1, s - 1))
+			if c == 10 or c == 13 then
+				pos = s
+				return nil
 			elseif c ~= 92 then -- not a backslash: we reached the stop character
 				pos = s + 1
-				return concat(parts, "", 1, n), c
+				if n == 1 then
+					return parts[1], c -- no escape sequences: as written
+				end
+				return if good then concat(parts, "", 1, n) else nil, c
 			end
-
-			local e = sub(src, s + 1, s + 1)
 			n += 1
-			if ESCAPES[e] then
-				parts[n] = ESCAPES[e]
-				if e == "\n" then
-					line += 1
-				end
-				p = s + 2
-			elseif e == "\r" then
-				parts[n] = "\n"
-				line += 1
-				p = s + 2
-				if byte(src, p) == 10 then
-					p += 1
-				end
-			elseif find(e, "^%d") then
+			local d = byte(src, s + 1)
+			if d and d >= 48 and d <= 57 then -- \ddd, the most common escape: decoded here
 				local _, digitsEnd, digits = find(src, "^(%d%d?%d?)", s + 1)
-				local value = tonumber(digits)
-				if value > 255 then
-					fail("escape sequence too large", "\\" .. digits)
+				local code = tonumber(digits)
+				if code <= 255 then
+					parts[n] = char(code)
+					p = digitsEnd + 1
+					continue
 				end
-				parts[n] = char(value)
-				p = digitsEnd + 1
-			elseif e == "x" then
-				local _, hexEnd, hex = find(src, "^x(%x%x)", s + 1)
-				if not hexEnd then
-					fail("invalid escape sequence", "\\x")
-				end
-				parts[n] = char(tonumber(hex, 16))
-				p = hexEnd + 1
-			elseif e == "u" then
-				local _, hexEnd, hex = find(src, "^u{(%x+)}", s + 1)
-				if not hexEnd then
-					fail("invalid escape sequence", "\\u")
-				end
-				parts[n] = utf8Char(tonumber(hex, 16))
-				p = hexEnd + 1
-			elseif e == "z" then
-				local _, spaceEnd, space = find(src, "^z(%s*)", s + 1)
-				local _, newlines = gsub(space, "\n", "")
-				line += newlines
-				parts[n] = ""
-				p = spaceEnd + 1
+			end
+			local value, after = escape(s + 1)
+			if value then
+				parts[n] = value
+				p = after
 			else
-				if e == "" then
-					fail("unfinished string", "<eof>")
+				good = false
+				-- Read on as Luau's lexer does: the character after the
+				-- backslash belongs to the string, whatever it is.
+				local e = byte(src, s + 1)
+				if e == nil then
+					p = s + 1
+				elseif e == 10 then
+					line += 1
+					p = s + 2
+				elseif interpolated and e == 117 and byte(src, s + 2) == 123 then -- \u{
+					p = s + 3
+				else
+					p = s + 2
 				end
-				-- Luau keeps the character of an escape it does not know: "\(" is "(".
-				parts[n] = e
-				p = s + 2
 			end
 		end
 	end
 
-	-- Reads one piece of an interpolated string, starting just after a '`'
-	-- (isFirst) or just after the '}' that closed an expression.
-	local function readInterpolated(start, isFirst, startLine)
-		local text, stop = readQuoted(start, "[\\`{\n]")
-		if stop == 96 then -- '`': the string ends here
-			push(isFirst and "string" or "interpEnd", text, startLine)
+	-- Reads one piece of an interpolated string, starting just after the '`'
+	-- (isFirst) or the '}' that closed an expression, at `tokenStart`.
+	local function readInterpolated(start, isFirst, startLine, tokenStart)
+		local text, stop = readQuoted(start, "[\\`{\r\n]", true)
+		if stop == nil then
+			push("broken", braces[#braces] == "interpolation", startLine, tokenStart)
+		elseif stop == 96 then -- '`': the string ends here
+			push(isFirst and "interpSimple" or "interpEnd", text, startLine, tokenStart)
+		elseif byte(src, pos) == 123 then -- '{{'
+			braces[#braces + 1] = "interpolation"
+			push("doubleBrace", nil, startLine, tokenStart)
+			pos += 1
 		else -- '{': an expression follows
-			push(isFirst and "interpBegin" or "interpMid", text, startLine)
+			push(isFirst and "interpBegin" or "interpMid", text, startLine, tokenStart)
 			braces[#braces + 1] = "interpolation"
 		end
 	end
 
 	-- As Luau reads a number: digits, '.' and '_', then an optional exponent
 	-- mark and sign, then any letters, digits and '_'. Every '_' is dropped
-	-- (even in or after the exponent) before the text is converted.
+	-- (even in or after the exponent) before the text is converted. A number
+	-- that does not convert has no value: Luau's parser reports it.
 	local function readNumber()
 		local _, e = find(src, "^[%d%._]*", pos)
 		if find(src, "^[eE]", e + 1) then
@@ -293,9 +357,6 @@ local function lex(src: string, chunkName: string)
 		elseif not find(digits, "[xXbB]") then
 			value = tonumber(digits)
 		end
-		if value == nil then
-			fail("malformed number", text)
-		end
 		push("number", value)
 		pos = e + 1
 	end
@@ -314,12 +375,17 @@ local function lex(src: string, chunkName: string)
 		if c == 10 then
 			line += 1
 			pos += 1
+			lineStarts[line] = pos
 		elseif c == 32 or c == 9 or c == 13 or c == 11 or c == 12 then
 			pos += 1
 		elseif c == 45 and byte(src, pos + 1) == 45 then -- "--" comment
+			local start, startLine = pos, line
 			pos += 2
-			if not (byte(src, pos) == 91 and readLong(pos)) then
+			local long = if byte(src, pos) == 91 then readLong(pos) else nil
+			if long == nil then
 				pos = find(src, "\n", pos, true) or #src + 1
+			elseif long == false then
+				push("brokenComment", nil, startLine, start) -- --[[ with no end
 			end
 		elseif (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95 then -- name or keyword
 			local _, e = find(src, "^[%w_]+", pos)
@@ -333,14 +399,27 @@ local function lex(src: string, chunkName: string)
 		elseif (c >= 48 and c <= 57) or (c == 46 and find(src, "^%d", pos + 1)) then
 			readNumber()
 		elseif c == 34 or c == 39 then -- "..." or '...'
-			local startLine = line
-			local text = readQuoted(pos + 1, c == 34 and '[\\"\n]' or "[\\'\n]")
-			push("string", text, startLine)
+			local start, startLine = pos, line
+			local text, stop = readQuoted(pos + 1, c == 34 and '[\\"\r\n]' or "[\\'\r\n]")
+			if stop then
+				push("string", text, startLine, start)
+			else
+				push("broken", braces[#braces] == "interpolation", startLine, start)
+			end
 		elseif c == 96 then -- `interpolated`
-			readInterpolated(pos + 1, true, line)
+			readInterpolated(pos + 1, true, line, pos)
 		elseif c == 91 and find(src, "^%[=*%[", pos) then -- [[long string]]
-			local startLine = line
-			push("string", readLong(pos), startLine)
+			local start, startLine = pos, line
+			local text = readLong(pos)
+			if text then
+				push("string", text, startLine, start)
+			else
+				push("broken", braces[#braces] == "interpolation", startLine, start)
+			end
+		elseif c == 91 and byte(src, pos + 1) == 61 then -- '[=' with no second '[': Luau's lexer gives up
+			local _, e = find(src, "^%[=*", pos)
+			push("broken", braces[#braces] == "interpolation", line, pos)
+			pos = e + 1
 		elseif c == 123 then -- '{'
 			braces[#braces + 1] = "table"
 			push("{")
@@ -349,11 +428,43 @@ local function lex(src: string, chunkName: string)
 			local top = braces[#braces]
 			braces[#braces] = nil
 			if top == "interpolation" then
-				readInterpolated(pos + 1, false, line)
+				readInterpolated(pos + 1, false, line, pos)
 			else
 				push("}")
 				pos += 1
 			end
+		elseif c == 64 then -- '@'
+			if byte(src, pos + 1) == 91 then
+				push("@[")
+				pos += 2
+			else
+				local _, e = find(src, "^[%a_][%w_]*", pos + 1)
+				push("attribute", if e then sub(src, pos + 1, e) else "")
+				pos = (e or pos) + 1
+			end
+		elseif c >= 128 then
+			-- Not ASCII: Luau names the character (or says the UTF-8 is broken).
+			local start = pos
+			local size = if c >= 240 and c < 248 then 4 elseif c >= 224 then 3 elseif c >= 192 then 2 else 0
+			local code = if size == 4 then c - 240 elseif size == 3 then c - 224 else c - 192
+			pos += 1
+			local text = "invalid UTF-8 sequence"
+			if size > 0 then
+				local whole = true
+				for _ = 2, size do
+					local b = byte(src, pos)
+					if not b or b < 128 or b >= 192 then
+						whole = false
+						break
+					end
+					code = code * 64 + b - 128
+					pos += 1
+				end
+				if whole then
+					text = format("Unicode character U+%x", code)
+				end
+			end
+			push("unicode", text, line, start)
 		else
 			local three, two, one = sub(src, pos, pos + 2), sub(src, pos, pos + 1), sub(src, pos, pos)
 			if SYMBOLS3[three] then
@@ -362,20 +473,15 @@ local function lex(src: string, chunkName: string)
 			elseif SYMBOLS2[two] then
 				push(two)
 				pos += 2
-			elseif SYMBOLS1[one] then
-				push(one)
-				if c == 60 then -- '<'
-					opens[count] = pos
-				end
-				pos += 1
 			else
-				fail("unexpected symbol", one)
+				push(one) -- any other character is a token of its own, which Luau's parser rejects
+				pos += 1
 			end
 		end
 	end
 
-	push("eof")
-	return kinds, values, lines, opens
+	push("eof", braces[#braces] == "interpolation", line, #src + 1)
+	return kinds, values, lines, offsets, lineStarts
 end
 
 --------------------------------------------------------------------------------
@@ -460,15 +566,23 @@ end
 -- its own function, so the outer call then just takes the slower check.
 local CALLEE = nil
 
+-- Luau's error for o:name() when o has no method `name`.
+local function missingMethod(o, name)
+	error(format("attempt to call missing method '%s' of %s", name, typeof(o)))
+end
+
 -- o:name(...) once the object and the arguments have been evaluated.
 local function invoke(o, name, ...)
 	local f = o[name]
+	if f == nil then
+		missingMethod(o, name)
+	end
 	CALLEE = f
 	return f(o, ...)
 end
 
 local function parse(src: string, chunkName: string)
-	local K, V, L, O = lex(src, chunkName)
+	local K, V, L, O, lineStarts = lex(src)
 	local p = 1
 	local fs -- the function currently being parsed
 
@@ -497,50 +611,102 @@ local function parse(src: string, chunkName: string)
 
 	----------------------------------------------------------------- helpers
 
-	local function describe(i)
-		local k = K[i]
-		if k == "name" or k == "number" or k == "string" then
-			return tostring(V[i])
-		elseif k == "eof" then
-			return "<eof>"
-		elseif k == "interpBegin" or k == "interpMid" or k == "interpEnd" then
-			return "`" .. V[i]
-		end
-		return k
-	end
-
-	local function fail(message)
-		error(format("%s:%d: %s near '%s'", chunkName, L[p], message, describe(p)), 0)
-	end
-
 	-- An error worded exactly as Luau words it, on `line`.
 	local function failAt(line, message)
 		error(format("%s:%d: %s", chunkName, line, message), 0)
 	end
 
-	-- Token `i` as Luau's messages quote it: 'then', 'x', "text" or <eof>.
-	local function quoted(i)
-		local k = K[i]
-		if k == "eof" then
-			return "<eof>"
-		elseif k == "string" then
-			return '"' .. V[i] .. '"'
+	-- The text of number or string token `i` as written (a string's without
+	-- its quotes), read again as the lexer read it: only messages need it.
+	local function sourceText(i)
+		local k, start = K[i], O[i]
+		if k == "number" then
+			local _, e = find(src, "^[%d%._]*", start)
+			local _, exponentEnd = find(src, "^[eE][%+%-]?", e + 1)
+			_, e = find(src, "^[%w_]*", (exponentEnd or e) + 1)
+			return sub(src, start, e)
+		elseif k == "string" and byte(src, start) == 91 then -- [[long string]]
+			local _, openEnd, equals = find(src, "^%[(=*)%[", start)
+			local closeStart = find(src, "]" .. equals .. "]", openEnd + 1, true)
+			return sub(src, openEnd + 1, closeStart - 1)
+		elseif k == "string" or k == "interpSimple" or k == "interpBegin" or k == "interpMid" or k == "interpEnd" then
+			local stopClass = if k == "string" then "[\\\r\n" .. sub(src, start, start) .. "]" else "[\\`{\r\n]"
+			local q = start + 1
+			while true do
+				local s = find(src, stopClass, q)
+				if byte(src, s) ~= 92 then
+					return sub(src, start + 1, s - 1)
+				elseif k ~= "string" and sub(src, s + 1, s + 2) == "u{" then
+					q = s + 3
+				elseif sub(src, s + 1, s + 2) == "\r\n" then
+					q = s + 3
+				else
+					q = s + 2
+				end
+			end
 		end
-		return "'" .. describe(i) .. "'"
+		return nil
 	end
 
-	-- Luau's error when `closing` does not close the '<' that is token
-	-- `open`: it names the opener's column when on the same line.
-	local function failMatch(closing, open)
-		if L[p] == L[open] then
-			local offset = O[open]
-			local lineStart = offset
+	-- Token `i` as Luau's messages show it: 'then', 'x', '1e5', "text",
+	-- `text`, <eof>, ...
+	local function quoted(i)
+		local k = K[i]
+		local raw = sourceText(i)
+		if k == "name" or k == "attribute" then
+			return "'" .. V[i] .. "'"
+		elseif k == "number" then
+			return "'" .. raw .. "'"
+		elseif k == "string" then
+			return '"' .. raw .. '"'
+		elseif k == "eof" then
+			return "<eof>"
+		elseif k == "interpSimple" then
+			return "`" .. raw .. "`"
+		elseif k == "interpBegin" then
+			return "`" .. raw .. "{"
+		elseif k == "interpMid" then
+			return "}" .. raw .. "{"
+		elseif k == "interpEnd" then
+			return "}" .. raw .. "`"
+		elseif k == "broken" then
+			return "malformed string"
+		elseif k == "brokenComment" then
+			return "unfinished comment"
+		elseif k == "doubleBrace" then
+			return "'{{', which is invalid (did you mean '\\{'?)"
+		elseif k == "unicode" then
+			return V[i]
+		end
+		return "'" .. k .. "'"
+	end
+
+	-- The column (from 1) where token `i` starts. The `function` of `local
+	-- function` counts as starting where its statement does (see
+	-- functionOpener).
+	local columnOverride = {}
+	local function column(i)
+		if columnOverride[i] then
+			return columnOverride[i]
+		end
+		local offset = O[i]
+		local lineStart = lineStarts[L[i]]
+		if not lineStart then -- the line starts inside a long string or comment
+			lineStart = offset
 			while lineStart > 1 and byte(src, lineStart - 1) ~= 10 do
 				lineStart -= 1
 			end
-			failAt(L[p], format("Expected '%s' (to close '%s' at column %d), got %s", closing, K[open], offset - lineStart + 1, quoted(p)))
 		end
-		failAt(L[p], format("Expected '%s' (to close '%s' at line %d), got %s", closing, K[open], L[open], quoted(p)))
+		return offset - lineStart + 1
+	end
+
+	-- Luau's error when `closing` does not close token `open` (a bracket or
+	-- keyword): it names the opener's column when on the same line.
+	local function failMatch(closing, open, extra)
+		if L[p] == L[open] then
+			failAt(L[p], format("Expected '%s' (to close '%s' at column %d), got %s%s", closing, K[open], column(open), quoted(p), extra or ""))
+		end
+		failAt(L[p], format("Expected '%s' (to close '%s' at line %d), got %s%s", closing, K[open], L[open], quoted(p), extra or ""))
 	end
 
 	-- Native Luau refuses code nested more than 1,000 levels deep, counting
@@ -562,26 +728,64 @@ local function parse(src: string, chunkName: string)
 		return false
 	end
 
-	local function expect(kind)
+	-- `kind`, or Luau's error naming what was being parsed (`context`).
+	local function expect(kind, context)
 		if K[p] ~= kind then
-			fail(format("'%s' expected", kind))
-		end
-		p += 1
-	end
-
-	local function expectClosing(kind, opener, openLine)
-		if K[p] ~= kind then
-			if L[p] == openLine then
-				fail(format("'%s' expected", kind))
+			if context then
+				failAt(L[p], format("Expected '%s' when parsing %s, got %s", kind, context, quoted(p)))
 			end
-			fail(format("'%s' expected (to close '%s' at line %d)", kind, opener, openLine))
+			failAt(L[p], format("Expected '%s', got %s", kind, quoted(p)))
 		end
 		p += 1
 	end
 
-	local function expectName()
+	-- `kind` closing the bracket that is token `open`.
+	local function expectMatch(kind, open)
+		if K[p] ~= kind then
+			failMatch(kind, open)
+		end
+		p += 1
+	end
+
+	-- Like Luau, remember the latest block whose `end` is on another line
+	-- and column than what opened it (misleading indentation): a missing
+	-- `end` later may belong there.
+	local suspect, suspectLine = nil, 1
+	-- `end` or `until` closing the block that token `open` started.
+	local function expectEnd(kind, open)
+		if K[p] ~= kind then
+			local extra = nil
+			if suspect and suspectLine > L[open] then
+				extra = format("; did you forget to close '%s' at line %d?", K[suspect], suspectLine)
+			end
+			failMatch(kind, open, extra)
+		end
+		if L[p] ~= L[open] and suspectLine < L[open] and column(p) ~= column(open) then
+			suspect, suspectLine = open, L[open]
+		end
+		p += 1
+	end
+
+	-- The first token of the statement being parsed (attributes included).
+	local statementStart = 1
+	-- The `function` keyword just read in `local function`, `const
+	-- function` or `export function`: Luau reports a missing `end` as if it
+	-- were where the statement starts, when on the same line.
+	local function functionOpener()
+		local open = p - 1
+		if L[open] == L[statementStart] then
+			columnOverride[open] = column(statementStart)
+		end
+		return open
+	end
+
+	-- A name, or Luau's error naming what was being parsed (`context`).
+	local function expectName(context)
 		if K[p] ~= "name" then
-			fail("<name> expected")
+			if context then
+				failAt(L[p], format("Expected identifier when parsing %s, got %s", context, quoted(p)))
+			end
+			failAt(L[p], format("Expected identifier, got %s", quoted(p)))
 		end
 		local name = V[p]
 		p += 1
@@ -713,25 +917,27 @@ local function parse(src: string, chunkName: string)
 
 	local function skipGenericParams()
 		-- <T, U..., V = number>
-		expect("<")
+		local open = p
+		p += 1 -- '<'
 		repeat
-			expectName()
+			expectName("generic name")
 			accept("...")
 			if accept("=") then
 				parseType()
 			end
 		until not accept(",")
-		expect(">")
+		expectMatch(">", open)
 	end
 
 	local function skipTypeArgs()
-		expect("<")
+		local open = p
+		p += 1 -- '<'
 		if K[p] ~= ">" then
 			repeat
 				parseType()
 			until not accept(",")
 		end
-		expect(">")
+		expectMatch(">", open)
 	end
 
 	-- <<T, U...>> after an expression or a method name. Each '>' closes
@@ -753,15 +959,18 @@ local function parse(src: string, chunkName: string)
 	end
 
 	local function skipTableType()
-		expect("{")
+		local open = p
+		p += 1 -- '{'
 		while K[p] ~= "}" do
 			if K[p] == "name" and (V[p] == "read" or V[p] == "write") and (K[p + 1] == "name" or K[p + 1] == "[") then
 				p += 1
 			end
-			if accept("[") then
+			if K[p] == "[" then
+				local bracket = p
+				p += 1
 				parseType()
-				expect("]")
-				expect(":")
+				expectMatch("]", bracket)
+				expect(":", "table field")
 				parseType()
 			elseif K[p] == "name" and K[p + 1] == ":" then
 				p += 2
@@ -773,22 +982,26 @@ local function parse(src: string, chunkName: string)
 				break
 			end
 		end
-		expect("}")
+		expectMatch("}", open)
 	end
 
 	local function skipSimpleType()
 		local k = K[p]
 		if k == "nil" or k == "true" or k == "false" or k == "string" then
+			if k == "string" and V[p] == nil then
+				failAt(L[p], "String literal contains malformed escape sequence")
+			end
 			p += 1
 		elseif k == "name" then
 			if V[p] == "typeof" and K[p + 1] == "(" then
+				local open = p + 1
 				p += 2
 				expr()
-				expect(")")
+				expectMatch(")", open)
 			else
 				p += 1
 				if accept(".") then
-					expectName()
+					expectName("field name")
 				end
 				if K[p] == "<" then
 					skipTypeArgs()
@@ -801,7 +1014,8 @@ local function parse(src: string, chunkName: string)
 			if k == "<" then
 				skipGenericParams()
 			end
-			expect("(")
+			local open = p
+			expect("(", "function parameters")
 			if K[p] ~= ")" then
 				repeat
 					if K[p] == "name" and K[p + 1] == ":" then
@@ -810,7 +1024,7 @@ local function parse(src: string, chunkName: string)
 					parseType()
 				until not accept(",")
 			end
-			expect(")")
+			expectMatch(")", open)
 			if accept("->") then
 				parseType()
 			end
@@ -841,25 +1055,8 @@ local function parse(src: string, chunkName: string)
 		end
 	end
 
-	local function skipAttributes()
-		while accept("@") do
-			if K[p] == "[" then
-				local depth = 0
-				repeat
-					if K[p] == "[" then
-						depth += 1
-					elseif K[p] == "]" then
-						depth -= 1
-					elseif K[p] == "eof" then
-						fail("']' expected")
-					end
-					p += 1
-				until depth == 0
-			else
-				expectName()
-			end
-		end
-	end
+	local skipAttributes -- see below; attribute arguments are expressions
+	local recordItems = {} -- table constructor items written `name = value`
 
 	------------------------------------------------------------- expressions
 
@@ -871,7 +1068,9 @@ local function parse(src: string, chunkName: string)
 		return list
 	end
 
-	local function funcBody(isMethod, name, line)
+	-- A function's parameters and body, after its name: token `open` is the
+	-- `function` keyword, on `line`.
+	local function funcBody(isMethod, name, line, open)
 		local f = openFunction()
 		if K[p] == "<" then
 			skipGenericParams()
@@ -880,7 +1079,8 @@ local function parse(src: string, chunkName: string)
 		if isMethod then
 			names[1] = "self"
 		end
-		expect("(")
+		local paren = p
+		expect("(", "function")
 		if K[p] ~= ")" then
 			repeat
 				if accept("...") then
@@ -888,16 +1088,16 @@ local function parse(src: string, chunkName: string)
 					skipOptionalAnnotation()
 					break
 				end
-				names[#names + 1] = expectName()
+				names[#names + 1] = expectName("variable name")
 				skipOptionalAnnotation()
 			until not accept(",")
 		end
-		expect(")")
+		expectMatch(")", paren)
 		skipOptionalAnnotation() -- return type
 		local params = newLocals(names)
 		activate(params)
 		local body = block()
-		expectClosing("end", "function", line)
+		expectEnd("end", open)
 		fs = f.parent
 		return {
 			k = "Function",
@@ -912,15 +1112,16 @@ local function parse(src: string, chunkName: string)
 	end
 
 	local function tableConstructor()
-		local line = L[p]
-		expect("{")
+		local open = p
+		p += 1 -- '{'
 		local items = {}
 		while K[p] ~= "}" do
 			if K[p] == "[" then
+				local bracket = p
 				p += 1
 				local key = expr()
-				expect("]")
-				expect("=")
+				expectMatch("]", bracket)
+				expect("=", "table field")
 				items[#items + 1] = { key = key, value = expr() }
 			elseif K[p] == "name" and K[p + 1] == "=" then
 				local key = { k = "Const", value = V[p] }
@@ -929,7 +1130,9 @@ local function parse(src: string, chunkName: string)
 				if value.k == "Function" and value.name == nil then
 					value.name = key.value -- { update = function() end } is named "update"
 				end
-				items[#items + 1] = { key = key, value = value }
+				local item = { key = key, value = value }
+				recordItems[item] = true
+				items[#items + 1] = item
 			else
 				items[#items + 1] = { value = expr() }
 			end
@@ -937,7 +1140,7 @@ local function parse(src: string, chunkName: string)
 				break
 			end
 		end
-		expectClosing("}", "{", line)
+		expectMatch("}", open)
 		return { k = "Table", items = items }
 	end
 
@@ -947,11 +1150,15 @@ local function parse(src: string, chunkName: string)
 		local k = K[p]
 		if k == "string" then
 			local value = V[p]
+			if value == nil then
+				failAt(L[p], "String literal contains malformed escape sequence")
+			end
 			p += 1
 			return { { k = "Const", value = value } }
 		elseif k == "{" then
 			return { tableConstructor() }
 		end
+		local open = p
 		local line = L[p]
 		if k ~= "(" then
 			-- Only after a method name: anything else starts a call.
@@ -967,7 +1174,7 @@ local function parse(src: string, chunkName: string)
 			return {}
 		end
 		local args = exprList()
-		expectClosing(")", "(", line)
+		expectMatch(")", open)
 		return args
 	end
 
@@ -975,10 +1182,10 @@ local function parse(src: string, chunkName: string)
 		if K[p] == "name" then
 			return resolve(expectName())
 		elseif K[p] == "(" then
-			local line = L[p]
+			local open = p
 			p += 1
 			local inner = expr()
-			expectClosing(")", "(", line)
+			expectMatch(")", open)
 			return { k = "Paren", inner = inner }
 		end
 		failAt(L[p], format("Expected identifier when parsing expression, got %s", quoted(p)))
@@ -995,12 +1202,13 @@ local function parse(src: string, chunkName: string)
 				p += 1
 				e = { k = "Index", obj = e, key = { k = "Const", value = expectName() }, line = line }
 			elseif k == "[" then
+				local open = p
 				p += 1
 				-- Luau reports a failed t[key] on the key's line, or on the line
 				-- of the call that produced the key.
 				local keyLine = L[p]
 				local key = expr()
-				expect("]")
+				expectMatch("]", open)
 				if key.k == "Call" or key.k == "Method" then
 					keyLine = key.line
 				end
@@ -1008,7 +1216,7 @@ local function parse(src: string, chunkName: string)
 			elseif k == ":" then
 				p += 1
 				line = L[p] -- the method name's line
-				local name = expectName()
+				local name = expectName("method name")
 				if K[p] == "<" and K[p + 1] == "<" then
 					skipTypeInstantiation()
 				end
@@ -1039,7 +1247,7 @@ local function parse(src: string, chunkName: string)
 	local function conditionBinding(what)
 		local isConst = K[p] == "name"
 		p += 1 -- 'local' or 'const'
-		local name = expectName()
+		local name = expectName("variable name")
 		skipOptionalAnnotation()
 		if K[p] == "," then
 			failAt(L[p], format("Expected '=' after variable name in '%s local', got ','; only a single binding is allowed", what))
@@ -1065,7 +1273,7 @@ local function parse(src: string, chunkName: string)
 	-- `if local x = value then a else b`: x is visible only in `a`.
 	local function ifLocalExpr()
 		local var, value = conditionBinding("if")
-		expect("then")
+		expect("then", "if then else expression")
 		local saved = fs.nactive
 		activate({ var })
 		local thenValue = expr()
@@ -1075,7 +1283,7 @@ local function parse(src: string, chunkName: string)
 			deeper("expression")
 			elseValue = ifExpr()
 		else
-			expect("else")
+			expect("else", "if then else expression")
 			elseValue = expr()
 		end
 		return { k = "IfLocalExpr", var = var, init = value, value = thenValue, elseValue = elseValue }
@@ -1090,7 +1298,7 @@ local function parse(src: string, chunkName: string)
 			return node
 		end
 		local conds, values = { expr() }, {}
-		expect("then")
+		expect("then", "if then else expression")
 		values[1] = expr()
 		local elseValue
 		while accept("elseif") do
@@ -1100,11 +1308,11 @@ local function parse(src: string, chunkName: string)
 				break
 			end
 			conds[#conds + 1] = expr()
-			expect("then")
+			expect("then", "if then else expression")
 			values[#values + 1] = expr()
 		end
 		if not elseValue then
-			expect("else")
+			expect("else", "if then else expression")
 			elseValue = expr()
 		end
 		local node = { k = "IfExpr", conds = conds, values = values, elseValue = elseValue }
@@ -1112,20 +1320,44 @@ local function parse(src: string, chunkName: string)
 		return node
 	end
 
+	-- `text {expression} text ...`, checked as Luau checks it.
 	local function interpolatedString()
-		local strings, exprs = { V[p] }, {}
-		p += 1 -- interpBegin
+		local startLine = L[p]
+		local strings, exprs = {}, {}
 		while true do
-			exprs[#exprs + 1] = expr()
-			local k = K[p]
-			if k ~= "interpMid" and k ~= "interpEnd" then
-				fail("malformed interpolated string")
+			local piece = p
+			if V[piece] == nil then
+				if K[piece] == "interpSimple" then
+					failAt(startLine, "String literal contains malformed escape sequence")
+				end
+				failAt(startLine, "Interpolated string literal contains malformed escape sequence")
 			end
-			strings[#strings + 1] = V[p]
+			strings[#strings + 1] = V[piece]
 			p += 1
-			if k == "interpEnd" then
+			local k = K[piece]
+			if k == "interpEnd" or k == "interpSimple" then
 				break
 			end
+			k = K[p]
+			if k == "interpMid" or k == "interpEnd" then
+				failAt(L[piece], "Malformed interpolated string, expected expression inside '{}'")
+			elseif k == "broken" then
+				failAt(L[piece], "Malformed interpolated string; did you forget to add a '`'?")
+			end
+			exprs[#exprs + 1] = expr()
+			k = K[p]
+			if k == "doubleBrace" then
+				failAt(L[piece], "Double braces are not permitted within interpolated strings; did you mean '\\{'?")
+			elseif k == "broken" or k == "eof" then
+				-- An unfinished string, or the end: the lexer knows whether
+				-- an `{expression}` was left open.
+				failAt(L[p - 1], format("Malformed interpolated string; did you forget to add a '%s'?", if V[p] then "}" else "`"))
+			elseif k ~= "interpMid" and k ~= "interpEnd" then
+				failAt(L[piece], format("Malformed interpolated string, got %s", quoted(p)))
+			end
+		end
+		if #exprs == 0 then
+			return { k = "Const", value = strings[1] }
 		end
 		return { k = "Interpolated", strings = strings, exprs = exprs }
 	end
@@ -1134,6 +1366,9 @@ local function parse(src: string, chunkName: string)
 		local k = K[p]
 		if k == "number" or k == "string" then
 			local value = V[p]
+			if value == nil then
+				failAt(L[p], if k == "number" then "Malformed number" else "String literal contains malformed escape sequence")
+			end
 			p += 1
 			return { k = "Const", value = value }
 		elseif k == "nil" then
@@ -1147,24 +1382,126 @@ local function parse(src: string, chunkName: string)
 			return { k = "Const", value = false }
 		elseif k == "..." then
 			if not fs.isVararg then
-				fail("cannot use '...' outside a vararg function")
+				failAt(L[p], "Cannot use '...' outside of a vararg function")
 			end
 			p += 1
 			return { k = "Vararg" }
 		elseif k == "{" then
 			return tableConstructor()
-		elseif k == "function" or k == "@" then
+		elseif k == "function" or k == "attribute" or k == "@[" then
 			local line = L[p]
 			skipAttributes()
-			expect("function")
-			return funcBody(false, nil, line)
+			if K[p] ~= "function" then
+				failAt(L[p], format("Expected 'function' declaration after attribute, but got %s instead", quoted(p)))
+			end
+			p += 1
+			return funcBody(false, nil, line, p - 1)
 		elseif k == "if" then
 			p += 1
 			return ifExpr()
-		elseif k == "interpBegin" then
+		elseif k == "interpBegin" or k == "interpSimple" then
 			return interpolatedString()
+		elseif k == "broken" then
+			failAt(L[p], "Malformed string; did you forget to finish it?")
+		elseif k == "doubleBrace" then
+			failAt(L[p], "Double braces are not permitted within interpolated strings; did you mean '\\{'?")
 		end
 		return suffixedExpr()
+	end
+
+	-- Values Luau accepts as attribute arguments: constants, and tables of them.
+	local function isLiteral(e)
+		if e.k == "Const" then
+			return not e.folded -- `-1` is an expression, not a literal
+		elseif e.k ~= "Table" then
+			return false
+		end
+		for _, item in e.items do
+			if (item.key and not recordItems[item]) or not isLiteral(item.value) then
+				return false
+			end
+		end
+		return true
+	end
+
+	local ATTRIBUTES = { checked = true, native = true, deprecated = true, noinline = true }
+
+	-- @name and @[name, name(args), ...] before a function: read, checked as
+	-- Luau checks them, and dropped.
+	skipAttributes = function()
+		local seen = {}
+		local function validate(name, line, args, argsLine)
+			if not ATTRIBUTES[name] then
+				if name == "" then
+					failAt(line, "Attribute name is missing")
+				end
+				failAt(line, format("Invalid attribute '@%s'", name))
+			elseif seen[name] then
+				failAt(line, format("Cannot duplicate attribute '@%s'", name))
+			end
+			seen[name] = true
+			if name == "deprecated" and args and #args > 0 then
+				if #args > 1 then
+					failAt(line, "@deprecated can be parametrized only by 1 argument")
+				elseif args[1].k ~= "Table" then
+					failAt(argsLine, "Unknown argument type for @deprecated")
+				end
+				for _, item in args[1].items do
+					if not recordItems[item] then
+						failAt(argsLine, "Only constants keys 'use' and 'reason' are allowed for @deprecated attribute")
+					end
+					local key = item.key.value
+					if key ~= "use" and key ~= "reason" then
+						failAt(argsLine, format("Unknown argument '%s' for @deprecated. Only string constants for 'use' and 'reason' are allowed", key))
+					elseif not (item.value.k == "Const" and type(item.value.value) == "string") then
+						failAt(argsLine, format("Only constant string allowed as value for '%s'", key))
+					end
+				end
+			end
+		end
+		while true do
+			local k = K[p]
+			if k == "attribute" then
+				validate(V[p], L[p])
+				p += 1
+			elseif k == "@[" then
+				local open = p
+				p += 1
+				if K[p] == "]" then
+					failAt(L[open], "Attribute list cannot be empty")
+				end
+				repeat
+					local line = L[p]
+					local name = expectName("attribute name")
+					local argKind = K[p]
+					if argKind == "string" or argKind == "{" or argKind == "(" then
+						local argsLine = L[p]
+						local args
+						if argKind == "string" then
+							args = { simpleExpr() }
+						elseif argKind == "{" then
+							args = { tableConstructor() }
+						else
+							local paren = p
+							p += 1
+							args = if K[p] == ")" then {} else exprList()
+							expectMatch(")", paren)
+						end
+						for _, arg in args do
+							if not isLiteral(arg) then
+								failAt(argsLine, "Only literals can be passed as arguments for attributes")
+							end
+						end
+						validate(name, line, args, argsLine)
+					else
+						validate(name, line)
+					end
+				until not accept(",")
+				expectMatch("]", open)
+			else
+				return
+			end
+		end
 	end
 
 	local function subExpr(limit)
@@ -1178,7 +1515,7 @@ local function parse(src: string, chunkName: string)
 			local line = L[p] -- the operand's line, as native Luau reports it
 			local operand = subExpr(UNARY_PRIORITY)
 			if k == "-" and operand.k == "Const" and type(operand.value) == "number" then
-				e = { k = "Const", value = -operand.value } -- fold -5 into a constant
+				e = { k = "Const", value = -operand.value, folded = true } -- fold -5 into a constant
 			else
 				e = { k = "Unary", op = k, operand = operand, line = line }
 			end
@@ -1239,7 +1576,12 @@ local function parse(src: string, chunkName: string)
 	-- not constant. Luau's compiler skips the branches this rules out. Call
 	-- it once the whole script has parsed: a local whose value is constant
 	-- counts only if nothing ever assigns to it.
+	local constValue
 	local function constTruth(e)
+		local folds, value = constValue(e)
+		if folds then
+			return value ~= nil and value ~= false
+		end
 		local k = e.k
 		if k == "Const" then
 			return e.value ~= nil and e.value ~= false
@@ -1276,7 +1618,6 @@ local function parse(src: string, chunkName: string)
 	-- Whether Luau's constant folding (at -O1, as loadstring compiles) gives
 	-- `e` a constant value: true and the value, or false. Like constTruth,
 	-- call it once the whole script has parsed. Tables never count here.
-	local constValue
 	local folding = {} -- locals being folded, so a cycle cannot recurse forever
 	constValue = function(e)
 		local k = e.k
@@ -1418,11 +1759,11 @@ local function parse(src: string, chunkName: string)
 	-- Names with optional type annotations, and the line of each.
 	local function nameList()
 		local lines = { L[p] }
-		local names = { expectName() }
+		local names = { expectName("variable name") }
 		skipOptionalAnnotation()
 		while accept(",") do
 			lines[#lines + 1] = L[p]
-			names[#names + 1] = expectName()
+			names[#names + 1] = expectName("variable name")
 			skipOptionalAnnotation()
 		end
 		return names, lines
@@ -1441,11 +1782,12 @@ local function parse(src: string, chunkName: string)
 	-- body`, or names and values.
 	local function localDeclaration(line, isConst, hasAttributes)
 		if accept("function") then
-			local name = expectName()
+			local open = functionOpener()
+			local name = expectName("variable name")
 			local vars = newLocals({ name })
 			vars[1].const = isConst
 			activate(vars) -- visible inside its own body, for recursion
-			return { k = "LocalFunction", var = vars[1], func = funcBody(false, name, line) }
+			return { k = "LocalFunction", var = vars[1], func = funcBody(false, name, line, open) }
 		end
 		if hasAttributes then
 			failAt(L[p], format("Expected 'function' after local declaration with attribute, but got %s instead", quoted(p)))
@@ -1462,7 +1804,7 @@ local function parse(src: string, chunkName: string)
 		-- Locals past the last value are nil, unless that value is a call or
 		-- `...` (which may give more values): Luau folds them as constants.
 		local last = exprs[#exprs]
-		local nilPast = not (last and (last.k == "Call" or last.k == "Vararg"))
+		local nilPast = not (last and (last.k == "Call" or last.k == "Method" or last.k == "Vararg"))
 		for i, var in vars do
 			var.const = isConst
 			var.parsedInit = exprs[i] -- see constTruth
@@ -1505,7 +1847,7 @@ local function parse(src: string, chunkName: string)
 		if not exports then
 			local vars = newLocals({ EXPORTS_NAME })
 			activate(vars)
-			exports = { var = vars[1], names = {}, functions = {} }
+			exports = { var = vars[1], names = {}, functions = {}, order = {} }
 			prelude = { k = "Local", vars = vars, exprs = { { k = "Table", items = {} } }, line = line }
 		end
 		local function claim(name, nameLine)
@@ -1517,14 +1859,16 @@ local function parse(src: string, chunkName: string)
 
 		local node
 		if accept("function") then
+			local open = functionOpener()
 			local nameLine = L[p]
-			local name = expectName()
+			local name = expectName("variable name")
 			local vars = newLocals({ name })
 			vars[1].const = true
 			activate(vars)
-			node = { k = "LocalFunction", var = vars[1], func = funcBody(false, name, line) }
+			node = { k = "LocalFunction", var = vars[1], func = funcBody(false, name, line, open) }
 			claim(name, nameLine)
 			exports.functions[#exports.functions + 1] = vars[1]
+			exports.order[#exports.order + 1] = { line = nameLine, name = name }
 		else
 			p += 1 -- 'local' or 'const'
 			local names, nameLines = nameList()
@@ -1540,6 +1884,7 @@ local function parse(src: string, chunkName: string)
 				claim(name, nameLines[i])
 				targets[i] = exportTarget(name, line)
 			end
+			exports.order[#exports.order + 1] = { line = line, count = #names }
 			local vars = newLocals(names)
 			for _, var in vars do
 				var.exported = true -- see resolve
@@ -1554,9 +1899,10 @@ local function parse(src: string, chunkName: string)
 
 	local ifStatement
 
-	-- After an if statement's `then` block: `elseif ...`, `else block` or
-	-- nothing, then `end`. Returns the else block.
-	local function elsePart(line)
+	-- After an if statement's `then` block (`thenToken` is its `then`):
+	-- `elseif ...`, `else block` or nothing, then `end`. Returns the else
+	-- block.
+	local function elsePart(line, thenToken)
 		local elseBlock = nil
 		if K[p] == "elseif" then
 			p += 1
@@ -1566,10 +1912,12 @@ local function parse(src: string, chunkName: string)
 			nested.line = nestedLine
 			elseBlock = { nested }
 		else
+			local open = thenToken
 			if accept("else") then
+				open = p - 1
 				elseBlock = block()
 			end
-			expectClosing("end", "if", line)
+			expectEnd("end", open)
 		end
 		return elseBlock
 	end
@@ -1582,7 +1930,8 @@ local function parse(src: string, chunkName: string)
 			-- `do local x = value if x then ... else ... end end`, with x
 			-- visible only in the then block.
 			local var, value, valueLine = conditionBinding("if")
-			expect("then")
+			local thenToken = p
+			expect("then", "if statement")
 			local saved = fs.nactive
 			activate({ var })
 			guard(value, false)
@@ -1590,7 +1939,7 @@ local function parse(src: string, chunkName: string)
 			unguard()
 			fs.nactive = saved
 			guard(value, true)
-			local elseBlock = elsePart(line)
+			local elseBlock = elsePart(line, thenToken)
 			unguard()
 			return {
 				k = "Do",
@@ -1604,9 +1953,11 @@ local function parse(src: string, chunkName: string)
 
 		local conds, blocks = {}, {}
 		local elseBlock = nil
+		local endOpen
 		repeat
 			local cond = expr()
-			expect("then")
+			endOpen = p
+			expect("then", "if statement")
 			conds[#conds + 1] = cond
 			guard(cond, false)
 			blocks[#blocks + 1] = block()
@@ -1623,16 +1974,18 @@ local function parse(src: string, chunkName: string)
 			end
 		until not (accept("elseif") and (deeper("elseif") or true))
 		if accept("else") then
+			endOpen = p - 1
 			elseBlock = block()
 		end
 		unguard(#conds)
-		expectClosing("end", "if", line)
+		expectEnd("end", endOpen)
 		return { k = "If", conds = conds, blocks = blocks, elseBlock = elseBlock }
 	end
 
 	local function statement()
 		local hasAttributes = false
-		if K[p] == "@" then
+		statementStart = p
+		if K[p] == "attribute" or K[p] == "@[" then
 			skipAttributes() -- e.g. @native function f() / @native local function f()
 			hasAttributes = true
 			local k = K[p]
@@ -1661,37 +2014,40 @@ local function parse(src: string, chunkName: string)
 				-- x = value if not x then break end ... end`: the value is
 				-- read again each time round, and each time is a new local.
 				local var, value, valueLine = conditionBinding("while")
-				expect("do")
+				local open = p
+				expect("do", "while loop")
 				local saved = fs.nactive
 				activate({ var })
 				guard(value, false)
 				local body = loopBody()
 				unguard()
 				fs.nactive = saved
-				expectClosing("end", "while", line)
+				expectEnd("end", open)
 				local test = { k = "Unary", op = "not", operand = { k = "LocalVar", var = var }, line = valueLine }
 				table.insert(body, 1, { k = "Local", vars = { var }, exprs = { value }, line = valueLine })
 				table.insert(body, 2, { k = "If", conds = { test }, blocks = { { { k = "Break", line = valueLine } } }, line = valueLine })
 				return { k = "While", cond = { k = "Const", value = true }, body = body, line = valueLine }
 			end
 			local cond = expr()
-			expect("do")
+			local open = p
+			expect("do", "while loop")
 			guard(cond, false)
 			local body = loopBody()
 			unguard()
-			expectClosing("end", "while", line)
+			expectEnd("end", open)
 			return { k = "While", cond = cond, body = body }
 		elseif k == "do" then
+			local open = p
 			p += 1
 			local body = block()
-			expectClosing("end", "do", line)
+			expectEnd("end", open)
 			return { k = "Do", body = body }
 		elseif k == "for" then
 			p += 1
 			local names = nameList()
 			if #names == 1 and accept("=") then
 				local start = expr()
-				expect(",")
+				expect(",", "index range")
 				local errorLine = L[p] -- Luau reports a bad bound on the last bound's line
 				local limit = expr()
 				local step = nil
@@ -1699,27 +2055,30 @@ local function parse(src: string, chunkName: string)
 					errorLine = L[p]
 					step = expr()
 				end
-				expect("do")
+				local open = p
+				expect("do", "for loop")
 				local saved = fs.nactive
 				local vars = newLocals(names)
 				activate(vars)
 				local body = loopBody()
 				fs.nactive = saved
-				expectClosing("end", "for", line)
+				expectEnd("end", open)
 				return { k = "NumericFor", var = vars[1], start = start, limit = limit, step = step, body = body, errorLine = errorLine }
 			end
-			expect("in")
+			expect("in", "for loop")
 			local errorLine = L[p] -- "attempt to iterate over a nil value" names this line
 			local exprs = exprList()
-			expect("do")
+			local open = p
+			expect("do", "for loop")
 			local saved = fs.nactive
 			local vars = newLocals(names)
 			activate(vars)
 			local body = loopBody()
 			fs.nactive = saved
-			expectClosing("end", "for", line)
+			expectEnd("end", open)
 			return { k = "GenericFor", vars = vars, exprs = exprs, body = body, errorLine = errorLine }
 		elseif k == "repeat" then
+			local open = p
 			p += 1
 			local saved = fs.nactive
 			fs.loops += 1
@@ -1729,7 +2088,7 @@ local function parse(src: string, chunkName: string)
 			local body = statements(loop) -- `until` can see the body's locals
 			loops[#loops] = nil
 			fs.loops -= 1
-			expectClosing("until", "repeat", line)
+			expectEnd("until", open)
 			-- Luau's compiler refuses a condition that reads a local the first
 			-- `continue` it compiles skips: one declared after the statement
 			-- holding it. Note what the condition reads; check once it is
@@ -1754,15 +2113,16 @@ local function parse(src: string, chunkName: string)
 			fs.nactive = saved
 			return { k = "Repeat", body = body, cond = cond }
 		elseif k == "function" then
+			local open = p
 			p += 1
-			local name = expectName()
+			local name = expectName("function name")
 			local fullName = name
 			local target = resolve(name)
 			local isMethod = false
 			while K[p] == "." or K[p] == ":" do
 				isMethod = K[p] == ":"
 				p += 1
-				local key = expectName()
+				local key = expectName(if isMethod then "method name" else "field name")
 				fullName ..= (isMethod and ":" or ".") .. key
 				target = { k = "Index", obj = target, key = { k = "Const", value = key } }
 				if isMethod then
@@ -1770,13 +2130,13 @@ local function parse(src: string, chunkName: string)
 				end
 			end
 			checkNotConst(target, line)
-			return { k = "Assign", targets = { target }, exprs = { funcBody(isMethod, fullName, line) } }
+			return { k = "Assign", targets = { target }, exprs = { funcBody(isMethod, fullName, line, open) } }
 		elseif k == "local" then
 			p += 1
 			return localDeclaration(line, false, hasAttributes)
 		elseif k == "break" then
 			if fs.loops == 0 then
-				fail("no loop to break")
+				failAt(L[p], "break statement must be inside a loop")
 			end
 			p += 1
 			return { k = "Break" }
@@ -1786,7 +2146,7 @@ local function parse(src: string, chunkName: string)
 			local isName = CONTINUE_IS_NAME[nextKind] or (nextKind == "<" and K[p + 2] == "<")
 			if word == "continue" and not isName then
 				if fs.loops == 0 then
-					fail("no loop to continue")
+					failAt(L[p], "continue statement must be inside a loop")
 				end
 				p += 1
 				local loop = fs.loopStack[#fs.loopStack]
@@ -1803,21 +2163,22 @@ local function parse(src: string, chunkName: string)
 			end
 			-- type declarations: [export] type Name<T> = ...   /   type function ...
 			local isExport = word == "export" and K[p + 1] == "name" and V[p + 1] == "type"
-			if isExport or (word == "type" and (K[p + 1] == "name" or K[p + 1] == "function")) then
+			if isExport or (word == "type" and not isName) then
 				p += isExport and 2 or 1
 				if accept("function") then
 					-- A type function runs only during type checking: parse it and drop it.
+					local open = p - 1
 					local typeFunctionLine = L[p]
-					expectName()
+					expectName("type function name")
 					local savedFs = fs
-					funcBody(false, nil, typeFunctionLine)
+					funcBody(false, nil, typeFunctionLine, open)
 					fs = savedFs
 				else
-					expectName()
+					expectName("type name")
 					if K[p] == "<" then
 						skipGenericParams()
 					end
-					expect("=")
+					expect("=", "type alias")
 					parseType()
 					-- A module that exports types and returns nothing returns an
 					-- empty frozen table (see parse's end).
@@ -1965,6 +2326,43 @@ local function parse(src: string, chunkName: string)
 				node.k, node.index, node.value = "Const", nil, value
 			end
 		end
+	end
+	if exports then
+		-- Luau keeps every export in a register of the main chunk: an
+		-- exported function as a local (at most 200 locals), an exported
+		-- local only in a register (at most 255), and the export table as a
+		-- local made at the first exported local, or else at the end.
+		local registers, locals, tableMade = 0, 0, false
+		local function outOfRegisters(count, line)
+			if registers + count > 255 then
+				failAt(line, format("Out of registers when trying to allocate %d registers: exceeded limit 255", count))
+			end
+			registers += count
+		end
+		local function pushLocal(name, line)
+			if locals >= 200 then
+				failAt(line, format("Out of local registers when trying to allocate %s: exceeded limit 200", name))
+			end
+			locals += 1
+		end
+		local function makeTable(line)
+			if not tableMade then
+				tableMade = true
+				outOfRegisters(1, line)
+				pushLocal("__EXP", 1)
+			end
+		end
+		for _, entry in exports.order do
+			if entry.name then
+				outOfRegisters(1, entry.line)
+				pushLocal(entry.name, entry.line)
+			else
+				outOfRegisters(entry.count, entry.line)
+				makeTable(entry.line)
+			end
+		end
+		makeTable(L[p])
+		outOfRegisters(2, 1) -- for the call to table.freeze, at the main chunk's start
 	end
 	local mainReturnCompiled = false
 	for _, list in mainReturns do
@@ -2827,6 +3225,35 @@ end
 local function newCompiler(chunkName)
 	local compileExpr, compileMulti, compileBlock, compileFunction
 
+	-- A statement list with each `do ... end` (and what `if local` and the
+	-- like are parsed into) spliced into it. Locals already have their
+	-- slots, so this changes nothing but the closures nested per block:
+	-- recursion through such code then takes no extra Luau stack frames.
+	local function flatten(nodes)
+		local hasDo = false
+		for _, node in nodes do
+			if node.k == "Do" then
+				hasDo = true
+				break
+			end
+		end
+		if not hasDo then
+			return nodes
+		end
+		local out = {}
+		local function add(list)
+			for _, node in list do
+				if node.k == "Do" then
+					add(node.body)
+				else
+					out[#out + 1] = node
+				end
+			end
+		end
+		add(nodes)
+		return out
+	end
+
 	-- Where the function being compiled keeps its environment: index
 	-- `envIndex` of its upvalue table (just after its upvalue boxes).
 	local envIndex = 1
@@ -3216,6 +3643,9 @@ local function newCompiler(chunkName)
 							local o = r[objSlot]
 							local v1 = a1(r)
 							local f = o[name]
+							if f == nil then
+								missingMethod(o, name)
+							end
 							CALLEE = f
 							return f(o, v1)
 						end
@@ -3225,6 +3655,9 @@ local function newCompiler(chunkName)
 							local v1 = a1(r)
 							local v2 = a2(r)
 							local f = o[name]
+							if f == nil then
+								missingMethod(o, name)
+							end
 							CALLEE = f
 							return f(o, v1, v2)
 						end
@@ -3235,6 +3668,9 @@ local function newCompiler(chunkName)
 							local v2 = a2(r)
 							local v3 = a3(r)
 							local f = o[name]
+							if f == nil then
+								missingMethod(o, name)
+							end
 							CALLEE = f
 							return f(o, v1, v2, v3)
 						end
@@ -3261,6 +3697,9 @@ local function newCompiler(chunkName)
 							local o = obj(r)
 							local v1 = a1(r)
 							local f = o[name]
+							if f == nil then
+								missingMethod(o, name)
+							end
 							CALLEE = f
 							return f(o, v1)
 						end
@@ -3270,6 +3709,9 @@ local function newCompiler(chunkName)
 							local v1 = a1(r)
 							local v2 = a2(r)
 							local f = o[name]
+							if f == nil then
+								missingMethod(o, name)
+							end
 							CALLEE = f
 							return f(o, v1, v2)
 						end
@@ -3280,6 +3722,9 @@ local function newCompiler(chunkName)
 							local v2 = a2(r)
 							local v3 = a3(r)
 							local f = o[name]
+							if f == nil then
+								missingMethod(o, name)
+							end
 							CALLEE = f
 							return f(o, v1, v2, v3)
 						end
@@ -3291,6 +3736,9 @@ local function newCompiler(chunkName)
 					return function(r)
 						local o = r[objSlot]
 						local f = o[name]
+						if f == nil then
+							missingMethod(o, name)
+						end
 						CALLEE = f
 						return f(o)
 					end
@@ -3298,6 +3746,9 @@ local function newCompiler(chunkName)
 					return function(r)
 						local o = r[objSlot]
 						local f = o[name]
+						if f == nil then
+							missingMethod(o, name)
+						end
 						CALLEE = f
 						return f(o, a1(r))
 					end
@@ -3305,6 +3756,9 @@ local function newCompiler(chunkName)
 					return function(r)
 						local o = r[objSlot]
 						local f = o[name]
+						if f == nil then
+							missingMethod(o, name)
+						end
 						CALLEE = f
 						return f(o, a1(r), a2(r))
 					end
@@ -3312,6 +3766,9 @@ local function newCompiler(chunkName)
 				return function(r)
 					local o = r[objSlot]
 					local f = o[name]
+					if f == nil then
+						missingMethod(o, name)
+					end
 					CALLEE = f
 					return f(o, a1(r), a2(r), a3(r))
 				end
@@ -3321,6 +3778,9 @@ local function newCompiler(chunkName)
 				return function(r)
 					local o = obj(r)
 					local f = o[name]
+					if f == nil then
+						missingMethod(o, name)
+					end
 					CALLEE = f
 					return f(o)
 				end
@@ -3328,6 +3788,9 @@ local function newCompiler(chunkName)
 				return function(r)
 					local o = obj(r)
 					local f = o[name]
+					if f == nil then
+						missingMethod(o, name)
+					end
 					CALLEE = f
 					return f(o, a1(r))
 				end
@@ -3335,6 +3798,9 @@ local function newCompiler(chunkName)
 				return function(r)
 					local o = obj(r)
 					local f = o[name]
+					if f == nil then
+						missingMethod(o, name)
+					end
 					CALLEE = f
 					return f(o, a1(r), a2(r))
 				end
@@ -3342,6 +3808,9 @@ local function newCompiler(chunkName)
 				return function(r)
 					local o = obj(r)
 					local f = o[name]
+					if f == nil then
+						missingMethod(o, name)
+					end
 					CALLEE = f
 					return f(o, a1(r), a2(r), a3(r))
 				end
@@ -3362,6 +3831,9 @@ local function newCompiler(chunkName)
 						return function(r)
 							local o = r[objSlot]
 							local f = o[name]
+							if f == nil then
+								missingMethod(o, name)
+							end
 							CALLEE = f
 							return f(o, r[s1], r[s2], r[s3], r[s4])
 						end
@@ -3369,6 +3841,9 @@ local function newCompiler(chunkName)
 						return function(r)
 							local o = r[objSlot]
 							local f = o[name]
+							if f == nil then
+								missingMethod(o, name)
+							end
 							CALLEE = f
 							return f(o, r[s1], r[s2], r[s3], r[s4], r[s5])
 						end
@@ -3376,6 +3851,9 @@ local function newCompiler(chunkName)
 						return function(r)
 							local o = r[objSlot]
 							local f = o[name]
+							if f == nil then
+								missingMethod(o, name)
+							end
 							CALLEE = f
 							return f(o, r[s1], r[s2], r[s3], r[s4], r[s5], r[s6])
 						end
@@ -3383,6 +3861,9 @@ local function newCompiler(chunkName)
 						return function(r)
 							local o = r[objSlot]
 							local f = o[name]
+							if f == nil then
+								missingMethod(o, name)
+							end
 							CALLEE = f
 							return f(o, r[s1], r[s2], r[s3], r[s4], r[s5], r[s6], r[s7])
 						end
@@ -3390,6 +3871,9 @@ local function newCompiler(chunkName)
 						return function(r)
 							local o = r[objSlot]
 							local f = o[name]
+							if f == nil then
+								missingMethod(o, name)
+							end
 							CALLEE = f
 							return f(o, r[s1], r[s2], r[s3], r[s4], r[s5], r[s6], r[s7], r[s8])
 						end
@@ -3397,6 +3881,9 @@ local function newCompiler(chunkName)
 						return function(r)
 							local o = r[objSlot]
 							local f = o[name]
+							if f == nil then
+								missingMethod(o, name)
+							end
 							CALLEE = f
 							return f(o, r[s1], r[s2], r[s3], r[s4], r[s5], r[s6], r[s7], r[s8], r[s9])
 						end
@@ -3404,6 +3891,9 @@ local function newCompiler(chunkName)
 						return function(r)
 							local o = r[objSlot]
 							local f = o[name]
+							if f == nil then
+								missingMethod(o, name)
+							end
 							CALLEE = f
 							return f(o, r[s1], r[s2], r[s3], r[s4], r[s5], r[s6], r[s7], r[s8], r[s9], r[s10])
 						end
@@ -3411,6 +3901,9 @@ local function newCompiler(chunkName)
 						return function(r)
 							local o = r[objSlot]
 							local f = o[name]
+							if f == nil then
+								missingMethod(o, name)
+							end
 							CALLEE = f
 							return f(o, r[s1], r[s2], r[s3], r[s4], r[s5], r[s6], r[s7], r[s8], r[s9], r[s10], r[s11])
 						end
@@ -3418,6 +3911,9 @@ local function newCompiler(chunkName)
 						return function(r)
 							local o = r[objSlot]
 							local f = o[name]
+							if f == nil then
+								missingMethod(o, name)
+							end
 							CALLEE = f
 							return f(o, r[s1], r[s2], r[s3], r[s4], r[s5], r[s6], r[s7], r[s8], r[s9], r[s10], r[s11], r[s12])
 						end
@@ -3429,6 +3925,9 @@ local function newCompiler(chunkName)
 					local o = r[objSlot]
 					local values, count = collect(r)
 					local f = o[name]
+					if f == nil then
+						missingMethod(o, name)
+					end
 					CALLEE = f
 					return f(o, unpack(values, 1, count))
 				end
@@ -3437,6 +3936,9 @@ local function newCompiler(chunkName)
 				local o = obj(r)
 				local values, count = collect(r)
 				local f = o[name]
+				if f == nil then
+					missingMethod(o, name)
+				end
 				CALLEE = f
 				return f(o, unpack(values, 1, count))
 			end
@@ -4902,6 +5404,9 @@ local function newCompiler(chunkName)
 						return mark(function(r)
 							local o = obj(r)
 							local f = o[name]
+							if f == nil then
+								missingMethod(o, name)
+							end
 							CALLEE = f
 							f(o)
 						end, callNode.line)
@@ -4909,6 +5414,9 @@ local function newCompiler(chunkName)
 						return mark(function(r)
 							local o = obj(r)
 							local f = o[name]
+							if f == nil then
+								missingMethod(o, name)
+							end
 							CALLEE = f
 							f(o, a1(r))
 						end, callNode.line)
@@ -4916,6 +5424,9 @@ local function newCompiler(chunkName)
 					return mark(function(r)
 						local o = obj(r)
 						local f = o[name]
+						if f == nil then
+							missingMethod(o, name)
+						end
 						CALLEE = f
 						f(o, a1(r), a2(r))
 					end, callNode.line)
@@ -5085,6 +5596,7 @@ local function newCompiler(chunkName)
 	end
 
 	compileBlock = function(nodes)
+		nodes = flatten(nodes)
 		local count = #nodes
 		local last = nodes[count]
 		-- A block ending in `return <one expression>` evaluates that expression
@@ -5230,6 +5742,7 @@ local function newCompiler(chunkName)
 	-- function builds no table of results.
 	local compileTail
 	compileTail = function(nodes)
+		nodes = flatten(nodes)
 		local count = #nodes
 		local last = nodes[count]
 		local final
@@ -5319,9 +5832,10 @@ local function newCompiler(chunkName)
 		-- is returned directly. A script call then takes two Luau stack frames:
 		-- the closure making the call and this function.
 		-- Likewise a final `if c then return a else return b end`.
-		local statements, statementCount, tail = {}, #proto.body, nil
+		local body = flatten(proto.body)
+		local statements, statementCount, tail = {}, #body, nil
 		local tailCond, thenValue, elseValue
-		local last = proto.body[statementCount]
+		local last = body[statementCount]
 		if last and last.k == "Return" and #last.exprs == 1 then
 			statementCount -= 1
 			tail = mark(compileMulti(last.exprs[1]), last.line)
@@ -5336,7 +5850,7 @@ local function newCompiler(chunkName)
 			tail = compileTail({ last })
 		end
 		for i = 1, statementCount do
-			statements[i] = compileStatement(proto.body[i])
+			statements[i] = compileStatement(body[i])
 		end
 		envIndex = parentEnvIndex
 		local paramCount = #proto.params
@@ -6024,7 +6538,7 @@ end
 
 	Parses `source` and returns a reusable "proto". Nothing runs yet.
 	On a syntax error it returns nil and a message such as
-	`[string "MyScript"]:3: 'end' expected (to close 'if' at line 1) near '<eof>'`.
+	`[string "MyScript"]:3: Expected 'end' (to close 'then' at line 1), got <eof>`.
 	`chunkName` works as it does for loadstring: it defaults to the source,
 	and "=MyScript" gives the bare name, `MyScript:3: ...`.
 ]]

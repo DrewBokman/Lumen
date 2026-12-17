@@ -167,4 +167,6 @@ lvl3() end))) return a, b, select(2, pcall(lvl2)), select(2, pcall(error, "d1"))
 	[===[local fs, out = {}, {} for i = 1, 5 do do local v = i * 10 fs[#fs + 1] = function() v += 1 return v end if i == 2 then continue end if i == 4 then break end end out[#out + 1] = i end local function f(n) do if n > 0 then return "pos" end end do local y = n * 2 if y < 0 then return "neg" end end do return "zero" end end return table.concat(out, ","), fs[1](), fs[1](), fs[3](), f(1), f(-1), f(0)]===],
 	-- constant comparisons
 	[===[local n = 0 if 1 == 2 then n += 1 end if "a" < "b" then n += 10 end if 0 / 0 == 0 / 0 then n += 100 end if #"ab" == 2 then n += 1000 end if nil == false then n += 10000 end return n]===],
+	-- a global the script assigns is read each time, not once when the script loads
+	[===[local keep = rawlen local r = rawlen({1}) rawlen = function() return "X" end local x = rawlen({1}) rawlen = keep return r, x]===],
 }

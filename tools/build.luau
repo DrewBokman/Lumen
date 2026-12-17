@@ -164,21 +164,44 @@ local function isLuauBytecode(value)
 end
 
 --[=[
-	LumenLuau.compile(source, chunkName?) -> bytecode | nil, errorMessage
+	LumenLuau.compile(source, chunkName?, options?) -> bytecode | nil, errorMessage
 
 	Compiles `source` to Luau bytecode. On a syntax error it returns nil and
 	a message such as `[string "MyScript"]:3: Expected 'end' (to close 'function' at line 1), got <eof>`.
+	`options` (which may also take chunkName's place) is a table of:
+	  optimizationLevel  0, 1 (the default) or 2. 0 turns off constant
+	                     folding, imports and shared closures; 2 compiles as 1.
+	  debugLevel         0, 1 (the default) or 2. 0 leaves out line numbers
+	                     and function names; 2 compiles as 1.
+	  bytecodeVersion    6 (the default) or 14, which luau-compile writes now.
 ]=]
-function LumenLuau.compile(source: string, chunkName: string?)
+function LumenLuau.compile(source: string, chunkName: (string | { [string]: any })?, options: { [string]: any }?)
 	if type(source) ~= "string" then
 		return nil, "source must be a string, got " .. type(source)
 	end
-	local chunk = chunkId(chunkName or source)
+	if type(chunkName) == "table" then
+		chunkName, options = nil, chunkName
+	end
+	if options ~= nil then
+		if type(options) ~= "table" then
+			return nil, "options must be a table, got " .. type(options)
+		end
+		for _, name in { "optimizationLevel", "debugLevel" } do
+			local level = options[name]
+			if level ~= nil and level ~= 0 and level ~= 1 and level ~= 2 then
+				return nil, name .. " must be 0, 1 or 2"
+			end
+		end
+		if options.bytecodeVersion ~= nil and options.bytecodeVersion ~= 6 and options.bytecodeVersion ~= 14 then
+			return nil, "bytecodeVersion must be 6 or 14"
+		end
+	end
+	local chunk = chunkId((chunkName or source) :: string)
 	local ok, tree = pcall(parse, source, chunk)
 	if not ok then
 		return nil, tostring(tree)
 	end
-	local compiled, bytecode = pcall(compileLuau, tree, chunk)
+	local compiled, bytecode = pcall(compileLuau, tree, chunk, options)
 	if not compiled then
 		return nil, tostring(bytecode)
 	end

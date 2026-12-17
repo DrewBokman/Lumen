@@ -71,6 +71,7 @@ end
 ]]
 local function analyze(main)
 	local fenvUsed = false
+	local writtenGlobals = {} -- names of the globals the script assigns
 	local walkExpr, walkBlock
 
 	local function declare(context, var, init)
@@ -86,6 +87,8 @@ local function analyze(main)
 			target.var.written = true
 		elseif target.k == "Upvalue" then
 			context.upvalueVars[target.index].written = true
+		elseif target.k == "Global" then
+			writtenGlobals[target.name] = true
 		end
 	end
 
@@ -229,7 +232,7 @@ local function analyze(main)
 	end
 
 	walkFunction(main, nil)
-	return fenvUsed
+	return fenvUsed, writtenGlobals
 end
 
 -- Classes. Luau has no released bytecode for them, so class syntax becomes
@@ -383,11 +386,21 @@ end
 -- Compiles the syntax tree of a whole script (from parse) to Luau bytecode.
 -- Errors as "chunk:line: message" when a function needs more registers than
 -- Luau allows.
-local function compileLuau(main, chunkName: string): string
+-- `options` may hold:
+--   optimizationLevel  0 turns off constant folding, imports and shared
+--                      closures; 1 is the default; 2 compiles as 1
+--   debugLevel         0 leaves out line numbers and function names; 1 is
+--                      the default; 2 compiles as 1
+--   bytecodeVersion    6 (the default) or 14, the version luau-compile
+--                      writes now
+local function compileLuau(main, chunkName: string, options: { [string]: any }?): string
+	local optimize = not options or options.optimizationLevel ~= 0
+	local debugInfo = not options or options.debugLevel ~= 0
+	local version = (options and options.bytecodeVersion) or LBC_VERSION
 	if main.usesClasses then
 		lowerClasses(main)
 	end
-	local fenvUsed = analyze(main)
+	local fenvUsed, writtenGlobals = analyze(main)
 	local protos = {} -- every function's compiled form, children before parents
 	local strings, stringIds = {}, {}
 	local varReg = {} -- local -> its register
@@ -409,6 +422,8 @@ local function compileLuau(main, chunkName: string): string
 		local k = node.k
 		if k == "Const" then
 			ok, value = true, node.value
+		elseif not optimize then
+			ok = false
 		elseif k == "Paren" then
 			ok, value = constantOf(node.inner)
 		elseif k == "LocalVar" or k == "Upvalue" then
@@ -510,13 +525,46 @@ local function compileLuau(main, chunkName: string): string
 	-- Luau's rule for sharing a closure (DUPCLOSURE): every upvalue keeps
 	-- its value, and is a top-level local outside loops or a function that
 	-- is itself shared.
+	-- The low byte of Luau's string hash of each string, by its id.
+	local stringHashes = {}
+	local function hashByte(text)
+		local h = #text
+		for i = #text, 1, -1 do
+			h = bit32.bxor(h, lshift(h, 5) + rshift(h, 2) + string.byte(text, i))
+		end
+		return band(h, 255)
+	end
+
+	-- Whether control never runs off the end of the statement list: no
+	-- jump or return is needed after it.
+	local function terminates(list)
+		local last = list[#list]
+		if last == nil then
+			return false
+		end
+		local k = last.k
+		if k == "Return" or k == "Break" or k == "Continue" then
+			return true
+		elseif k == "Do" then
+			return terminates(last.body)
+		elseif k == "If" and last.elseBlock then
+			for _, body in last.blocks do
+				if not terminates(body) then
+					return false
+				end
+			end
+			return terminates(last.elseBlock)
+		end
+		return false
+	end
+
 	local function canShare(node)
 		local known = shareable[node]
 		if known ~= nil then
 			return known
 		end
 		shareable[node] = false -- while deciding: a cycle shares nothing
-		if fenvUsed then
+		if fenvUsed or not optimize then
 			return false
 		end
 		for _, var in node.upvalueVars do
@@ -590,6 +638,19 @@ local function compileLuau(main, chunkName: string): string
 				stringConstantIds[s] = id
 			end
 			return id
+		end
+		-- An instruction that names a string constant: the key's hash goes
+		-- in its C byte (Luau's VM guesses the table slot from it), the
+		-- constant in the next word.
+		local function emitKeyed(op, a, b, id)
+			local stringNumber = constants[id + 1][2]
+			local hash = stringHashes[stringNumber]
+			if hash == nil then
+				hash = hashByte(strings[stringNumber])
+				stringHashes[stringNumber] = hash
+			end
+			emitABC(op, a, b, hash)
+			emit(id)
 		end
 		local function numberConstant(n)
 			if n ~= n or n == 0 then -- NaN is not a table key; 0 and -0 are one key
@@ -825,8 +886,7 @@ local function compileLuau(main, chunkName: string): string
 					local keyKind, keyValue = constantKey(item.key)
 					if keyKind == "string" then
 						local value = exprAny(item.value)
-						emitABC("SETTABLEKS", value, target, 0)
-						emit(keyValue)
+						emitKeyed("SETTABLEKS", value, target, keyValue)
 					elseif keyKind == "number" then
 						local value = exprAny(item.value)
 						emitABC("SETTABLEN", value, target, keyValue - 1)
@@ -851,8 +911,7 @@ local function compileLuau(main, chunkName: string): string
 			for _, e in node.exprs do
 				exprTo(e, allocate(1))
 			end
-			emitABC("NAMECALL", base, base, 0)
-			emit(stringConstant("format"))
+			emitKeyed("NAMECALL", base, base, stringConstant("format"))
 			emitABC("CALL", base, #node.exprs + 2, 2)
 			if target ~= base then
 				emitABC("MOVE", target, base, 0)
@@ -865,7 +924,7 @@ local function compileLuau(main, chunkName: string): string
 		-- the import constant and the word GETIMPORT carries, as Luau makes
 		-- them.
 		function importOf(node)
-			if fenvUsed then
+			if fenvUsed or not optimize then
 				return nil
 			end
 			local names = {}
@@ -877,7 +936,9 @@ local function compileLuau(main, chunkName: string): string
 				table.insert(names, 1, key.value)
 				node = node.obj
 			end
-			if node.k ~= "Global" or #names > 2 then
+			-- Luau resolves an import when the script loads, so a global
+			-- the script assigns is read each time instead.
+			if node.k ~= "Global" or #names > 2 or writtenGlobals[node.name] then
 				return nil
 			end
 			table.insert(names, 1, node.name)
@@ -924,8 +985,7 @@ local function compileLuau(main, chunkName: string): string
 					emitAD("GETIMPORT", target, id)
 					emit(path)
 				else
-					emitABC("GETGLOBAL", target, 0, 0)
-					emit(stringConstant(node.name))
+					emitKeyed("GETGLOBAL", target, 0, stringConstant(node.name))
 				end
 			elseif k == "Vararg" then
 				emitABC("GETVARARGS", target, 2, 0)
@@ -945,8 +1005,7 @@ local function compileLuau(main, chunkName: string): string
 				else
 					line = node.line or line
 					if keyKind == "string" then
-						emitABC("GETTABLEKS", target, obj, 0)
-						emit(keyValue)
+						emitKeyed("GETTABLEKS", target, obj, keyValue)
 					else
 						emitABC("GETTABLEN", target, obj, keyValue - 1)
 					end
@@ -1158,8 +1217,7 @@ local function compileLuau(main, chunkName: string): string
 			end
 			line = node.line or line
 			if isMethod then
-				emitABC("NAMECALL", base, objReg, 0)
-				emit(stringConstant(node.name))
+				emitKeyed("NAMECALL", base, objReg, stringConstant(node.name))
 			end
 			emitABC("CALL", base, argCount + 1, results + 1)
 			freeReg = base + math.max(results, 0)
@@ -1265,13 +1323,11 @@ local function compileLuau(main, chunkName: string): string
 			elseif kind == "upvalue" then
 				emitABC("SETUPVAL", value, place.index, 0)
 			elseif kind == "global" then
-				emitABC("SETGLOBAL", value, 0, 0)
-				emit(place.id)
+				emitKeyed("SETGLOBAL", value, 0, place.id)
 			else
 				line = place.line or line
 				if kind == "field" then
-					emitABC("SETTABLEKS", value, place.obj, 0)
-					emit(place.id)
+					emitKeyed("SETTABLEKS", value, place.obj, place.id)
 				elseif kind == "number" then
 					emitABC("SETTABLEN", value, place.obj, place.n - 1)
 				else
@@ -1286,13 +1342,11 @@ local function compileLuau(main, chunkName: string): string
 			if kind == "upvalue" then
 				emitABC("GETUPVAL", target, place.index, 0)
 			elseif kind == "global" then
-				emitABC("GETGLOBAL", target, 0, 0)
-				emit(place.id)
+				emitKeyed("GETGLOBAL", target, 0, place.id)
 			else
 				line = place.line or line
 				if kind == "field" then
-					emitABC("GETTABLEKS", target, place.obj, 0)
-					emit(place.id)
+					emitKeyed("GETTABLEKS", target, place.obj, place.id)
 				elseif kind == "number" then
 					emitABC("GETTABLEN", target, place.obj, place.n - 1)
 				else
@@ -1439,7 +1493,7 @@ local function compileLuau(main, chunkName: string): string
 				for i, cond in node.conds do
 					local otherwise = condition(cond, false)
 					block(node.blocks[i])
-					if i < count or node.elseBlock then
+					if (i < count or node.elseBlock) and not (optimize and terminates(node.blocks[i])) then
 						exits[#exits + 1] = emitAD("JUMP", 0, 0)
 					end
 					patchAll(otherwise, here())
@@ -1603,8 +1657,10 @@ local function compileLuau(main, chunkName: string): string
 			statement(s)
 			freeReg = localTop
 		end
-		closeForReturn()
-		emitABC("RETURN", 0, 1, 0)
+		if not (optimize and terminates(node.body)) then
+			closeForReturn()
+			emitABC("RETURN", 0, 1, 0)
+		end
 
 		-- As Luau does: an unconditional jump that is too long becomes JUMPX
 		-- (24-bit offset); any other jumps to a JUMPX placed right after it,
@@ -1802,15 +1858,23 @@ local function compileLuau(main, chunkName: string): string
 		end
 	end
 
-	byte(LBC_VERSION)
-	byte(LBC_TYPES_VERSION)
+	byte(version)
+	byte(if version >= 14 then 3 else LBC_TYPES_VERSION)
 	varint(#strings)
 	for _, s in strings do
 		varint(#s)
 		text(s)
 	end
+	if version >= 14 then
+		byte(0) -- no userdata type names
+	end
 	varint(#protos)
+	local whole, wholeSize = out, size
 	for _, p in protos do
+		if version >= 14 then
+			-- each function follows its size, so it is written apart first
+			out, size = buffer.create(256), 0
+		end
 		byte(p.maxStack)
 		byte(p.numParams)
 		byte(p.numUpvalues)
@@ -1840,10 +1904,24 @@ local function compileLuau(main, chunkName: string): string
 			varint(child)
 		end
 		varint(p.lineDefined)
-		varint(p.name)
-		byte(1) -- line information
-		writeLines(p.lines)
-		byte(0) -- no debug information
+		varint(if debugInfo then p.name else 0)
+		if debugInfo then
+			byte(1) -- line information
+			writeLines(p.lines)
+		else
+			byte(0)
+		end
+		byte(0) -- no local or upvalue names
+		if version >= 14 then
+			varint(0) -- no feedback slots
+			local body, bodySize = out, size
+			out, size = whole, wholeSize
+			varint(bodySize)
+			reserve(bodySize)
+			buffer.copy(out, size, body, 0, bodySize)
+			size += bodySize
+			whole, wholeSize = out, size
+		end
 	end
 	varint(mainId)
 	return buffer.readstring(out, 0, size)

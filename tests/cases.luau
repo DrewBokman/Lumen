@@ -152,4 +152,11 @@ lvl3() end))) return a, b, select(2, pcall(lvl2)), select(2, pcall(error, "d1"))
 	[===[return 1_000, 0x_ff, 0b1_0, 1e1_0, 1e_2, 1E+_1, 1.5_0, 1__2, 0xF_F_]===],
 	[===[local i, out = 0, {} repeat i += 1 if i % 2 == 0 then continue end out[#out + 1] = i local done = i > 6 until i > 8 return table.concat(out, ",")]===],
 	[===[local i = 0 repeat local x = i i += 1 if x == 1 then continue end until x >= 3 return i]===],
+	[===[local fs = {} local n = 0 repeat n += 1 local v = n fs[n] = function() return v end if n < 3 then continue end until (function() v = v + 100 return n >= 3 end)() return fs[1](), fs[2](), fs[3]()]===],
+	[===[local tries = 0 repeat tries += 1 local value = nil local function write(n) value = n end continue until (function() write(1) return value == 1 end)() or tries > 3 return tries]===],
+	[===[local n, out = 0, {} repeat n += 1 local a = n do local b = n * 10 out[#out + 1] = function() return a + b end if n < 2 then continue end end local c = n until (function() a += 1000 return n >= 3 end)() return out[1](), out[2](), out[3]()]===],
+	[===[local a = 1 local b = {} local c = "x" local d local function f() return a, b, c, d end return f()]===],
+	[===[local k = 3 local x = 0 local function outer() local function inner() x += k return x, k end return inner end return outer()(), outer()()]===],
+	[===[local c = 5 local fs = {} for i = 1, 2 do fs[i] = function() return c end end return fs[1](), fs[2]()]===],
+	[===[local s = "ab" local t = {} function t:m() return s, self == t end local n = #s return t:m(), n, s .. s, (function() return s .. "!" end)()]===],
 }

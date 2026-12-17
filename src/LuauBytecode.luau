@@ -109,7 +109,9 @@ local function analyze(main)
 
 	walkExpr = function(node, context)
 		local k = node.k
-		if k == "Global" then
+		if k == "Upvalue" then
+			node.upvalueVar = context.upvalueVars[node.index]
+		elseif k == "Global" then
 			if node.name == "getfenv" or node.name == "setfenv" then
 				fenvUsed = true
 			end
@@ -241,6 +243,109 @@ local function compileLuau(main, chunkName: string): string
 	local shareable = {} -- function node -> whether DUPCLOSURE may reuse its closures
 	local folded = {} -- expression -> { whether it is a constant, its value }
 
+	-- Constant folding, as Luau does it: a local that is never assigned
+	-- after its declaration and starts as a constant is that constant, and
+	-- arithmetic on numbers, `..` on strings, `-` and `not` on constants
+	-- are worked out here. Only operations that cannot fail are folded,
+	-- and Luau's own operators compute them, so the results are those the
+	-- script would get.
+	local function constantOf(node)
+		local known = folded[node]
+		if known ~= nil then
+			return known[1], known[2]
+		end
+		local ok, value = false, nil
+		local k = node.k
+		if k == "Const" then
+			ok, value = true, node.value
+		elseif k == "Paren" then
+			ok, value = constantOf(node.inner)
+		elseif k == "LocalVar" or k == "Upvalue" then
+			local var = if k == "LocalVar" then node.var else node.upvalueVar
+			if var and not var.written then
+				if var.initExpr and not isMultiValue(var.initExpr) then
+					folded[node] = { false } -- a local cannot start as itself; guards cycles
+					ok, value = constantOf(var.initExpr)
+				elseif var.initExpr == nil and var.nilInit then
+					ok = true -- `local a, b = 1`: b is nil
+				end
+			end
+		elseif k == "Unary" then
+			local isConstant, operandValue = constantOf(node.operand)
+			if isConstant then
+				if node.op == "not" then
+					ok, value = true, not operandValue
+				elseif node.op == "-" and type(operandValue) == "number" then
+					ok, value = true, -operandValue
+				end
+			end
+		elseif k == "Binary" then
+			local op = node.op
+			if op == ".." or ARITHMETIC_LOP[op] then
+				local leftConstant, left = constantOf(node.left)
+				if leftConstant then
+					local rightConstant, right = constantOf(node.right)
+					if rightConstant then
+						if op == ".." then
+							if type(left) == "string" and type(right) == "string" then
+								ok, value = true, left .. right
+							end
+						elseif type(left) == "number" and type(right) == "number" then
+							ok = true
+							if op == "+" then
+								value = left + right
+							elseif op == "-" then
+								value = left - right
+							elseif op == "*" then
+								value = left * right
+							elseif op == "/" then
+								value = left / right
+							elseif op == "%" then
+								value = left % right
+							elseif op == "^" then
+								value = left ^ right
+							else
+								value = left // right
+							end
+						end
+					end
+				end
+			end
+		end
+		folded[node] = { ok, value }
+		return ok, value
+	end
+
+	-- Whether `var` always holds a constant. Luau gives such a local no
+	-- register, and closures do not capture it: every use is the constant.
+	local constantVars = {} -- local -> whether it always holds a constant
+	local function isConstantVar(var)
+		local known = constantVars[var]
+		if known == nil then
+			known = (constantOf({ k = "LocalVar", var = var }))
+			constantVars[var] = known
+		end
+		return known
+	end
+
+	-- A function's upvalues without those of constant locals: old index ->
+	-- new index, and how many are left.
+	local function upvalueMap(node)
+		local map = node.upvalueMap
+		if map == nil then
+			map = {}
+			local count = 0
+			for i, var in node.upvalueVars do
+				if not isConstantVar(var) then
+					count += 1
+					map[i] = count
+				end
+			end
+			node.upvalueMap, node.upvalueCount = map, count
+		end
+		return map, node.upvalueCount
+	end
+
 	local function stringId(s)
 		local id = stringIds[s]
 		if id == nil then
@@ -264,6 +369,9 @@ local function compileLuau(main, chunkName: string): string
 			return false
 		end
 		for _, var in node.upvalueVars do
+			if isConstantVar(var) then
+				continue -- not captured
+			end
 			if var.written then
 				return false
 			end
@@ -290,6 +398,7 @@ local function compileLuau(main, chunkName: string): string
 		local active, activeCount = {}, 0
 		local loops = {}
 		local upvalueVars = node.upvalueVars
+		local upvalueIndex, upvalueCount = upvalueMap(node)
 
 		local function fail(message)
 			error(format("%s:%d: %s", chunkName, line, message), 0)
@@ -490,12 +599,15 @@ local function compileLuau(main, chunkName: string): string
 			else
 				emitAD("NEWCLOSURE", target, #children - 1)
 			end
+			local map = upvalueMap(fnNode)
 			for i, desc in fnNode.upvals do
-				if desc.fromParentLocal then
+				if not map[i] then
+					continue -- a constant
+				elseif desc.fromParentLocal then
 					local var = fnNode.upvalueVars[i]
 					emitABC("CAPTURE", if var.written then CAPTURE_REF else CAPTURE_VAL, varReg[var], 0)
 				else
-					emitABC("CAPTURE", CAPTURE_UPVAL, desc.index - 1, 0)
+					emitABC("CAPTURE", CAPTURE_UPVAL, upvalueIndex[desc.index] - 1, 0)
 				end
 			end
 		end
@@ -596,74 +708,6 @@ local function compileLuau(main, chunkName: string): string
 			end
 		end
 
-		-- Constant folding, as Luau does it: a local that is never assigned
-		-- after its declaration and starts as a constant is that constant, and
-		-- arithmetic on numbers, `..` on strings, `-` and `not` on constants
-		-- are worked out here. Only operations that cannot fail are folded,
-		-- and Luau's own operators compute them, so the results are those the
-		-- script would get.
-		local function constantOf(node)
-			local known = folded[node]
-			if known ~= nil then
-				return known[1], known[2]
-			end
-			local ok, value = false, nil
-			local k = node.k
-			if k == "Const" then
-				ok, value = true, node.value
-			elseif k == "Paren" then
-				ok, value = constantOf(node.inner)
-			elseif k == "LocalVar" then
-				local var = node.var
-				if not var.written and var.initExpr and not isMultiValue(var.initExpr) then
-					folded[node] = { false } -- a local cannot start as itself; guards cycles
-					ok, value = constantOf(var.initExpr)
-				end
-			elseif k == "Unary" then
-				local isConstant, operandValue = constantOf(node.operand)
-				if isConstant then
-					if node.op == "not" then
-						ok, value = true, not operandValue
-					elseif node.op == "-" and type(operandValue) == "number" then
-						ok, value = true, -operandValue
-					end
-				end
-			elseif k == "Binary" then
-				local op = node.op
-				if op == ".." or ARITHMETIC_LOP[op] then
-					local leftConstant, left = constantOf(node.left)
-					if leftConstant then
-						local rightConstant, right = constantOf(node.right)
-						if rightConstant then
-							if op == ".." then
-								if type(left) == "string" and type(right) == "string" then
-									ok, value = true, left .. right
-								end
-							elseif type(left) == "number" and type(right) == "number" then
-								ok = true
-								if op == "+" then
-									value = left + right
-								elseif op == "-" then
-									value = left - right
-								elseif op == "*" then
-									value = left * right
-								elseif op == "/" then
-									value = left / right
-								elseif op == "%" then
-									value = left % right
-								elseif op == "^" then
-									value = left ^ right
-								else
-									value = left // right
-								end
-							end
-						end
-					end
-				end
-			end
-			folded[node] = { ok, value }
-			return ok, value
-		end
 
 		-- For a global or a field of one, up to two levels (`print`,
 		-- `math.floor`, `a.b.c`), with no getfenv or setfenv in the script:
@@ -707,7 +751,7 @@ local function compileLuau(main, chunkName: string): string
 		exprTo = function(node, target)
 			local k = node.k
 			local saved = freeReg
-			if k ~= "Const" and (k == "LocalVar" or k == "Binary" or k == "Unary" or k == "Paren") then
+			if k ~= "Const" and (k == "LocalVar" or k == "Upvalue" or k == "Binary" or k == "Unary" or k == "Paren") then
 				local isConstant, value = constantOf(node)
 				if isConstant then
 					loadConstant(value, target)
@@ -722,7 +766,7 @@ local function compileLuau(main, chunkName: string): string
 					emitABC("MOVE", target, reg, 0)
 				end
 			elseif k == "Upvalue" then
-				emitABC("GETUPVAL", target, node.index - 1, 0)
+				emitABC("GETUPVAL", target, upvalueIndex[node.index] - 1, 0)
 			elseif k == "Global" then
 				local id, path = importOf(node)
 				if id then
@@ -865,7 +909,7 @@ local function compileLuau(main, chunkName: string): string
 		-- `t.x.y.z` use one register however long they are), or else a new
 		-- temporary.
 		operand = function(node, target)
-			if node.k == "LocalVar" then
+			if node.k == "LocalVar" and varReg[node.var] then
 				return varReg[node.var]
 			elseif target >= localTop then
 				exprTo(node, target)
@@ -877,7 +921,7 @@ local function compileLuau(main, chunkName: string): string
 		-- A register holding the value of `node`: a local's own register, or
 		-- a new temporary.
 		exprAny = function(node)
-			if node.k == "LocalVar" then
+			if node.k == "LocalVar" and varReg[node.var] then
 				return varReg[node.var]
 			end
 			local reg = allocate(1)
@@ -942,7 +986,7 @@ local function compileLuau(main, chunkName: string): string
 			local objReg
 			if isMethod then
 				allocate(1)
-				if node.obj.k == "LocalVar" then
+				if node.obj.k == "LocalVar" and varReg[node.obj.var] then
 					objReg = varReg[node.obj.var]
 				else
 					objReg = base + 1
@@ -1047,7 +1091,7 @@ local function compileLuau(main, chunkName: string): string
 			if k == "LocalVar" then
 				return { kind = "local", reg = varReg[target.var] }
 			elseif k == "Upvalue" then
-				return { kind = "upvalue", index = target.index - 1 }
+				return { kind = "upvalue", index = upvalueIndex[target.index] - 1 }
 			elseif k == "Global" then
 				return { kind = "global", id = stringConstant(target.name) }
 			end
@@ -1122,8 +1166,22 @@ local function compileLuau(main, chunkName: string): string
 
 		local function breakOrContinue(isBreak)
 			local loop = loops[#loops]
-			if needsClose(loop.scope) then
-				emitABC("CLOSEUPVALS", loop.scope.top, 0, 0)
+			if isBreak or not loop.continueFrom then
+				if needsClose(loop.scope) then
+					emitABC("CLOSEUPVALS", loop.scope.top, 0, 0)
+				end
+			else
+				-- In repeat..until, continue leaves open the locals declared
+				-- directly in the body before the statement holding the first
+				-- continue: the condition it jumps to may still use them.
+				loop.continued = true
+				for i = loop.continueFrom + 1, activeCount do
+					local var = active[i]
+					if var.captured and var.written then
+						emitABC("CLOSEUPVALS", varReg[var], 0, 0)
+						break
+					end
+				end
 			end
 			local at = emitAD("JUMP", 0, 0)
 			local list = if isBreak then loop.breaks else loop.continues
@@ -1135,6 +1193,16 @@ local function compileLuau(main, chunkName: string): string
 			line = node.line or line
 			if k == "Local" then
 				local vars = node.vars
+				-- Constant locals take no register and need no code: their
+				-- uses are the constants (any value past the last local
+				-- would still have to run).
+				local redundant = #node.exprs <= #vars
+				for _, var in vars do
+					redundant = redundant and isConstantVar(var) and not var.exported
+				end
+				if redundant then
+					return
+				end
 				local base = freeReg
 				if #node.exprs == 0 then
 					for i = 1, #vars do
@@ -1248,11 +1316,14 @@ local function compileLuau(main, chunkName: string): string
 			elseif k == "Repeat" then
 				local start = here()
 				local scope = openScope()
-				local loop = { scope = scope, breaks = {}, continues = {} }
+				local loop = { scope = scope, breaks = {}, continues = {}, continueFrom = scope.count }
 				loops[#loops + 1] = loop
 				for _, s in node.body do
 					statement(s)
 					freeReg = localTop
+					if not loop.continued then
+						loop.continueFrom = activeCount
+					end
 				end
 				loops[#loops] = nil
 				patchAll(loop.continues, here())
@@ -1471,7 +1542,7 @@ local function compileLuau(main, chunkName: string): string
 		protos[id + 1] = {
 			maxStack = maxStack,
 			numParams = #params,
-			numUpvalues = #node.upvals,
+			numUpvalues = upvalueCount,
 			isVararg = node.isVararg,
 			code = code,
 			lines = lines,

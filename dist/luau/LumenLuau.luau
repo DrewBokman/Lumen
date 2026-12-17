@@ -93,6 +93,7 @@ end
 -- itself (for example "local" or "+=").
 local function lex(src: string, chunkName: string)
 	local kinds, values, lines = {}, {}, {}
+	local opens = {} -- where each '<' starts in src, for Luau's column in messages
 	local count = 0
 	local pos, line = 1, 1
 
@@ -316,6 +317,9 @@ local function lex(src: string, chunkName: string)
 				pos += 2
 			elseif SYMBOLS1[one] then
 				push(one)
+				if c == 60 then -- '<'
+					opens[count] = pos
+				end
 				pos += 1
 			else
 				fail("unexpected symbol", one)
@@ -324,7 +328,7 @@ local function lex(src: string, chunkName: string)
 	end
 
 	push("eof")
-	return kinds, values, lines
+	return kinds, values, lines, opens
 end
 
 --------------------------------------------------------------------------------
@@ -417,7 +421,7 @@ local function invoke(o, name, ...)
 end
 
 local function parse(src: string, chunkName: string)
-	local K, V, L = lex(src, chunkName)
+	local K, V, L, O = lex(src, chunkName)
 	local p = 1
 	local fs -- the function currently being parsed
 
@@ -476,6 +480,20 @@ local function parse(src: string, chunkName: string)
 			return '"' .. V[i] .. '"'
 		end
 		return "'" .. describe(i) .. "'"
+	end
+
+	-- Luau's error when `closing` does not close the '<' that is token
+	-- `open`: it names the opener's column when on the same line.
+	local function failMatch(closing, open)
+		if L[p] == L[open] then
+			local offset = O[open]
+			local lineStart = offset
+			while lineStart > 1 and byte(src, lineStart - 1) ~= 10 do
+				lineStart -= 1
+			end
+			failAt(L[p], format("Expected '%s' (to close '%s' at column %d), got %s", closing, K[open], offset - lineStart + 1, quoted(p)))
+		end
+		failAt(L[p], format("Expected '%s' (to close '%s' at line %d), got %s", closing, K[open], L[open], quoted(p)))
 	end
 
 	-- Native Luau refuses code nested more than 1,000 levels deep, counting
@@ -603,7 +621,7 @@ local function parse(src: string, chunkName: string)
 			f.upvalLookup[key] = index
 		end
 		if watched and watched[var] then
-			watchedRefs[#watchedRefs + 1] = var
+			watchedRefs[#watchedRefs + 1] = { var = var, upvalue = true }
 		end
 		return index, var
 	end
@@ -631,7 +649,7 @@ local function parse(src: string, chunkName: string)
 		local var = findLocal(fs, name)
 		if var then
 			if watched and watched[var] then
-				watchedRefs[#watchedRefs + 1] = var
+				watchedRefs[#watchedRefs + 1] = { var = var, upvalue = false }
 			end
 			return { k = "LocalVar", var = var }
 		end
@@ -669,12 +687,22 @@ local function parse(src: string, chunkName: string)
 		expect(">")
 	end
 
-	-- <<T, U...>> after an expression or a method name.
+	-- <<T, U...>> after an expression or a method name. Each '>' closes
+	-- one '<', the inner one first.
 	local function skipTypeInstantiation()
-		local line = L[p]
-		p += 1 -- the first '<'
-		skipTypeArgs()
-		expectClosing(">", "<", line)
+		local first, second = p, p + 1
+		p += 2
+		if K[p] ~= ">" then
+			repeat
+				parseType()
+			until not accept(",")
+		end
+		for _, open in { second, first } do
+			if K[p] ~= ">" then
+				failMatch(">", open)
+			end
+			p += 1
+		end
 	end
 
 	local function skipTableType()
@@ -743,7 +771,7 @@ local function parse(src: string, chunkName: string)
 			p += 1
 			parseType()
 		else
-			fail("type expected")
+			failAt(L[p], format("Expected type, got %s", quoted(p)))
 		end
 		while accept("?") do
 		end
@@ -866,7 +894,9 @@ local function parse(src: string, chunkName: string)
 		return { k = "Table", items = items }
 	end
 
-	local function callArgs()
+	-- The arguments of a call whose function expression starts on
+	-- `startLine` and ends on `funcEndLine`; `self` for a method call.
+	local function callArgs(startLine, funcEndLine, self)
 		local k = K[p]
 		if k == "string" then
 			local value = V[p]
@@ -876,10 +906,16 @@ local function parse(src: string, chunkName: string)
 			return { tableConstructor() }
 		end
 		local line = L[p]
-		if k == "(" and line ~= L[p - 1] then
+		if k ~= "(" then
+			-- Only after a method name: anything else starts a call.
+			if self and line ~= funcEndLine then
+				failAt(startLine, "Expected function call arguments after '('")
+			end
+			failAt(startLine, format("Expected '(', '{' or <string> when parsing function call, got %s", quoted(p)))
+		elseif line ~= funcEndLine then
 			failAt(line, "Ambiguous syntax: this looks like an argument list for a function call, but could also be a start of new statement; use ';' to separate statements")
 		end
-		expect("(")
+		p += 1
 		if accept(")") then
 			return {}
 		end
@@ -898,10 +934,11 @@ local function parse(src: string, chunkName: string)
 			expectClosing(")", "(", line)
 			return { k = "Paren", inner = inner }
 		end
-		fail("unexpected symbol")
+		failAt(L[p], format("Expected identifier when parsing expression, got %s", quoted(p)))
 	end
 
 	local function suffixedExpr()
+		local startLine = L[p]
 		local e = primaryExpr()
 		local outerDepth = depth
 		while true do
@@ -928,9 +965,9 @@ local function parse(src: string, chunkName: string)
 				if K[p] == "<" and K[p + 1] == "<" then
 					skipTypeInstantiation()
 				end
-				e = { k = "Method", obj = e, name = name, args = callArgs(), line = line }
+				e = { k = "Method", obj = e, name = name, args = callArgs(startLine, line, true), line = line }
 			elseif k == "(" or k == "string" or k == "{" then
-				e = { k = "Call", fn = e, args = callArgs(), line = line }
+				e = { k = "Call", fn = e, args = callArgs(startLine, L[p - 1], false), line = line }
 			elseif k == "<" and K[p + 1] == "<" then
 				-- Explicit type arguments, f<<number>>: a type annotation only.
 				-- The result is a single value that cannot be assigned to.
@@ -1130,10 +1167,10 @@ local function parse(src: string, chunkName: string)
 
 	-------------------------------------------------------------- statements
 
-	local function checkAssignable(e)
+	local function checkAssignable(e, line)
 		local k = e.k
 		if (k ~= "LocalVar" and k ~= "Upvalue" and k ~= "Global" and k ~= "Index") or instantiated[e] then
-			fail("syntax error")
+			failAt(line, "Assigned expression must be a variable or a field")
 		end
 	end
 
@@ -1187,6 +1224,122 @@ local function parse(src: string, chunkName: string)
 			end
 		end
 		return nil
+	end
+
+	-- Whether Luau's constant folding (at -O1, as loadstring compiles) gives
+	-- `e` a constant value: true and the value, or false. Like constTruth,
+	-- call it once the whole script has parsed. Tables never count here.
+	local constValue
+	local folding = {} -- locals being folded, so a cycle cannot recurse forever
+	constValue = function(e)
+		local k = e.k
+		if k == "Const" then
+			return true, e.value
+		elseif k == "LocalVar" or k == "Upvalue" then
+			local var = if k == "LocalVar" then e.var else upvalueVars[e]
+			if not var or var.reassigned or var.exported or folding[var] then
+				return false
+			end
+			if var.parsedInit then
+				folding[var] = true
+				local ok, value = constValue(var.parsedInit)
+				folding[var] = nil
+				return ok, value
+			end
+			return var.nilInit == true, nil
+		elseif k == "Paren" then
+			return constValue(e.inner)
+		elseif k == "Unary" then
+			local ok, v = constValue(e.operand)
+			if not ok then
+				return false
+			elseif e.op == "not" then
+				return true, not v
+			elseif e.op == "-" and type(v) == "number" then
+				return true, -v
+			elseif e.op == "#" and type(v) == "string" then
+				return true, #v
+			end
+			return false
+		elseif k == "Binary" then
+			local op = e.op
+			local lok, l = constValue(e.left)
+			if not lok then
+				return false
+			elseif op == "and" then
+				if l then
+					return constValue(e.right)
+				end
+				return true, l
+			elseif op == "or" then
+				if l then
+					return true, l
+				end
+				return constValue(e.right)
+			end
+			local rok, r = constValue(e.right)
+			if not rok then
+				return false
+			elseif op == "==" then
+				return true, l == r
+			elseif op == "~=" then
+				return true, l ~= r
+			elseif op == ".." then
+				if type(l) == "string" and type(r) == "string" and #l + #r <= 4096 then
+					return true, l .. r
+				end
+				return false
+			elseif type(l) ~= "number" or type(r) ~= "number" then
+				return false
+			elseif op == "+" then
+				return true, l + r
+			elseif op == "-" then
+				return true, l - r
+			elseif op == "*" then
+				return true, l * r
+			elseif op == "/" then
+				return true, l / r
+			elseif op == "//" then
+				return true, math.floor(l / r)
+			elseif op == "%" then
+				return true, l - math.floor(l / r) * r
+			elseif op == "^" then
+				return true, l ^ r
+			elseif op == "<" then
+				return true, l < r
+			elseif op == "<=" then
+				return true, l <= r
+			elseif op == ">" then
+				return true, l > r
+			elseif op == ">=" then
+				return true, l >= r
+			end
+			return false
+		elseif k == "IfExpr" then
+			for i, cond in e.conds do
+				local ok, v = constValue(cond)
+				if not ok then
+					return false
+				elseif v then
+					return constValue(e.values[i])
+				end
+			end
+			if e.elseValue == nil then
+				return false
+			end
+			return constValue(e.elseValue)
+		elseif k == "Interpolated" then
+			local out = e.strings[1]
+			for i, part in e.exprs do
+				local ok, v = constValue(part)
+				if not ok or type(v) ~= "string" then
+					return false
+				end
+				out ..= v .. e.strings[i + 1]
+			end
+			return true, out
+		end
+		return false
 	end
 
 	-- Whether code parsed under the guards in `list` (see guards) is compiled.
@@ -1259,9 +1412,14 @@ local function parse(src: string, chunkName: string)
 			checkConstValues(names, exprs, line)
 		end
 		local vars = newLocals(names)
+		-- Locals past the last value are nil, unless that value is a call or
+		-- `...` (which may give more values): Luau folds them as constants.
+		local last = exprs[#exprs]
+		local nilPast = not (last and (last.k == "Call" or last.k == "Vararg"))
 		for i, var in vars do
 			var.const = isConst
 			var.parsedInit = exprs[i] -- see constTruth
+			var.nilInit = exprs[i] == nil and nilPast -- see constValue
 		end
 		activate(vars) -- activated after the values, so `local x = x` works
 		return { k = "Local", vars = vars, exprs = exprs }
@@ -1626,33 +1784,35 @@ local function parse(src: string, chunkName: string)
 
 		-- Expression statement: a call, or an assignment.
 		local e = suffixedExpr()
+		if e.k == "Call" or e.k == "Method" then
+			return { k = "CallStatement", call = e } -- a call ends the statement, even before `=`
+		end
 		if K[p] == "=" or K[p] == "," then
 			checkNotConst(e, line)
+			checkAssignable(e, line)
 			local targets = { e }
 			while accept(",") do
 				local targetLine = L[p]
 				local target = suffixedExpr()
 				checkNotConst(target, targetLine)
+				checkAssignable(target, targetLine)
 				targets[#targets + 1] = target
 			end
-			expect("=")
-			local exprs = exprList()
-			for _, target in targets do
-				checkAssignable(target)
+			if K[p] ~= "=" then
+				failAt(L[p], format("Expected '=' when parsing assignment, got %s", quoted(p)))
 			end
+			p += 1
+			local exprs = exprList()
 			return { k = "Assign", targets = targets, exprs = exprs }
 		end
 		local op = COMPOUND_OPS[K[p]]
 		if op then
 			checkNotConst(e, line)
-			checkAssignable(e)
+			checkAssignable(e, line)
 			p += 1
 			return { k = "CompoundAssign", target = e, op = op, value = expr() }
 		end
-		if e.k ~= "Call" and e.k ~= "Method" then
-			fail("syntax error")
-		end
-		return { k = "CallStatement", call = e }
+		failAt(line, "Incomplete statement: expected assignment or a function call")
 	end
 
 	-- `loop`, if given, is the repeat loop whose body this is: it learns
@@ -1718,13 +1878,23 @@ local function parse(src: string, chunkName: string)
 	mainFs = main
 	local body = block()
 	if K[p] ~= "eof" then
-		fail("'<eof>' expected")
+		failAt(L[p], format("Expected <eof>, got %s", quoted(p)))
 	end
+	local foldedLocals = {} -- constant locals a continue skips, read by closures in the condition
 	for _, check in repeatChecks do
 		for _, cont in check.continues do
 			if isLive(cont.guards) then
-				for _, var in check.refs do
-					if check.declaredAt[var] > cont.index then
+				for _, ref in check.refs do
+					local var = ref.var
+					-- A closure reads a constant local's value, not the
+					-- local, so it captures only a local that is not:
+					-- the value is there even when `continue` skipped the
+					-- declaration.
+					if check.declaredAt[var] <= cont.index then
+						continue
+					elseif ref.upvalue and constValue({ k = "LocalVar", var = var }) then
+						foldedLocals[var] = true
+					else
 						error(
 							format(
 								"%s:%d: Local %s used in the repeat..until condition is undefined because continue statement on line %d jumps over it",
@@ -1738,6 +1908,14 @@ local function parse(src: string, chunkName: string)
 					end
 				end
 				break
+			end
+		end
+	end
+	if next(foldedLocals) then
+		for node, var in upvalueVars do
+			if foldedLocals[var] then
+				local _, value = constValue(node)
+				node.k, node.index, node.value = "Const", nil, value
 			end
 		end
 	end
@@ -1882,7 +2060,9 @@ local function analyze(main)
 
 	walkExpr = function(node, context)
 		local k = node.k
-		if k == "Global" then
+		if k == "Upvalue" then
+			node.upvalueVar = context.upvalueVars[node.index]
+		elseif k == "Global" then
 			if node.name == "getfenv" or node.name == "setfenv" then
 				fenvUsed = true
 			end
@@ -2014,6 +2194,109 @@ local function compileLuau(main, chunkName: string): string
 	local shareable = {} -- function node -> whether DUPCLOSURE may reuse its closures
 	local folded = {} -- expression -> { whether it is a constant, its value }
 
+	-- Constant folding, as Luau does it: a local that is never assigned
+	-- after its declaration and starts as a constant is that constant, and
+	-- arithmetic on numbers, `..` on strings, `-` and `not` on constants
+	-- are worked out here. Only operations that cannot fail are folded,
+	-- and Luau's own operators compute them, so the results are those the
+	-- script would get.
+	local function constantOf(node)
+		local known = folded[node]
+		if known ~= nil then
+			return known[1], known[2]
+		end
+		local ok, value = false, nil
+		local k = node.k
+		if k == "Const" then
+			ok, value = true, node.value
+		elseif k == "Paren" then
+			ok, value = constantOf(node.inner)
+		elseif k == "LocalVar" or k == "Upvalue" then
+			local var = if k == "LocalVar" then node.var else node.upvalueVar
+			if var and not var.written then
+				if var.initExpr and not isMultiValue(var.initExpr) then
+					folded[node] = { false } -- a local cannot start as itself; guards cycles
+					ok, value = constantOf(var.initExpr)
+				elseif var.initExpr == nil and var.nilInit then
+					ok = true -- `local a, b = 1`: b is nil
+				end
+			end
+		elseif k == "Unary" then
+			local isConstant, operandValue = constantOf(node.operand)
+			if isConstant then
+				if node.op == "not" then
+					ok, value = true, not operandValue
+				elseif node.op == "-" and type(operandValue) == "number" then
+					ok, value = true, -operandValue
+				end
+			end
+		elseif k == "Binary" then
+			local op = node.op
+			if op == ".." or ARITHMETIC_LOP[op] then
+				local leftConstant, left = constantOf(node.left)
+				if leftConstant then
+					local rightConstant, right = constantOf(node.right)
+					if rightConstant then
+						if op == ".." then
+							if type(left) == "string" and type(right) == "string" then
+								ok, value = true, left .. right
+							end
+						elseif type(left) == "number" and type(right) == "number" then
+							ok = true
+							if op == "+" then
+								value = left + right
+							elseif op == "-" then
+								value = left - right
+							elseif op == "*" then
+								value = left * right
+							elseif op == "/" then
+								value = left / right
+							elseif op == "%" then
+								value = left % right
+							elseif op == "^" then
+								value = left ^ right
+							else
+								value = left // right
+							end
+						end
+					end
+				end
+			end
+		end
+		folded[node] = { ok, value }
+		return ok, value
+	end
+
+	-- Whether `var` always holds a constant. Luau gives such a local no
+	-- register, and closures do not capture it: every use is the constant.
+	local constantVars = {} -- local -> whether it always holds a constant
+	local function isConstantVar(var)
+		local known = constantVars[var]
+		if known == nil then
+			known = (constantOf({ k = "LocalVar", var = var }))
+			constantVars[var] = known
+		end
+		return known
+	end
+
+	-- A function's upvalues without those of constant locals: old index ->
+	-- new index, and how many are left.
+	local function upvalueMap(node)
+		local map = node.upvalueMap
+		if map == nil then
+			map = {}
+			local count = 0
+			for i, var in node.upvalueVars do
+				if not isConstantVar(var) then
+					count += 1
+					map[i] = count
+				end
+			end
+			node.upvalueMap, node.upvalueCount = map, count
+		end
+		return map, node.upvalueCount
+	end
+
 	local function stringId(s)
 		local id = stringIds[s]
 		if id == nil then
@@ -2037,6 +2320,9 @@ local function compileLuau(main, chunkName: string): string
 			return false
 		end
 		for _, var in node.upvalueVars do
+			if isConstantVar(var) then
+				continue -- not captured
+			end
 			if var.written then
 				return false
 			end
@@ -2063,6 +2349,7 @@ local function compileLuau(main, chunkName: string): string
 		local active, activeCount = {}, 0
 		local loops = {}
 		local upvalueVars = node.upvalueVars
+		local upvalueIndex, upvalueCount = upvalueMap(node)
 
 		local function fail(message)
 			error(format("%s:%d: %s", chunkName, line, message), 0)
@@ -2263,12 +2550,15 @@ local function compileLuau(main, chunkName: string): string
 			else
 				emitAD("NEWCLOSURE", target, #children - 1)
 			end
+			local map = upvalueMap(fnNode)
 			for i, desc in fnNode.upvals do
-				if desc.fromParentLocal then
+				if not map[i] then
+					continue -- a constant
+				elseif desc.fromParentLocal then
 					local var = fnNode.upvalueVars[i]
 					emitABC("CAPTURE", if var.written then CAPTURE_REF else CAPTURE_VAL, varReg[var], 0)
 				else
-					emitABC("CAPTURE", CAPTURE_UPVAL, desc.index - 1, 0)
+					emitABC("CAPTURE", CAPTURE_UPVAL, upvalueIndex[desc.index] - 1, 0)
 				end
 			end
 		end
@@ -2369,74 +2659,6 @@ local function compileLuau(main, chunkName: string): string
 			end
 		end
 
-		-- Constant folding, as Luau does it: a local that is never assigned
-		-- after its declaration and starts as a constant is that constant, and
-		-- arithmetic on numbers, `..` on strings, `-` and `not` on constants
-		-- are worked out here. Only operations that cannot fail are folded,
-		-- and Luau's own operators compute them, so the results are those the
-		-- script would get.
-		local function constantOf(node)
-			local known = folded[node]
-			if known ~= nil then
-				return known[1], known[2]
-			end
-			local ok, value = false, nil
-			local k = node.k
-			if k == "Const" then
-				ok, value = true, node.value
-			elseif k == "Paren" then
-				ok, value = constantOf(node.inner)
-			elseif k == "LocalVar" then
-				local var = node.var
-				if not var.written and var.initExpr and not isMultiValue(var.initExpr) then
-					folded[node] = { false } -- a local cannot start as itself; guards cycles
-					ok, value = constantOf(var.initExpr)
-				end
-			elseif k == "Unary" then
-				local isConstant, operandValue = constantOf(node.operand)
-				if isConstant then
-					if node.op == "not" then
-						ok, value = true, not operandValue
-					elseif node.op == "-" and type(operandValue) == "number" then
-						ok, value = true, -operandValue
-					end
-				end
-			elseif k == "Binary" then
-				local op = node.op
-				if op == ".." or ARITHMETIC_LOP[op] then
-					local leftConstant, left = constantOf(node.left)
-					if leftConstant then
-						local rightConstant, right = constantOf(node.right)
-						if rightConstant then
-							if op == ".." then
-								if type(left) == "string" and type(right) == "string" then
-									ok, value = true, left .. right
-								end
-							elseif type(left) == "number" and type(right) == "number" then
-								ok = true
-								if op == "+" then
-									value = left + right
-								elseif op == "-" then
-									value = left - right
-								elseif op == "*" then
-									value = left * right
-								elseif op == "/" then
-									value = left / right
-								elseif op == "%" then
-									value = left % right
-								elseif op == "^" then
-									value = left ^ right
-								else
-									value = left // right
-								end
-							end
-						end
-					end
-				end
-			end
-			folded[node] = { ok, value }
-			return ok, value
-		end
 
 		-- For a global or a field of one, up to two levels (`print`,
 		-- `math.floor`, `a.b.c`), with no getfenv or setfenv in the script:
@@ -2480,7 +2702,7 @@ local function compileLuau(main, chunkName: string): string
 		exprTo = function(node, target)
 			local k = node.k
 			local saved = freeReg
-			if k ~= "Const" and (k == "LocalVar" or k == "Binary" or k == "Unary" or k == "Paren") then
+			if k ~= "Const" and (k == "LocalVar" or k == "Upvalue" or k == "Binary" or k == "Unary" or k == "Paren") then
 				local isConstant, value = constantOf(node)
 				if isConstant then
 					loadConstant(value, target)
@@ -2495,7 +2717,7 @@ local function compileLuau(main, chunkName: string): string
 					emitABC("MOVE", target, reg, 0)
 				end
 			elseif k == "Upvalue" then
-				emitABC("GETUPVAL", target, node.index - 1, 0)
+				emitABC("GETUPVAL", target, upvalueIndex[node.index] - 1, 0)
 			elseif k == "Global" then
 				local id, path = importOf(node)
 				if id then
@@ -2638,7 +2860,7 @@ local function compileLuau(main, chunkName: string): string
 		-- `t.x.y.z` use one register however long they are), or else a new
 		-- temporary.
 		operand = function(node, target)
-			if node.k == "LocalVar" then
+			if node.k == "LocalVar" and varReg[node.var] then
 				return varReg[node.var]
 			elseif target >= localTop then
 				exprTo(node, target)
@@ -2650,7 +2872,7 @@ local function compileLuau(main, chunkName: string): string
 		-- A register holding the value of `node`: a local's own register, or
 		-- a new temporary.
 		exprAny = function(node)
-			if node.k == "LocalVar" then
+			if node.k == "LocalVar" and varReg[node.var] then
 				return varReg[node.var]
 			end
 			local reg = allocate(1)
@@ -2715,7 +2937,7 @@ local function compileLuau(main, chunkName: string): string
 			local objReg
 			if isMethod then
 				allocate(1)
-				if node.obj.k == "LocalVar" then
+				if node.obj.k == "LocalVar" and varReg[node.obj.var] then
 					objReg = varReg[node.obj.var]
 				else
 					objReg = base + 1
@@ -2820,7 +3042,7 @@ local function compileLuau(main, chunkName: string): string
 			if k == "LocalVar" then
 				return { kind = "local", reg = varReg[target.var] }
 			elseif k == "Upvalue" then
-				return { kind = "upvalue", index = target.index - 1 }
+				return { kind = "upvalue", index = upvalueIndex[target.index] - 1 }
 			elseif k == "Global" then
 				return { kind = "global", id = stringConstant(target.name) }
 			end
@@ -2895,8 +3117,22 @@ local function compileLuau(main, chunkName: string): string
 
 		local function breakOrContinue(isBreak)
 			local loop = loops[#loops]
-			if needsClose(loop.scope) then
-				emitABC("CLOSEUPVALS", loop.scope.top, 0, 0)
+			if isBreak or not loop.continueFrom then
+				if needsClose(loop.scope) then
+					emitABC("CLOSEUPVALS", loop.scope.top, 0, 0)
+				end
+			else
+				-- In repeat..until, continue leaves open the locals declared
+				-- directly in the body before the statement holding the first
+				-- continue: the condition it jumps to may still use them.
+				loop.continued = true
+				for i = loop.continueFrom + 1, activeCount do
+					local var = active[i]
+					if var.captured and var.written then
+						emitABC("CLOSEUPVALS", varReg[var], 0, 0)
+						break
+					end
+				end
 			end
 			local at = emitAD("JUMP", 0, 0)
 			local list = if isBreak then loop.breaks else loop.continues
@@ -2908,6 +3144,16 @@ local function compileLuau(main, chunkName: string): string
 			line = node.line or line
 			if k == "Local" then
 				local vars = node.vars
+				-- Constant locals take no register and need no code: their
+				-- uses are the constants (any value past the last local
+				-- would still have to run).
+				local redundant = #node.exprs <= #vars
+				for _, var in vars do
+					redundant = redundant and isConstantVar(var) and not var.exported
+				end
+				if redundant then
+					return
+				end
 				local base = freeReg
 				if #node.exprs == 0 then
 					for i = 1, #vars do
@@ -3021,11 +3267,14 @@ local function compileLuau(main, chunkName: string): string
 			elseif k == "Repeat" then
 				local start = here()
 				local scope = openScope()
-				local loop = { scope = scope, breaks = {}, continues = {} }
+				local loop = { scope = scope, breaks = {}, continues = {}, continueFrom = scope.count }
 				loops[#loops + 1] = loop
 				for _, s in node.body do
 					statement(s)
 					freeReg = localTop
+					if not loop.continued then
+						loop.continueFrom = activeCount
+					end
 				end
 				loops[#loops] = nil
 				patchAll(loop.continues, here())
@@ -3244,7 +3493,7 @@ local function compileLuau(main, chunkName: string): string
 		protos[id + 1] = {
 			maxStack = maxStack,
 			numParams = #params,
-			numUpvalues = #node.upvals,
+			numUpvalues = upvalueCount,
 			isVararg = node.isVararg,
 			code = code,
 			lines = lines,

@@ -336,6 +336,56 @@ lune run tests/benchmark --native                      # with native code genera
 lune run tests/bytecode-benchmark                      # Luau bytecode runners only; prints a table
 ```
 
+### Against LuauCompila and Ouro
+
+[LuauCompila](https://github.com/vantoanvh/LuauCompila) and
+[Ouro](https://github.com/kohltastrophe/ouro) are ports of the Luau compiler
+with their own virtual machines. These numbers come from LuauCompila's own
+benchmark (its `Benchmarks/Run.mjs`, at commit `7bdfafc`, with Ouro at
+`2e4090d`), with Lumen added as one more engine, on official Luau 0.750. They
+are not produced by `tests/benchmark`, which runs on Lune and cannot load
+either project.
+
+Running speed: 222 workloads that every engine passes, as a slowdown against
+the stock Luau VM (geometric mean, one round, lower is better). Lumen runs the
+source; every other engine runs bytecode that Luau's own compiler made at
+`-O2`.
+
+|  | Interpreted | Native code generation | Workloads passed |
+| --- | ---: | ---: | ---: |
+| LuauCompila BakedVM | 7.54× | 7.62× | 223 / 223 |
+| **Lumen** | 8.31× | 9.72× | 223 / 223 |
+| LuauCompila VM | 8.49× | 8.96× | 223 / 223 |
+| **LumenVM** | 11.02× | 12.21× | 223 / 223 |
+| Ouro | 25.21× | 18.32× | 222 / 223 |
+
+Compile speed: nine inputs, relative to LuauCompila's compiler (geometric
+mean, three rounds, lower is better). "Identical" counts scripts whose
+bytecode equals `luau-compile`'s at `-O2`, out of the 887 it compiles.
+
+|  | Interpreted | Native code generation | Identical to `luau-compile` |
+| --- | ---: | ---: | ---: |
+| **Lumen** (own bytecode) | 0.79× | 1.25× | not Luau bytecode |
+| LuauCompila | 1.00× | 1.00× | 886 |
+| **LumenLuau** | 1.13× | 1.93× | 0 |
+| Ouro | 2.04× | 2.99× | 884 (with its flags on) |
+
+Size of the Luau source each one ships:
+
+|  | Size | Files |
+| --- | ---: | ---: |
+| **Lumen** (compiler and runtime) | 263 KB | 1 |
+| **LumenLuau** + **LumenVM** | 369 KB | 2 |
+| LuauCompila compiler + VM | 577 KB | 20 |
+| LuauCompila compiler + BakedVM | 10.6 MB | 149 |
+| Ouro | 958 KB | 41 |
+
+LuauCompila's BakedVM is the fastest of these and about forty times Lumen's
+size. Lumen runs faster than LuauCompila's plain VM when interpreted and
+slower with native code generation. LumenLuau's bytecode runs on the stock VM
+but is never byte-for-byte what `luau-compile` writes: it has no `-O2`
+inlining, register reuse or FASTCALL (see [Limits](#limits)).
+
 ## Tests
 
 The tools and tests run on [Lune](https://github.com/lune-org/lune), at the

@@ -353,11 +353,11 @@ source; every other engine runs bytecode that Luau's own compiler made at
 
 |  | Interpreted | Native code generation | Workloads passed |
 | --- | ---: | ---: | ---: |
-| LuauCompila BakedVM | 7.54× | 7.62× | 223 / 223 |
-| **Lumen** | 8.31× | 9.72× | 223 / 223 |
-| LuauCompila VM | 8.49× | 8.96× | 223 / 223 |
-| **LumenVM** | 11.02× | 12.21× | 223 / 223 |
-| Ouro | 25.21× | 18.32× | 222 / 223 |
+| LuauCompila BakedVM | 7.54× | 7.61× | 223 / 223 |
+| **Lumen** | 8.17× | 9.59× | 223 / 223 |
+| LuauCompila VM | 8.42× | 8.97× | 223 / 223 |
+| **LumenVM** | 10.98× | 12.15× | 223 / 223 |
+| Ouro | 25.08× | 18.30× | 222 / 223 |
 
 Compile speed: nine inputs, relative to LuauCompila's compiler (geometric
 mean, three rounds, lower is better). "Identical" counts scripts whose
@@ -374,7 +374,7 @@ Size of the Luau source each one ships:
 
 |  | Size | Files |
 | --- | ---: | ---: |
-| **Lumen** (compiler and runtime) | 263 KB | 1 |
+| **Lumen** (compiler and runtime) | 267 KB | 1 |
 | **LumenLuau** + **LumenVM** | 369 KB | 2 |
 | LuauCompila compiler + VM | 577 KB | 20 |
 | LuauCompila compiler + BakedVM | 10.6 MB | 149 |

@@ -18,7 +18,7 @@ For Adonis (Yueliang + FiOne), LuauVM and vLuau, see
 | Running speed, native code generation | 9.59× | 7.61× BakedVM, 8.97× VM | 18.30× |
 | Compile speed (× LuauCompila) | 0.79× own bytecode, 1.13× LumenLuau | 1.00× | 2.04× |
 | Source size | 267 KB, 1 file | 577 KB with VM, 10.6 MB with BakedVM | 958 KB |
-| Luau conformance files passed (of 36) | 31 | 26 | 30 |
+| Luau conformance files passed (of 36) | 33 | 26 | 30 |
 | Behaviour snippets identical to stock | 126 / 126 | 108 / 125 | 120 / 125 |
 | Bytecode identical to `luau-compile` | 0 / 887 (LumenLuau) | 886 / 887 | 884 / 887 |
 | Deepest recursion | ~9,994 | ~9,995 | ~19,997 |
@@ -115,7 +115,7 @@ Luau's own test runner provides), so the counts are out of those 36.
 |  | Passed, of 36 |
 |---|---:|
 | Stock Luau | 36 |
-| **Lumen** | 31 |
+| **Lumen** | 33 |
 | Ouro | 30 |
 | LuauCompila (either VM) | 26 |
 
@@ -123,11 +123,9 @@ What Lumen fails:
 
 | File | What fails |
 |---|---|
-| `calls.luau` | A tail call 10,000 levels deep. Lumen has no true tail calls and stops near 9,994. |
-| `basic.luau` | `obj:Foo()` on a userdata that defines only `__namecall`. |
-| `debug.luau` | The wording of `debug.info`'s argument errors. |
+| `calls.luau` | A tail call 10,000 levels deep. Luau has no true tail calls either, but allows about 20,000 nested calls; a Lumen call takes two of them, so it stops near 9,994. |
+| `basic.luau` | `obj:Foo()` on a userdata that defines only `__namecall`, with no `__index`. Roblox instances define both, so they are not affected. |
 | `errors.luau` | A stack overflow inside an `xpcall` error handler is reported differently. |
-| `locals.luau` | `getfenv` reached through a table (`_G.getfenv(1)`) when the environment is the host's own global table. |
 
 LuauCompila fails ten: most because its runtime errors name its own source
 lines rather than the script's (a limitation its README lists), plus one
@@ -172,7 +170,7 @@ uses none.
 - **Machine and host:** one cloud machine (Intel Xeon 2.1 GHz, 4 threads),
   official Luau 0.750.
 - **Versions:** LuauCompila at commit `7bdfafc`, Ouro at `2e4090d`, Lumen at
-  `fa0425b`.
+  `fa0425b` for speed and size, `f061692` for the conformance suite.
 - **Speed and compile numbers** come from LuauCompila's own benchmark
   (`Benchmarks/Run.mjs`), with Lumen added as one more engine. The running
   speed figures are from a single round, so differences of a few percent

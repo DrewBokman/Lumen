@@ -12,7 +12,7 @@
 
 Yes — that is what Lumen was built for. `Lumen(source, env, chunkName)` has the
 same shape as `loadstring`, returning a function or `nil, errorMessage`. It is
-about 3× faster to compile, 4–7× faster to run, passes 125/125 conformance
+about 3× faster to compile, 4–7× faster to run, passes 126/126 conformance
 tests where Adonis's loader passes 75, and understands modern Luau syntax.
 </details>
 

@@ -173,7 +173,7 @@ local fn, err = LumenLuau(bytecode, env, "MyScript")         -- or LumenLuau.loa
 loads (`luau_load`, Lune's `luau.load`). It compiles as Luau does at
 optimization level 1: the same evaluation order, line numbers, function
 names, closure sharing, constant folding and imports, so errors and
-tracebacks match. All 125 test snippets and all 259 obfuscated samples
+tracebacks match. All 126 test snippets and all 259 obfuscated samples
 behave as with Luau's own compiler. A third argument sets options:
 `LumenLuau.compile(source, "MyScript", { bytecodeVersion = 14 })` writes the
 version current Luau writes, `optimizationLevel = 0` turns off constant
@@ -405,21 +405,21 @@ lune run tests/conformance
 
 ```
 build          from      result
-LumenVM        Luau -O0  125/125 passed
-LumenVM        Luau -O1  125/125 passed
-LumenVM        Luau -O2  125/125 passed
-Native Luau    LumenLuau 125/125 passed
-LumenVM        LumenLuau 125/125 passed
-Lumen          source    125/125 passed, scripts isolated, threads freed, nesting as native
-Lumen          bytecode  125/125 passed
-LumenLite      source    125/125 passed, scripts isolated, threads freed, nesting as native
-LumenLuau      source    125/125 passed, scripts isolated, threads freed, nesting as native
-LumenLuau      bytecode  125/125 passed
+LumenVM        Luau -O0  126/126 passed
+LumenVM        Luau -O1  126/126 passed
+LumenVM        Luau -O2  126/126 passed
+Native Luau    LumenLuau 126/126 passed
+LumenVM        LumenLuau 126/126 passed
+Lumen          source    126/126 passed, scripts isolated, threads freed, nesting as native
+Lumen          bytecode  126/126 passed
+LumenLite      source    126/126 passed, scripts isolated, threads freed, nesting as native
+LumenLuau      source    126/126 passed, scripts isolated, threads freed, nesting as native
+LumenLuau      bytecode  126/126 passed
 LumenVM        bytecode  scripts isolated, threads freed
-Lumen          source    125/125 passed in a Roblox-like environment
-LumenLite      source    125/125 passed in a Roblox-like environment
-LumenLuau      source    125/125 passed in a Roblox-like environment
-LumenVM        bytecode  125/125 passed in a Roblox-like environment
+Lumen          source    126/126 passed in a Roblox-like environment
+LumenLite      source    126/126 passed in a Roblox-like environment
+LumenLuau      source    126/126 passed in a Roblox-like environment
+LumenVM        bytecode  126/126 passed in a Roblox-like environment
 ```
 
 LumenVM runs each snippet compiled by Luau at every optimization level and

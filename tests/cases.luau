@@ -175,4 +175,6 @@ lvl3() end))) return a, b, select(2, pcall(lvl2)), select(2, pcall(error, "d1"))
 	[===[local function fact(n) if n <= 1 then return 1 end return n * fact(n - 1) end local a = 1 local function f() return a end a = 2 local function g(p) local function h() return p end p = p + 1 return h() end return fact(6), f(), g(1)]===],
 	[===[local K, S, N = 10, "s", nil local t = {v = 1} local function mk(p, q) return function() t.v += K return p, q, S .. t.v, N end end local x = mk(1) local i, fs = 0, {} while i < 3 do i += 1 local k = i fs[i] = function() return k end end return x(), fs[1](), fs[3](), i]===],
 	[===[local co = coroutine.wrap(function(a) local b = coroutine.yield(function() return a end) return function() return a, b end end) local f1 = co(1) local f2 = co(2) local v = 1 do local v = 2 local function f() return v end v = f() + 1 end return f1(), f2(), (function() return v end)()]===],
+	-- a number raised with a level becomes a string, even where the level has no position
+	[===[local ok, e = pcall(function() error(42, 2) end) local ok2, e2 = pcall(error, 42) local ok3, e3 = pcall(function() error(42) end) local ok4, e4 = pcall(function() error(42, 0) end) return type(e), type(e2), type(e3), type(e4), e, e2, e4]===],
 }

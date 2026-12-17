@@ -3183,6 +3183,8 @@ local function errorStandIn(native)
 			local position = fn and positionOf(fn, source, line)
 			if position then
 				message = position .. ": " .. message
+			elseif kind == "number" then
+				message = "" .. message -- Luau joins it to an empty position, which makes it a string
 			end
 			-- The script line that raised the error, for tracebacks taken
 			-- while it unwinds.

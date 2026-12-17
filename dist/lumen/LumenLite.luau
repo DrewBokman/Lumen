@@ -5271,47 +5271,141 @@ local function newCompiler(chunkName, usesClasses)
 		-- One side is a call such as `fib(n - 1)` or `f(x)`: the operator closure
 		-- makes the call itself, so the call uses one Luau stack frame less
 		-- (deeper recursion) and one closure call less (faster).
+		local function fusable(e)
+			if e.k == "Call" then
+				return #e.args <= 3
+			end
+			return e.k == "Method" and #e.args <= 2 and not (#e.args > 0 and isMultiValue(e.args[#e.args]))
+		end
 		local callNode, callOnRight = nil, false
-		if right.k == "Call" and #right.args >= 1 and #right.args <= 2 then
+		if fusable(right) then
 			callNode, callOnRight = right, true
-		elseif left.k == "Call" and #left.args >= 1 and #left.args <= 2 then
+		elseif fusable(left) then
 			callNode = left
 		end
 		if callNode and (op == "+" or op == "-" or op == "*" or op == "/" or op == "..") then
 			local other = compileExpr(if callOnRight then left else right)
-			local fn = compileExpr(callNode.fn)
 			local args = callNode.args
-			if #args == 1 then
-				local a1 = compileMulti(args[1])
-				if callOnRight then
-					if op == "+" then return function(r) local x = other(r) local f = fn(r) CALLEE = f return x + f(a1(r)) end
-					elseif op == "-" then return function(r) local x = other(r) local f = fn(r) CALLEE = f return x - f(a1(r)) end
-					elseif op == "*" then return function(r) local x = other(r) local f = fn(r) CALLEE = f return x * f(a1(r)) end
-					elseif op == "/" then return function(r) local x = other(r) local f = fn(r) CALLEE = f return x / f(a1(r)) end
-					elseif op == ".." then return function(r) local x = other(r) local f = fn(r) CALLEE = f return x .. f(a1(r)) end
+			local n = #args
+			if callNode.k == "Call" then
+				local fn = compileExpr(callNode.fn)
+				local a1, a2, a3
+				for i, arg in args do
+					local e = if i == n then compileMulti(arg) else compileExpr(arg)
+					if i == 1 then a1 = e elseif i == 2 then a2 = e else a3 = e end
+				end
+				if n == 0 then
+					if callOnRight then
+						if op == "+" then return function(r) local x = other(r) local f = fn(r) CALLEE = f return x + f() end
+						elseif op == "-" then return function(r) local x = other(r) local f = fn(r) CALLEE = f return x - f() end
+						elseif op == "*" then return function(r) local x = other(r) local f = fn(r) CALLEE = f return x * f() end
+						elseif op == "/" then return function(r) local x = other(r) local f = fn(r) CALLEE = f return x / f() end
+						elseif op == ".." then return function(r) local x = other(r) local f = fn(r) CALLEE = f return x .. f() end
+						end
+					end
+					if op == "+" then return function(r) local f = fn(r) CALLEE = f local y = f() return y + other(r) end
+					elseif op == "-" then return function(r) local f = fn(r) CALLEE = f local y = f() return y - other(r) end
+					elseif op == "*" then return function(r) local f = fn(r) CALLEE = f local y = f() return y * other(r) end
+					elseif op == "/" then return function(r) local f = fn(r) CALLEE = f local y = f() return y / other(r) end
+					elseif op == ".." then return function(r) local f = fn(r) CALLEE = f local y = f() return y .. other(r) end
+					end
+				elseif n == 1 then
+					if callOnRight then
+						if op == "+" then return function(r) local x = other(r) local f = fn(r) CALLEE = f return x + f(a1(r)) end
+						elseif op == "-" then return function(r) local x = other(r) local f = fn(r) CALLEE = f return x - f(a1(r)) end
+						elseif op == "*" then return function(r) local x = other(r) local f = fn(r) CALLEE = f return x * f(a1(r)) end
+						elseif op == "/" then return function(r) local x = other(r) local f = fn(r) CALLEE = f return x / f(a1(r)) end
+						elseif op == ".." then return function(r) local x = other(r) local f = fn(r) CALLEE = f return x .. f(a1(r)) end
+						end
+					end
+					if op == "+" then return function(r) local f = fn(r) CALLEE = f local y = f(a1(r)) return y + other(r) end
+					elseif op == "-" then return function(r) local f = fn(r) CALLEE = f local y = f(a1(r)) return y - other(r) end
+					elseif op == "*" then return function(r) local f = fn(r) CALLEE = f local y = f(a1(r)) return y * other(r) end
+					elseif op == "/" then return function(r) local f = fn(r) CALLEE = f local y = f(a1(r)) return y / other(r) end
+					elseif op == ".." then return function(r) local f = fn(r) CALLEE = f local y = f(a1(r)) return y .. other(r) end
+					end
+				elseif n == 2 then
+					if callOnRight then
+						if op == "+" then return function(r) local x = other(r) local f = fn(r) CALLEE = f return x + f(a1(r), a2(r)) end
+						elseif op == "-" then return function(r) local x = other(r) local f = fn(r) CALLEE = f return x - f(a1(r), a2(r)) end
+						elseif op == "*" then return function(r) local x = other(r) local f = fn(r) CALLEE = f return x * f(a1(r), a2(r)) end
+						elseif op == "/" then return function(r) local x = other(r) local f = fn(r) CALLEE = f return x / f(a1(r), a2(r)) end
+						elseif op == ".." then return function(r) local x = other(r) local f = fn(r) CALLEE = f return x .. f(a1(r), a2(r)) end
+						end
+					end
+					if op == "+" then return function(r) local f = fn(r) CALLEE = f local y = f(a1(r), a2(r)) return y + other(r) end
+					elseif op == "-" then return function(r) local f = fn(r) CALLEE = f local y = f(a1(r), a2(r)) return y - other(r) end
+					elseif op == "*" then return function(r) local f = fn(r) CALLEE = f local y = f(a1(r), a2(r)) return y * other(r) end
+					elseif op == "/" then return function(r) local f = fn(r) CALLEE = f local y = f(a1(r), a2(r)) return y / other(r) end
+					elseif op == ".." then return function(r) local f = fn(r) CALLEE = f local y = f(a1(r), a2(r)) return y .. other(r) end
+					end
+				elseif n == 3 then
+					if callOnRight then
+						if op == "+" then return function(r) local x = other(r) local f = fn(r) CALLEE = f return x + f(a1(r), a2(r), a3(r)) end
+						elseif op == "-" then return function(r) local x = other(r) local f = fn(r) CALLEE = f return x - f(a1(r), a2(r), a3(r)) end
+						elseif op == "*" then return function(r) local x = other(r) local f = fn(r) CALLEE = f return x * f(a1(r), a2(r), a3(r)) end
+						elseif op == "/" then return function(r) local x = other(r) local f = fn(r) CALLEE = f return x / f(a1(r), a2(r), a3(r)) end
+						elseif op == ".." then return function(r) local x = other(r) local f = fn(r) CALLEE = f return x .. f(a1(r), a2(r), a3(r)) end
+						end
+					end
+					if op == "+" then return function(r) local f = fn(r) CALLEE = f local y = f(a1(r), a2(r), a3(r)) return y + other(r) end
+					elseif op == "-" then return function(r) local f = fn(r) CALLEE = f local y = f(a1(r), a2(r), a3(r)) return y - other(r) end
+					elseif op == "*" then return function(r) local f = fn(r) CALLEE = f local y = f(a1(r), a2(r), a3(r)) return y * other(r) end
+					elseif op == "/" then return function(r) local f = fn(r) CALLEE = f local y = f(a1(r), a2(r), a3(r)) return y / other(r) end
+					elseif op == ".." then return function(r) local f = fn(r) CALLEE = f local y = f(a1(r), a2(r), a3(r)) return y .. other(r) end
 					end
 				end
-				if op == "+" then return function(r) local f = fn(r) CALLEE = f local y = f(a1(r)) return y + other(r) end
-				elseif op == "-" then return function(r) local f = fn(r) CALLEE = f local y = f(a1(r)) return y - other(r) end
-				elseif op == "*" then return function(r) local f = fn(r) CALLEE = f local y = f(a1(r)) return y * other(r) end
-				elseif op == "/" then return function(r) local f = fn(r) CALLEE = f local y = f(a1(r)) return y / other(r) end
-				elseif op == ".." then return function(r) local f = fn(r) CALLEE = f local y = f(a1(r)) return y .. other(r) end
+			else
+				-- A method call: the arguments are worked out before the
+				-- method is looked up, as Luau does.
+				local name, obj = callNode.name, compileExpr(callNode.obj)
+				local a1, a2 = args[1] and compileExpr(args[1]), args[2] and compileExpr(args[2])
+				if n == 0 then
+					if callOnRight then
+						if op == "+" then return function(r) local x = other(r) local o = obj(r) local f = o[name] if f == nil then missingMethod(o, name) end CALLEE = f return x + f(o) end
+						elseif op == "-" then return function(r) local x = other(r) local o = obj(r) local f = o[name] if f == nil then missingMethod(o, name) end CALLEE = f return x - f(o) end
+						elseif op == "*" then return function(r) local x = other(r) local o = obj(r) local f = o[name] if f == nil then missingMethod(o, name) end CALLEE = f return x * f(o) end
+						elseif op == "/" then return function(r) local x = other(r) local o = obj(r) local f = o[name] if f == nil then missingMethod(o, name) end CALLEE = f return x / f(o) end
+						elseif op == ".." then return function(r) local x = other(r) local o = obj(r) local f = o[name] if f == nil then missingMethod(o, name) end CALLEE = f return x .. f(o) end
+						end
+					end
+					if op == "+" then return function(r) local o = obj(r) local f = o[name] if f == nil then missingMethod(o, name) end CALLEE = f local y = f(o) return y + other(r) end
+					elseif op == "-" then return function(r) local o = obj(r) local f = o[name] if f == nil then missingMethod(o, name) end CALLEE = f local y = f(o) return y - other(r) end
+					elseif op == "*" then return function(r) local o = obj(r) local f = o[name] if f == nil then missingMethod(o, name) end CALLEE = f local y = f(o) return y * other(r) end
+					elseif op == "/" then return function(r) local o = obj(r) local f = o[name] if f == nil then missingMethod(o, name) end CALLEE = f local y = f(o) return y / other(r) end
+					elseif op == ".." then return function(r) local o = obj(r) local f = o[name] if f == nil then missingMethod(o, name) end CALLEE = f local y = f(o) return y .. other(r) end
+					end
+				elseif n == 1 then
+					if callOnRight then
+						if op == "+" then return function(r) local x = other(r) local o = obj(r) local v1 = a1(r) local f = o[name] if f == nil then missingMethod(o, name) end CALLEE = f return x + f(o, v1) end
+						elseif op == "-" then return function(r) local x = other(r) local o = obj(r) local v1 = a1(r) local f = o[name] if f == nil then missingMethod(o, name) end CALLEE = f return x - f(o, v1) end
+						elseif op == "*" then return function(r) local x = other(r) local o = obj(r) local v1 = a1(r) local f = o[name] if f == nil then missingMethod(o, name) end CALLEE = f return x * f(o, v1) end
+						elseif op == "/" then return function(r) local x = other(r) local o = obj(r) local v1 = a1(r) local f = o[name] if f == nil then missingMethod(o, name) end CALLEE = f return x / f(o, v1) end
+						elseif op == ".." then return function(r) local x = other(r) local o = obj(r) local v1 = a1(r) local f = o[name] if f == nil then missingMethod(o, name) end CALLEE = f return x .. f(o, v1) end
+						end
+					end
+					if op == "+" then return function(r) local o = obj(r) local v1 = a1(r) local f = o[name] if f == nil then missingMethod(o, name) end CALLEE = f local y = f(o, v1) return y + other(r) end
+					elseif op == "-" then return function(r) local o = obj(r) local v1 = a1(r) local f = o[name] if f == nil then missingMethod(o, name) end CALLEE = f local y = f(o, v1) return y - other(r) end
+					elseif op == "*" then return function(r) local o = obj(r) local v1 = a1(r) local f = o[name] if f == nil then missingMethod(o, name) end CALLEE = f local y = f(o, v1) return y * other(r) end
+					elseif op == "/" then return function(r) local o = obj(r) local v1 = a1(r) local f = o[name] if f == nil then missingMethod(o, name) end CALLEE = f local y = f(o, v1) return y / other(r) end
+					elseif op == ".." then return function(r) local o = obj(r) local v1 = a1(r) local f = o[name] if f == nil then missingMethod(o, name) end CALLEE = f local y = f(o, v1) return y .. other(r) end
+					end
+				elseif n == 2 then
+					if callOnRight then
+						if op == "+" then return function(r) local x = other(r) local o = obj(r) local v1 = a1(r) local v2 = a2(r) local f = o[name] if f == nil then missingMethod(o, name) end CALLEE = f return x + f(o, v1, v2) end
+						elseif op == "-" then return function(r) local x = other(r) local o = obj(r) local v1 = a1(r) local v2 = a2(r) local f = o[name] if f == nil then missingMethod(o, name) end CALLEE = f return x - f(o, v1, v2) end
+						elseif op == "*" then return function(r) local x = other(r) local o = obj(r) local v1 = a1(r) local v2 = a2(r) local f = o[name] if f == nil then missingMethod(o, name) end CALLEE = f return x * f(o, v1, v2) end
+						elseif op == "/" then return function(r) local x = other(r) local o = obj(r) local v1 = a1(r) local v2 = a2(r) local f = o[name] if f == nil then missingMethod(o, name) end CALLEE = f return x / f(o, v1, v2) end
+						elseif op == ".." then return function(r) local x = other(r) local o = obj(r) local v1 = a1(r) local v2 = a2(r) local f = o[name] if f == nil then missingMethod(o, name) end CALLEE = f return x .. f(o, v1, v2) end
+						end
+					end
+					if op == "+" then return function(r) local o = obj(r) local v1 = a1(r) local v2 = a2(r) local f = o[name] if f == nil then missingMethod(o, name) end CALLEE = f local y = f(o, v1, v2) return y + other(r) end
+					elseif op == "-" then return function(r) local o = obj(r) local v1 = a1(r) local v2 = a2(r) local f = o[name] if f == nil then missingMethod(o, name) end CALLEE = f local y = f(o, v1, v2) return y - other(r) end
+					elseif op == "*" then return function(r) local o = obj(r) local v1 = a1(r) local v2 = a2(r) local f = o[name] if f == nil then missingMethod(o, name) end CALLEE = f local y = f(o, v1, v2) return y * other(r) end
+					elseif op == "/" then return function(r) local o = obj(r) local v1 = a1(r) local v2 = a2(r) local f = o[name] if f == nil then missingMethod(o, name) end CALLEE = f local y = f(o, v1, v2) return y / other(r) end
+					elseif op == ".." then return function(r) local o = obj(r) local v1 = a1(r) local v2 = a2(r) local f = o[name] if f == nil then missingMethod(o, name) end CALLEE = f local y = f(o, v1, v2) return y .. other(r) end
+					end
 				end
-			end
-			local a1, a2 = compileExpr(args[1]), compileMulti(args[2])
-			if callOnRight then
-				if op == "+" then return function(r) local x = other(r) local f = fn(r) CALLEE = f return x + f(a1(r), a2(r)) end
-				elseif op == "-" then return function(r) local x = other(r) local f = fn(r) CALLEE = f return x - f(a1(r), a2(r)) end
-				elseif op == "*" then return function(r) local x = other(r) local f = fn(r) CALLEE = f return x * f(a1(r), a2(r)) end
-				elseif op == "/" then return function(r) local x = other(r) local f = fn(r) CALLEE = f return x / f(a1(r), a2(r)) end
-				elseif op == ".." then return function(r) local x = other(r) local f = fn(r) CALLEE = f return x .. f(a1(r), a2(r)) end
-				end
-			end
-			if op == "+" then return function(r) local f = fn(r) CALLEE = f local y = f(a1(r), a2(r)) return y + other(r) end
-			elseif op == "-" then return function(r) local f = fn(r) CALLEE = f local y = f(a1(r), a2(r)) return y - other(r) end
-			elseif op == "*" then return function(r) local f = fn(r) CALLEE = f local y = f(a1(r), a2(r)) return y * other(r) end
-			elseif op == "/" then return function(r) local f = fn(r) CALLEE = f local y = f(a1(r), a2(r)) return y / other(r) end
-			elseif op == ".." then return function(r) local f = fn(r) CALLEE = f local y = f(a1(r), a2(r)) return y .. other(r) end
 			end
 		end
 

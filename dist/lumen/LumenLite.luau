@@ -4028,6 +4028,15 @@ local ARITHMETIC = {
 	[".."] = function(a, b) return a .. b end,
 }
 
+-- What __iter gave: Luau calls it, so nil is not something to iterate over
+-- but something that cannot be called.
+local function checkIterator(f, ...)
+	if f == nil then
+		error("attempt to call a nil value")
+	end
+	return f, ...
+end
+
 -- Luau iterates a table directly (`for k, v in t do`). Resolve that here
 -- so the loops below always get a normal iterator function.
 local function getIterator(f, s, c)
@@ -4035,7 +4044,7 @@ local function getIterator(f, s, c)
 		local mt = getmetatable(f)
 		if type(mt) == "table" then
 			if mt.__iter then
-				return mt.__iter(f)
+				return checkIterator(mt.__iter(f))
 			elseif mt.__call then
 				return f, s, c
 			end

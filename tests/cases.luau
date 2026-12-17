@@ -169,4 +169,6 @@ lvl3() end))) return a, b, select(2, pcall(lvl2)), select(2, pcall(error, "d1"))
 	[===[local n = 0 if 1 == 2 then n += 1 end if "a" < "b" then n += 10 end if 0 / 0 == 0 / 0 then n += 100 end if #"ab" == 2 then n += 1000 end if nil == false then n += 10000 end return n]===],
 	-- a global the script assigns is read each time, not once when the script loads
 	[===[local keep = rawlen local r = rawlen({1}) rawlen = function() return "X" end local x = rawlen({1}) rawlen = keep return r, x]===],
+	-- __iter that gives nil
+	[===[local t = setmetatable({}, {__iter = function() return nil end}) local ok, e = pcall(function() for x in t do end end) return ok, (string.gsub(tostring(e), "^.-:%d+: ", ""))]===],
 }

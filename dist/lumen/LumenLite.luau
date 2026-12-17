@@ -5229,13 +5229,38 @@ local function newCompiler(chunkName, usesClasses)
 			end
 		end
 
-		if op == "and" then
-			local a, b = compileExpr(left), compileExpr(right)
-			return function(r)
-				return a(r) and b(r)
+		if op == "and" or op == "or" then
+			-- x or 0, x and y, x and f(): a plain local or a constant is read
+			-- here instead of through a closure of its own.
+			local s, isAnd = localSlot(left), op == "and"
+			local t = localSlot(right)
+			if right.k == "Const" then
+				local c = right.value
+				if s then
+					if isAnd then return function(r) return r[s] and c end end
+					return function(r) return r[s] or c end
+				end
+				local a = compileExpr(left)
+				if isAnd then return function(r) return a(r) and c end end
+				return function(r) return a(r) or c end
+			elseif s and t then
+				if isAnd then return function(r) return r[s] and r[t] end end
+				return function(r) return r[s] or r[t] end
+			elseif s then
+				local b = compileExpr(right)
+				if isAnd then return function(r) return r[s] and b(r) end end
+				return function(r) return r[s] or b(r) end
+			elseif t then
+				local a = compileExpr(left)
+				if isAnd then return function(r) return a(r) and r[t] end end
+				return function(r) return a(r) or r[t] end
 			end
-		elseif op == "or" then
 			local a, b = compileExpr(left), compileExpr(right)
+			if isAnd then
+				return function(r)
+					return a(r) and b(r)
+				end
+			end
 			return function(r)
 				return a(r) or b(r)
 			end
@@ -5649,6 +5674,28 @@ local function newCompiler(chunkName, usesClasses)
 				local before, e, after = strings[1], exprs[1], strings[2]
 				return function(r)
 					return before .. tostring((e(r))) .. after
+				end
+			end
+			-- Up to four values: one string.format call, as Luau's own
+			-- compiler does ("%*" formats a value as tostring would).
+			if n <= 4 then
+				local pieces = {}
+				for i, text in strings do
+					pieces[i] = gsub(text, "%%", "%%%%")
+				end
+				local fmt = concat(pieces, "%*")
+				local e1, e2, e3, e4 = exprs[1], exprs[2], exprs[3], exprs[4]
+				if n == 2 then
+					return function(r)
+						return format(fmt, (e1(r)), (e2(r)))
+					end
+				elseif n == 3 then
+					return function(r)
+						return format(fmt, (e1(r)), (e2(r)), (e3(r)))
+					end
+				end
+				return function(r)
+					return format(fmt, (e1(r)), (e2(r)), (e3(r)), (e4(r)))
 				end
 			end
 			return function(r)

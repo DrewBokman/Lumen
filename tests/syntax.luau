@@ -188,9 +188,17 @@ local builds = {
 		end
 		return luau.load(bytecode, { debugName = "t", environment = env() })
 	end },
+	{ "Native Luau", "LumenLuau14", function(src)
+		local bytecode, err = LumenLuau.compile(src, "=t", { bytecodeVersion = 14 })
+		if not bytecode then
+			return nil, err
+		end
+		return luau.load(bytecode, { debugName = "t", environment = env() })
+	end },
 }
 if classes then
 	-- Native Luau cannot run what LumenLuau compiles classes to.
+	builds[7] = nil
 	builds[6] = nil
 end
 

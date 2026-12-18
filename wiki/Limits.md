@@ -50,27 +50,47 @@ of calls `()()...`. Building it runs out of Luau stack, and Lumen returns
 
 ## Register limit (LumenLuau only)
 
-A function in Luau bytecode has at most 255 registers. Native Luau refuses a
-function that needs more, which very deeply nested calls or tables reach
-(about 126 levels of `f(1, f(1, ...))`). LumenLuau compiles to Luau
-bytecode, so the limit applies to it, and it allocates registers almost, but
-not exactly, as Luau does: a few shapes need more registers in LumenLuau,
-so **LumenLuau refuses some scripts that native Luau compiles**.
+A function in Luau bytecode has at most 255 registers, and native Luau
+refuses a function that needs more: very deeply nested calls, tables,
+comparisons or operators reach it (about 126 levels of `f(1, f(1, ...))`).
+LumenLuau compiles to Luau bytecode, so the limit applies to it too, and it
+allocates registers for expressions as Luau does. It folds the same
+constants (comparisons, `and`/`or`, if-expressions and interpolated strings
+of constant strings included), so nested expressions are accepted to exactly
+the depth native Luau accepts and refused one level deeper, with Luau's
+message (`Out of registers when trying to allocate ...`).
 
 | Script | Native Luau | Lumen / LumenLite | LumenLuau |
 |---|---|---|---|
-| Calls or tables nested about 126 deep (`f(1, f(1, ...))`) | ❌ refused | ✅ accepted (no registers) | ❌ refused, as native |
-| Comparisons nested more than 127 deep (`(x == (x == ...))`) | ✅ compiled | ✅ accepted | ❌ **refused** |
-| An interpolated string with more than 253 `{}` parts | ✅ compiled | ✅ accepted | ❌ **refused** |
-| Keyed tables nested exactly 255 deep (`{x = {x = ...}}`) | ✅ compiled | ✅ accepted | ❌ **refused** (254 is fine) |
-| Ordinary code, including functions with 250 locals or 1,000 `do local x end` blocks | ✅ | ✅ | ✅ |
+| Calls nested 126 deep (`f(1, f(1, ...))`) | ✅ | ✅ | ✅ |
+| Calls nested 127 deep | ❌ refused | ✅ accepted (no registers) | ❌ refused, as native |
+| Comparisons nested 128 deep (`local x = 1 return (x < (x < ...))`) | ✅ | ✅ | ✅ |
+| An interpolated string with 400 parts of a constant string (`` `{a}{a}...` `` with `local a = "x"`) | ✅ | ✅ | ✅ |
+| Keyed tables nested 255 deep (`{x = {x = ... 1}}`) | ✅ | ✅ | ✅ with `bytecodeVersion = 14`; ❌ refused with version 6 (254 is fine) |
+| Locals never read again, 300 in one function | ✅ | ✅ | ❌ **refused** (about 250 is the most) |
+
+Two differences remain:
+
+- **Keyed tables with version 6.** For a table of up to 32 `name = value`
+  items, Luau puts the constant values in the table's template, so they need
+  no register. Templates with values came in bytecode version 7, so
+  LumenLuau uses them only for `bytecodeVersion = 14`; in version 6 bytecode
+  each such value takes a register, and a table nested exactly 255 deep is
+  refused.
+- **Locals that are no longer read.** Luau reuses the register of a local
+  that nothing reads again; LumenLuau keeps a local's register until the end
+  of its block. So a function that declares more than about 250 locals in one
+  block can be refused by LumenLuau even if most are never read again (native
+  Luau also refuses it if they are all read at the end). Locals in blocks that
+  end (`do local x end`, loop bodies) give their registers back, so 1,000
+  such blocks compile.
 
 The thresholds were found by compiling generated scripts of growing size
-with both compilers (Luau's, as shipped in Lune 0.11.2, at `optimizationLevel` 1 and
-2). Ordinary scripts are far from them, but generated or obfuscated code can
-reach them. When LumenLuau refuses a script, it returns `nil` and Luau's
-message (`Out of registers when trying to allocate ...`); Lumen and
-LumenLite still load it.
+with both compilers (Luau's, as shipped in Lune 0.11.2, at
+`optimizationLevel` 1 and 2), and `tests/conformance.luau` checks them for
+two dozen shapes. Ordinary scripts are far from them, but generated or
+obfuscated code can reach them. When LumenLuau refuses a script, it returns
+`nil` and Luau's message; Lumen and LumenLite still load it.
 
 This applies to **LumenLuau and the bytecode it makes** only. Lumen and
 LumenLite compile to closures and have no registers. LumenVM has no compiler:
@@ -81,13 +101,13 @@ is not affected.
 
 LumenLuau's bytecode runs the same as `luau-compile`'s, but it is not the same
 bytes. It has no fast calls to built-ins (`FASTCALL`), no inlining or loop
-unrolling, and its register allocation differs from Luau's in places (see
-[Register limit](#register-limit-lumenluau-only)). So:
+unrolling, and it keeps each local's register until the end of its block,
+where Luau reuses the register of a local nothing reads again. So:
 
 - `optimizationLevel = 2` compiles as level 1, and `debugLevel = 2` as level 1
   (no local or upvalue names).
-- A few deeply nested or very long expressions can run out of registers in
-  LumenLuau where native Luau compiles them (see
+- A function with more than about 250 locals in one block can run out of
+  registers in LumenLuau where native Luau compiles it (see
   [Register limit](#register-limit-lumenluau-only)).
 - `pairs` over a table that starts empty and is filled by assignments can go
   in a different order than natively, because Luau sizes such a table from

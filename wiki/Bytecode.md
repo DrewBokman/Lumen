@@ -516,7 +516,10 @@ Lumen bytecode is checked as it is decoded (see
 - Lumen bytecode is read only by Lumen, not LumenLite, LumenLuau or native
   Luau.
 - LumenLuau's bytecode is limited to 255 registers per function, as native
-  Luau is.
+  Luau is (see [Limits](Limits#register-limit-lumenluau-only)). With
+  `bytecodeVersion = 14`, tables of up to 32 `name = value` items keep their
+  constant values in the table's template (`DUPTABLE`), as Luau's compiler
+  does from version 7 on.
 - LumenVM refuses `NATIVECALL` and the experimental class instructions, which
   Luau's compiler only emits with native code generation or experimental
   flags on.

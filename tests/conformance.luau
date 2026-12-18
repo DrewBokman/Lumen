@@ -94,12 +94,17 @@ local vmBuilds = {}
 for level = 0, 2 do
 	table.insert(vmBuilds, { name = "LumenVM", mode = "Luau -O" .. level, level = level, passed = 0, failed = {} })
 end
--- LumenLuau.compile's output, run by native Luau and by LumenVM.
-table.insert(vmBuilds, { name = "Native Luau", mode = "LumenLuau", lumen = true, passed = 0, failed = {} })
-table.insert(vmBuilds, { name = "LumenVM", mode = "LumenLuau", lumen = true, vm = true, passed = 0, failed = {} })
+-- LumenLuau.compile's output, versions 6 and 14, run by native Luau and by LumenVM.
+for _, version in { 6, 14 } do
+	local mode = if version == 6 then "LumenLuau" else "LumenLuau14"
+	table.insert(vmBuilds, { name = "Native Luau", mode = mode, lumen = true, version = version, passed = 0, failed = {} })
+	table.insert(vmBuilds, { name = "LumenVM", mode = mode, lumen = true, version = version, vm = true, passed = 0, failed = {} })
+end
 for index, src in CASES do
 	for _, build in vmBuilds do
-		local bytecode = if build.lumen then assert(LumenLuau.compile(src, "Case")) else luau.compile(src, { optimizationLevel = build.level })
+		local bytecode = if build.lumen
+			then assert(LumenLuau.compile(src, "Case", { bytecodeVersion = build.version }))
+			else luau.compile(src, { optimizationLevel = build.level })
 		local fn, err
 		if build.lumen and not build.vm then
 			fn = luau.load(bytecode, { debugName = "Case", environment = env() })
@@ -301,6 +306,69 @@ for _, build in builds do
 	end
 end
 
+-- A function has at most 255 registers. LumenLuau must accept exactly the
+-- code native Luau accepts at each register-hungry shape, and refuse the
+-- code one level deeper with native's message. Version 6 has no table
+-- templates with values (they came in version 7), so there a keyed table
+-- with a constant value takes one register more than natively.
+local REGISTERS = {
+	-- { prefix, repeated, middle, repeated closing (once: not repeated) }
+	{ "local x = 1 return ", "(x == ", "x", ")" }, -- folded
+	{ "local x = 1 return ", "(x < ", "x", ")" },
+	{ "local x = ... return ", "(x == ", "x", ")" },
+	{ "local x = ... return ", "(", "x", " == 1)" },
+	{ "local x = ... return ", "(1 == ", "x", ")" },
+	{ "local x = ... return ", "(", "x", " < x)" },
+	{ "local x = ... return ", "not (x == ", "x", ")" },
+	{ "local x = ... return ", "-(", "x", " + x)" },
+	{ "local x = ... return ", "(", "x", " + x)" },
+	{ "local x = ... return ", "(", "x", " - 1)" },
+	{ "local x = ... return ", "(1 - ", "x", ")" },
+	{ "local x = ... return ", "(x .. ", "x", ")" },
+	{ "local x = ... return ", "(", "x", " .. x)" },
+	{ "local x = ... return x", " .. x", "", "" },
+	{ "local x = ... return x", "[1]", "", "" },
+	{ "local x = ... return x", "['a']", "", "" },
+	{ "local x = ... return x", ":m()", "", "" },
+	{ "local f = ... return ", "f(1, ", "1", ")" },
+	{ "local a = ... return `", "{a}", "", "`", once = true },
+	{ "local a = 'x' return `", "{a}", "", "`", once = true }, -- folded
+	{ "return ", "{", "1", "}" },
+	{ "return ", "{x = ", "1", "}", templates = true },
+	{ "local f = ... return ", "{y = 1, z = f, x = ", "1", "}", templates = true },
+	{ "local v = ... return ", "{x = ", "v", "}" },
+}
+local registersAsNative = true
+for i, shape in REGISTERS do
+	local function make(n)
+		return shape[1] .. string.rep(shape[2], n) .. shape[3] .. string.rep(shape[4], if shape.once then 1 else n)
+	end
+	local lo, hi = 1, 1000 -- the most native Luau accepts, at -O1 and -O2
+	while lo < hi do
+		local mid = (lo + hi + 1) // 2
+		if pcall(luau.compile, make(mid), { optimizationLevel = 1 }) and pcall(luau.compile, make(mid), { optimizationLevel = 2 }) then
+			lo = mid
+		else
+			hi = mid - 1
+		end
+	end
+	for _, version in { 6, 14 } do
+		local limit = if version == 6 and shape.templates then lo - 1 else lo
+		local okAt = LumenLuau.compile(make(limit), "Deep", { bytecodeVersion = version }) ~= nil
+		local refused, err = LumenLuau.compile(make(limit + 1), "Deep", { bytecodeVersion = version })
+		-- past the limit: refused as natively (or, with no limit up to 1000, accepted)
+		local acceptedPast = limit == lo and lo == 1000
+		local asNative = if acceptedPast
+			then refused ~= nil
+			else refused == nil and (string.find(tostring(err), "Out of registers", 1, true) or string.find(tostring(err), "recursion depth", 1, true)) ~= nil
+		if not okAt or not asNative then
+			registersAsNative = false
+			anyFailed = true
+			print(("FAIL registers (LumenLuau v%d): shape %d, native limit %d, accepted at %d %s, error past it: %s"):format(version, i, lo, limit, tostring(okAt), tostring(err)))
+		end
+	end
+end
+
 -- Lumen.load and Lumen() return nil and a message for bytecode or protos
 -- the compiler cannot use, instead of raising an error.
 for _, build in builds do
@@ -361,6 +429,9 @@ for _, build in builds do
 	local isolation = if build.module == nil then "" elseif build.isolated then ", scripts isolated" else ", NOT isolated"
 	local threads = if build.module == nil then "" elseif build.freed then ", threads freed" else ", threads NOT freed"
 	local nesting = if build.module == nil or not build.module.compile then "" elseif build.nesting then ", nesting as native" else ", nesting DIFFERS"
+	if build.module == LumenLuau and build.mode == "source" then
+		nesting ..= if registersAsNative then ", registers as native" else ", registers DIFFER"
+	end
 	if build.vm then -- its cases are listed above
 		print(("%-14s %-9s %s"):format(build.name, build.mode, string.sub(isolation .. threads, 3)))
 		continue

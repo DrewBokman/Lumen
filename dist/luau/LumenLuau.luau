@@ -1125,7 +1125,7 @@ local function parse(src: string, chunkName: string, forClosures: boolean?)
 				if value.k == "Function" and value.name == nil then
 					value.name = key.value -- { update = function() end } is named "update"
 				end
-				local item = { key = key, value = value }
+				local item = { key = key, value = value, record = true }
 				recordItems[item] = true
 				items[#items + 1] = item
 			else
@@ -1230,7 +1230,7 @@ local function parse(src: string, chunkName: string, forClosures: boolean?)
 				if key.k == "Call" or key.k == "Method" then
 					keyLine = key.line
 				end
-				e = { k = "Index", obj = e, key = key, line = keyLine }
+				e = { k = "Index", obj = e, key = key, line = keyLine, bracket = true }
 			elseif k == ":" then
 				p += 1
 				line = L[p] -- the method name's line
@@ -2736,13 +2736,17 @@ local LOP_HAS_AUX = {}
 for _, name in {
 	"GETGLOBAL", "SETGLOBAL", "GETIMPORT", "GETTABLEKS", "SETTABLEKS", "NAMECALL", "JUMPIFEQ", "JUMPIFLE", "JUMPIFLT",
 	"JUMPIFNOTEQ", "JUMPIFNOTLE", "JUMPIFNOTLT", "NEWTABLE", "SETLIST", "FORGLOOP", "LOADKX",
+	"JUMPXEQKNIL", "JUMPXEQKB", "JUMPXEQKN", "JUMPXEQKS",
 } do
 	LOP_HAS_AUX[LOP[name]] = true
 end
 local CAPTURE_VAL, CAPTURE_REF, CAPTURE_UPVAL = 0, 1, 2
 local MAX_REGISTERS = 255
+local CONSTANT_STRING_LIMIT = 4096 -- the longest string Luau's constant folding makes
 local ARITHMETIC_LOP = { ["+"] = "ADD", ["-"] = "SUB", ["*"] = "MUL", ["/"] = "DIV", ["%"] = "MOD", ["^"] = "POW", ["//"] = "IDIV" }
 local COMPARISON = { ["=="] = true, ["~="] = true, ["<"] = true, ["<="] = true, [">"] = true, [">="] = true }
+-- Kinds of expression whose value constant folding can work out.
+local FOLDABLE = { LocalVar = true, Upvalue = true, Binary = true, Unary = true, Paren = true, IfExpr = true, Interpolated = true }
 
 local function isMultiValue(node)
 	local k = node.k
@@ -3123,6 +3127,45 @@ local function compileLuau(main, chunkName: string, options: { [string]: any }?)
 					ok = true -- `local a, b = 1`: b is nil
 				end
 			end
+		elseif k == "IfExpr" then
+			-- Known when the conditions up to the one that holds are known.
+			ok = nil
+			for i, cond in node.conds do
+				local condConstant, condValue = constantOf(cond)
+				if not condConstant then
+					ok = false
+					break
+				elseif condValue ~= nil and condValue ~= false then
+					ok, value = constantOf(node.values[i])
+					break
+				end
+			end
+			if ok == nil then
+				ok, value = constantOf(node.elseValue)
+			end
+		elseif k == "Interpolated" then
+			-- Known when every part is a known string (Luau folds no other
+			-- kind), up to Luau's limit on the length of a folded string.
+			local parts = {}
+			ok = true
+			for i, s in node.strings do
+				parts[#parts + 1] = s
+				local e = node.exprs[i]
+				if e then
+					local partConstant, part = constantOf(e)
+					if not partConstant or type(part) ~= "string" then
+						ok = false
+						break
+					end
+					parts[#parts + 1] = part
+				end
+			end
+			if ok then
+				value = table.concat(parts)
+				if #value > CONSTANT_STRING_LIMIT then
+					ok, value = false, nil
+				end
+			end
 		elseif k == "Unary" then
 			local isConstant, operandValue = constantOf(node.operand)
 			if isConstant then
@@ -3130,17 +3173,52 @@ local function compileLuau(main, chunkName: string, options: { [string]: any }?)
 					ok, value = true, not operandValue
 				elseif node.op == "-" and type(operandValue) == "number" then
 					ok, value = true, -operandValue
+				elseif node.op == "#" and type(operandValue) == "string" then
+					ok, value = true, #operandValue
 				end
 			end
 		elseif k == "Binary" then
 			local op = node.op
-			if op == ".." or ARITHMETIC_LOP[op] then
+			if op == "and" or op == "or" then
+				-- The side that decides, when the left one is known.
+				local leftConstant, left = constantOf(node.left)
+				if leftConstant then
+					if (op == "and") == (left ~= nil and left ~= false) then
+						ok, value = constantOf(node.right)
+					else
+						ok, value = true, left
+					end
+				end
+			elseif COMPARISON[op] then
+				local leftConstant, left = constantOf(node.left)
+				if leftConstant then
+					local rightConstant, right = constantOf(node.right)
+					if rightConstant then
+						if op == "==" or op == "~=" then
+							-- nil, booleans, numbers and strings: equal when
+							-- of one type and equal (NaN never is)
+							ok, value = true, (left == right) == (op == "==")
+						elseif type(left) == "number" and type(right) == "number" then
+							ok = true
+							if op == "<" then
+								value = left < right
+							elseif op == "<=" then
+								value = left <= right
+							elseif op == ">" then
+								value = left > right
+							else
+								value = left >= right
+							end
+						end
+					end
+				end
+			elseif op == ".." or ARITHMETIC_LOP[op] then
 				local leftConstant, left = constantOf(node.left)
 				if leftConstant then
 					local rightConstant, right = constantOf(node.right)
 					if rightConstant then
 						if op == ".." then
-							if type(left) == "string" and type(right) == "string" then
+							if type(left) == "string" and type(right) == "string" and #left + #right <= CONSTANT_STRING_LIMIT then
 								ok, value = true, left .. right
 							end
 						elseif type(left) == "number" and type(right) == "number" then
@@ -3479,8 +3557,8 @@ local function compileLuau(main, chunkName: string, options: { [string]: any }?)
 		-- A key that fits in the instruction: ("string", constant id),
 		-- ("number", n) for 1..256, or nil.
 		local function constantKey(key)
-			if key.k == "Const" then
-				local value = key.value
+			local isConstant, value = constantOf(key)
+			if isConstant then
 				if type(value) == "string" then
 					return "string", stringConstant(value)
 				elseif type(value) == "number" and value >= 1 and value <= 256 and value == math.floor(value) then
@@ -3528,8 +3606,76 @@ local function compileLuau(main, chunkName: string, options: { [string]: any }?)
 			return list, node.line
 		end
 
+		-- Luau's DUPTABLE for a table of 1 to 32 `name = value` items, from
+		-- version 7 on: a template with every key, holding the value of
+		-- each key whose every value is a constant (so that no register or
+		-- instruction is needed for it). Returns the keys the template
+		-- holds values for, or nil when the table is not made this way.
+		local function tableTemplate(items, target)
+			if version < 14 or not optimize or #items == 0 or #items > 32 then
+				return nil
+			end
+			local keys, settled, values = {}, {}, {}
+			for _, item in items do
+				if not item.record then
+					return nil
+				end
+				local key = item.key.value
+				if settled[key] == nil then
+					keys[#keys + 1] = key
+					settled[key] = true
+				end
+				local isConstant, value = constantOf(item.value)
+				if isConstant then
+					values[key] = { value }
+				else
+					settled[key] = false
+				end
+			end
+			local entries, any = {}, false
+			for i, key in keys do
+				local valueId = -1
+				if settled[key] then
+					any = true
+					local value = values[key][1]
+					if value == nil then
+						valueId = constant("nil", 0, 0)
+					elseif type(value) == "boolean" then
+						valueId = constant(tostring(value), 1, if value then 1 else 0)
+					elseif type(value) == "number" then
+						valueId = numberConstant(value)
+					else
+						valueId = stringConstant(value)
+					end
+				end
+				entries[i] = { stringConstant(key), valueId }
+			end
+			local shape = {}
+			for i, entry in entries do
+				shape[i] = (if any then entry[1] .. "=" .. entry[2] else tostring(entry[1]))
+			end
+			local tag = if any then 8 else 5
+			local id = constant("t" .. tag .. ":" .. table.concat(shape, ","), tag, entries)
+			if id > 32767 then
+				return nil
+			end
+			emitAD("DUPTABLE", target, id)
+			return settled
+		end
+
 		local function compileTable(node, target)
 			local items = node.items
+			local settled = tableTemplate(items, target)
+			if settled then
+				for _, item in items do
+					if not settled[item.key.value] then
+						local saved = freeReg
+						emitKeyed("SETTABLEKS", exprAny(item.value), target, stringConstant(item.key.value))
+						freeReg = saved
+					end
+				end
+				return
+			end
 			local hashCount, arrayCount = 0, 0
 			for _, item in items do
 				if item.key then
@@ -3594,17 +3740,29 @@ local function compileLuau(main, chunkName: string, options: { [string]: any }?)
 		end
 
 		local function interpolated(node, target)
-			local parts = {}
+			-- As Luau does, a part that is a constant string goes into the
+			-- format string itself.
+			local parts, values = {}, {}
 			for i, s in node.strings do
-				parts[i] = (string.gsub(s, "%%", "%%%%"))
+				parts[#parts + 1] = (string.gsub(s, "%%", "%%%%"))
+				local e = node.exprs[i]
+				if e then
+					local isConstant, value = constantOf(e)
+					if isConstant and type(value) == "string" then
+						parts[#parts + 1] = (string.gsub(value, "%%", "%%%%"))
+					else
+						parts[#parts + 1] = "%*"
+						values[#values + 1] = e
+					end
+				end
 			end
 			local base = allocate(2)
-			emitAD("LOADK", base, stringConstant(table.concat(parts, "%*")))
-			for _, e in node.exprs do
+			emitAD("LOADK", base, stringConstant(table.concat(parts)))
+			for _, e in values do
 				exprTo(e, allocate(1))
 			end
 			emitKeyed("NAMECALL", base, base, stringConstant("format"))
-			emitABC("CALL", base, #node.exprs + 2, 2)
+			emitABC("CALL", base, #values + 2, 2)
 			if target ~= base then
 				emitABC("MOVE", target, base, 0)
 			end
@@ -3622,7 +3780,7 @@ local function compileLuau(main, chunkName: string, options: { [string]: any }?)
 			local names = {}
 			while node.k == "Index" do
 				local key = node.key
-				if key.k ~= "Const" or type(key.value) ~= "string" then
+				if key.k ~= "Const" or type(key.value) ~= "string" or node.bracket then
 					return nil
 				end
 				table.insert(names, 1, key.value)
@@ -3655,7 +3813,7 @@ local function compileLuau(main, chunkName: string, options: { [string]: any }?)
 		exprTo = function(node, target)
 			local k = node.k
 			local saved = freeReg
-			if k ~= "Const" and (k == "LocalVar" or k == "Upvalue" or k == "Binary" or k == "Unary" or k == "Paren") then
+			if FOLDABLE[k] then
 				local isConstant, value = constantOf(node)
 				if isConstant then
 					loadConstant(value, target)
@@ -3688,7 +3846,9 @@ local function compileLuau(main, chunkName: string, options: { [string]: any }?)
 				emitAD("GETIMPORT", target, id)
 				emit(path)
 			elseif k == "Index" then
-				local obj = operand(node.obj, target)
+				-- As Luau does: `t.name` may build `t` in `target`, `t[key]`
+				-- builds it in a register of its own.
+				local obj = if node.bracket then exprAny(node.obj) else operand(node.obj, target)
 				local keyKind, keyValue = constantKey(node.key)
 				if keyKind == nil then
 					local key = exprAny(node.key)
@@ -3730,59 +3890,82 @@ local function compileLuau(main, chunkName: string, options: { [string]: any }?)
 					patch(skip, here())
 				elseif op == ".." then
 					local operands, lastLine = concatOperands(node, {})
-					-- One CONCAT joins consecutive registers. A chain too long for
-					-- the registers left joins its tail first, into one register:
-					-- the same order Luau joins in.
-					local function join(from, into)
-						local count = #operands - from + 1
-						local room = MAX_REGISTERS - freeReg - 8
-						local direct = if count <= room then count else math.max(room - 1, 1)
-						local base = allocate(direct + (if direct < count then 1 else 0))
-						for i = 0, direct - 1 do
-							exprTo(operands[from + i], base + i)
-						end
-						local last = base + direct - 1
-						if direct < count then
-							last += 1
-							join(from + direct, last)
-						end
-						line = lastLine or line
-						emitABC("CONCAT", into, base, last)
+					-- One CONCAT joins consecutive registers, as Luau allocates
+					-- them: all at once, each operand then free to use the
+					-- registers above its own (they are not written yet).
+					local count = #operands
+					local base = allocate(count)
+					for i = 0, count - 1 do
+						freeReg = base + i + 1
+						exprTo(operands[i + 1], base + i)
 					end
-					join(1, target)
+					freeReg = base + count
+					line = lastLine or line
+					emitABC("CONCAT", target, base, base + count - 1)
 				elseif COMPARISON[op] then
 					local jumps = condition(node, true)
 					emitABC("LOADB", target, 0, 1)
 					patchAll(jumps, here())
 					emitABC("LOADB", target, 1, 0)
 				else
-					local left = operand(node.left, target)
-					local right = node.right
-					local id = if right.k == "Const" and type(right.value) == "number" then numberConstant(right.value) else nil
+					-- As Luau does: each operand in a register of its own,
+					-- or a constant number in the instruction.
+					local function constantNumber(e)
+						local isConstant, value = constantOf(e)
+						if isConstant and type(value) == "number" then
+							return numberConstant(value)
+						end
+						return nil
+					end
+					local id = constantNumber(node.right)
 					if id and id <= 255 then
+						local left = exprAny(node.left)
 						line = node.line or line
 						emitABC(ARITHMETIC_LOP[op] .. "K", target, left, id)
 					else
-						local rightReg = exprAny(right)
-						line = node.line or line
-						emitABC(ARITHMETIC_LOP[op], target, left, rightReg)
+						local leftId = if op == "-" or op == "/" then constantNumber(node.left) else nil
+						if leftId and leftId <= 255 then
+							local rightReg = exprAny(node.right)
+							line = node.line or line
+							emitABC(if op == "-" then "SUBRK" else "DIVRK", target, leftId, rightReg)
+						else
+							local left = exprAny(node.left)
+							local rightReg = exprAny(node.right)
+							line = node.line or line
+							emitABC(ARITHMETIC_LOP[op], target, left, rightReg)
+						end
 					end
 				end
 			elseif k == "Unary" then
-				local value = operand(node.operand, target)
+				-- As Luau does: the operand in a register of its own.
+				local value = exprAny(node.operand)
 				line = node.line or line
 				emitABC(if node.op == "not" then "NOT" elseif node.op == "-" then "MINUS" else "LENGTH", target, value, 0)
 			elseif k == "Table" then
 				compileTable(node, target)
 			elseif k == "IfExpr" then
+				-- As Luau does, a branch whose condition is known is either
+				-- the only one compiled from there on or left out.
 				local exits = {}
+				local settled = false
 				for i, cond in node.conds do
+					local condConstant, condValue = constantOf(cond)
+					if condConstant then
+						if condValue ~= nil and condValue ~= false then
+							exprTo(node.values[i], target)
+							settled = true
+							break
+						end
+						continue
+					end
 					local otherwise = condition(cond, false)
 					exprTo(node.values[i], target)
 					exits[#exits + 1] = emitAD("JUMP", 0, 0)
 					patchAll(otherwise, here())
 				end
-				exprTo(node.elseValue, target)
+				if not settled then
+					exprTo(node.elseValue, target)
+				end
 				patchAll(exits, here())
 			elseif k == "IfLocalExpr" then
 				-- As Luau compiles it: the local gets a register of its own,
@@ -3887,13 +4070,16 @@ local function compileLuau(main, chunkName: string, options: { [string]: any }?)
 			local isMethod = node.k == "Method"
 			local objReg
 			if isMethod then
-				allocate(1)
 				if node.obj.k == "LocalVar" and varReg[node.obj.var] then
 					objReg = varReg[node.obj.var]
 				else
-					objReg = base + 1
+					-- As Luau does: the object goes where the function will,
+					-- so that a chain `o:a():b():c()` needs no more registers
+					-- however long it is.
+					objReg = base
 					exprTo(node.obj, objReg)
 				end
+				allocate(1)
 			else
 				exprTo(node.fn, base)
 			end
@@ -3920,13 +4106,17 @@ local function compileLuau(main, chunkName: string, options: { [string]: any }?)
 		-- them; otherwise execution falls through.
 		condition = function(node, when)
 			local k = node.k
-			if k == "Paren" then
-				return condition(node.inner, when)
-			elseif k == "Const" then
-				if (node.value ~= nil and node.value ~= false) == when then
+			local isConstant, value = k == "Const", node.value
+			if FOLDABLE[k] then
+				isConstant, value = constantOf(node)
+			end
+			if isConstant then
+				if (value ~= nil and value ~= false) == when then
 					return { emitAD("JUMP", 0, 0) }
 				end
 				return {}
+			elseif k == "Paren" then
+				return condition(node.inner, when)
 			elseif k == "Unary" and node.op == "not" then
 				return condition(node.operand, not when)
 			elseif k == "Binary" then
@@ -3946,8 +4136,41 @@ local function compileLuau(main, chunkName: string, options: { [string]: any }?)
 					return jumps
 				elseif COMPARISON[op] then
 					local saved = freeReg
-					local left = exprAny(node.left)
-					local right = exprAny(node.right)
+					local isEquality = op == "==" or op == "~="
+					local leftNode, rightNode = node.left, node.right
+					-- As Luau does: `==` and `~=` with a constant on either
+					-- side compare against the constant itself (JUMPXEQK*).
+					local rightConstant, rightValue = constantOf(rightNode)
+					if isEquality and not rightConstant then
+						rightConstant, rightValue = constantOf(leftNode)
+						if rightConstant then
+							leftNode, rightNode = rightNode, leftNode
+						end
+					end
+					local left = exprAny(leftNode)
+					if isEquality and rightConstant then
+						freeReg = saved
+						local kind, id = type(rightValue), 0
+						local name = if rightValue == nil
+							then "JUMPXEQKNIL"
+							elseif kind == "boolean" then "JUMPXEQKB"
+							elseif kind == "number" then "JUMPXEQKN"
+							else "JUMPXEQKS"
+						if kind == "boolean" then
+							id = if rightValue then 1 else 0
+						elseif kind == "number" then
+							id = numberConstant(rightValue)
+						elseif kind == "string" then
+							id = stringConstant(rightValue)
+						end
+						-- The high bit of the AUX word: jump when not equal.
+						local flip = if (op == "==") ~= when then 0x80000000 else 0
+						line = node.line or line
+						local at = emitAD(name, left, 0)
+						emit(bor(id, flip))
+						return { at }
+					end
+					local right = exprAny(rightNode)
 					freeReg = saved
 					if op == ">" or op == ">=" then
 						left, right = right, left
@@ -4581,12 +4804,24 @@ local function compileLuau(main, chunkName: string, options: { [string]: any }?)
 		for _, c in p.constants do
 			local tag, value = c[1], c[2]
 			byte(tag)
-			if tag == 2 then
+			if tag == 0 then -- nil
+			elseif tag == 2 then
 				reserve(8)
 				buffer.writef64(out, size, value)
 				size += 8
 			elseif tag == 4 then
 				u32(value)
+			elseif tag == 5 then -- table template: its keys
+				varint(#value)
+				for _, entry in value do
+					varint(entry[1])
+				end
+			elseif tag == 8 then -- template with values: key, value (-1: none)
+				varint(#value)
+				for _, entry in value do
+					varint(entry[1])
+					u32(band(entry[2], 0xffffffff))
+				end
 			else
 				varint(value)
 			end

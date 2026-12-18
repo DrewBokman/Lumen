@@ -95,8 +95,8 @@ errors name the script's lines, each script gets its own environment, and
 are Lumen's own tests, so they emphasise what it was built for; see
 [Tests](#tests).) They differ on what they accept: LumenLuau compiles to
 Luau bytecode, so it can refuse a few extreme scripts that stock Luau, Lumen
-and LumenLite accept, such as comparisons nested more than 127 deep (see
-[Limits](#limits)).
+and LumenLite accept, such as a function that declares more than about 250
+locals in one block (see [Limits](#limits)).
 
 ## Why Lumen
 
@@ -641,18 +641,17 @@ GitHub Actions: run it locally.
   load, such as ten nested `(function() ... end)` each followed by hundreds
   of calls `()()...`: building it runs out of Luau stack, and Lumen returns
   nil and "stack overflow".
-- Native Luau refuses a function that needs more than 255 registers, which
-  very deeply nested calls or tables reach (about 126 levels of
-  `f(1, f(1, ...))`). Lumen and LumenLite have no registers and accept them.
-  LumenLuau compiles to Luau bytecode, so it refuses them as native Luau
-  does, and it also refuses **some scripts native Luau compiles**, because a
-  few shapes need more registers in LumenLuau than in Luau: comparisons
-  nested more than 127 deep, an interpolated string with more than 253 `{}`
-  parts, keyed tables nested exactly 255 deep. Ordinary code is far from
-  these. This is LumenLuau's limit only (and its bytecode's): LumenVM runs
-  bytecode from Luau's own compiler unaffected. See the
-  [Limits](https://github.com/DrewBokman/Lumen/wiki/Limits#register-limit-lumenluau-only)
-  wiki page.
+- Native Luau also refuses a function that needs more than 255 registers,
+  which very deeply nested calls, tables, comparisons or operators can reach
+  (126 levels of `f(1, f(1, ...))` is the most). Lumen and LumenLite have no
+  registers and accept them; LumenLuau compiles to Luau bytecode and
+  allocates registers for expressions as Luau does, so it accepts and
+  refuses the same nesting. It differs in two cases: keyed tables nested
+  exactly 255 deep (`{x = {x = ... 1}}`) need `bytecodeVersion = 14`, and a
+  function with more than about 250 locals in one block can be refused where
+  native Luau, which reuses the registers of locals no longer read, compiles
+  it (see
+  [Limits](https://github.com/DrewBokman/Lumen/wiki/Limits#register-limit-lumenluau-only)).
 - LumenLuau's bytecode behaves as `luau-compile`'s does, but it is not the
   same bytes: it has no fast calls to built-ins, no inlining or loop
   unrolling (`optimizationLevel = 2` compiles as 1), and no local or upvalue

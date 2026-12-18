@@ -39,10 +39,11 @@ neutral check.
 compiler), except where a row names LumenLuau or LumenVM. Lumen has no
 register limit, so it accepts scripts that stock Luau compiles and more
 (apart from [extremely deep nesting](Limits#extremely-deep-nesting)).
-**LumenLuau does not accept everything stock Luau compiles**: a few shapes
-need more registers in LumenLuau than in Luau, so comparisons nested more
-than 127 deep or an interpolated string with more than 253 `{}` parts exceed
-Luau's 255-register limit in LumenLuau while stock Luau compiles them; see
+**LumenLuau does not accept everything stock Luau compiles**: it allocates
+registers for expressions as Luau does, but keeps each local's register to
+the end of its block, so a function with more than about 250 locals in one
+block can exceed Luau's 255-register limit in LumenLuau while stock Luau,
+which reuses the registers of locals no longer read, compiles it; see
 [Limits](Limits#register-limit-lumenluau-only).
 
 ## Which one to use
@@ -111,10 +112,10 @@ rounds, lower is better). "Identical" counts scripts whose bytecode equals
 LumenLuau's bytecode runs on the stock Luau VM, but it is never
 byte-for-byte what `luau-compile` writes: it has no `-O2` inlining, register
 reuse or FASTCALL (see [Limits](Limits)). LumenLuau can also **refuse a
-script that `luau-compile` accepts**: comparisons nested more than 127 deep,
-an interpolated string with more than 253 `{}` parts, or keyed tables nested
-exactly 255 deep need more than Luau's 255 registers in LumenLuau and not in
-Luau (see [Limits](Limits#register-limit-lumenluau-only)). The nine inputs
+script that `luau-compile` accepts**: a function with more than about 250
+locals in one block, or (in version 6 bytecode) keyed tables nested exactly
+255 deep, need more than Luau's 255 registers in LumenLuau and not in Luau
+(see [Limits](Limits#register-limit-lumenluau-only)). The nine inputs
 here compile in both. Lumen and LumenLite have no registers, so the limit does
 not apply to them, and LumenVM runs whatever bytecode it is given.
 

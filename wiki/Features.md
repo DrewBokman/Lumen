@@ -13,7 +13,8 @@ Lumen accepts all of **Lua 5.1** plus modern **Luau** syntax. Lumen and
 LumenLite take any script of that syntax that native Luau compiles (apart
 from [extremely deep nesting](Limits#extremely-deep-nesting));
 LumenLuau, which compiles to Luau bytecode, refuses a few extreme scripts
-that native Luau compiles, such as comparisons nested more than 127 deep (see
+that native Luau compiles, such as a function with more than about 250
+locals in one block (see
 [Limits](Limits#register-limit-lumenluau-only)).
 
 ### Lua 5.1

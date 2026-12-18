@@ -177,4 +177,12 @@ lvl3() end))) return a, b, select(2, pcall(lvl2)), select(2, pcall(error, "d1"))
 	[===[local co = coroutine.wrap(function(a) local b = coroutine.yield(function() return a end) return function() return a, b end end) local f1 = co(1) local f2 = co(2) local v = 1 do local v = 2 local function f() return v end v = f() + 1 end return f1(), f2(), (function() return v end)()]===],
 	-- a number raised with a level becomes a string, even where the level has no position
 	[===[local ok, e = pcall(function() error(42, 2) end) local ok2, e2 = pcall(error, 42) local ok3, e3 = pcall(function() error(42) end) local ok4, e4 = pcall(function() error(42, 0) end) return type(e), type(e2), type(e3), type(e4), e, e2, e4]===],
+	-- tables of `name = value` items: constant values, duplicate keys, nil
+	[===[local function f() return "F" end local t1 = {x = 1, y = "s", z = true, w = nil, v = f()} local t2 = {x = 1, x = nil} local t3 = {a = 1, a = f(), b = 2} local t4 = {k = -1, m = 1 / 0, n = #"abc", o = 1 == 1, p = "a" .. "b"} local t5 = {a = f(), a = 3} local n = 0 for _ in pairs(t1) do n += 1 end return t1.x, t1.y, t1.z, t1.w, t1.v, n, t2.x, next(t2), t3.a, t3.b, t4.k, t4.m, t4.n, t4.o, t4.p, t5.a]===],
+	-- comparisons with a constant, as conditions and as values
+	[===[local function c(x) local r = {} if x == nil then r[#r + 1] = "nil" end if x ~= true then r[#r + 1] = "~true" end if x == 2 then r[#r + 1] = "2" end if "s" == x then r[#r + 1] = "s" end if not (x ~= false) then r[#r + 1] = "false" end while x == 2 do x = 3 end r[#r + 1] = tostring(x == 3) r[#r + 1] = tostring(nil ~= x) r[#r + 1] = tostring(x == 0 / 0) return table.concat(r, ",") end return c(nil), c(true), c(false), c(2), c("s")]===],
+	-- folded and/or, if-expressions and interpolated strings
+	[===[local function f() error("not called") end local a = 1 and 2 local b = nil or "x" local c = false and f() local d = if 1 < 2 then "y" else f() local e = if false then f() elseif 2 >= 2 then "z" else f() local p = "%" local s = "a" local q = `{p}{s}%{1}{s}` local x = ... local m = `{s}-{x}-{p}` return a, b, c, d, e, q, m, `{s}{s}`, `{"%d"}`]===],
+	-- operands in registers as Luau places them
+	[===[local x = tonumber("5") local t = {a = 2, [1] = 3, m = function(self) return self end, n = 9} return 1 - x, 10 / x, x - (1 + 2), t["a"], t[1], string["rep"]("a", 2), t:m():m():m().n, -(x + x), not (x == 5), #("ab" .. x), (x .. "a") .. ("b" .. x)]===],
 }

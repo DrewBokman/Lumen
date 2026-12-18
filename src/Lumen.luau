@@ -1171,7 +1171,7 @@ local function parse(src: string, chunkName: string, forClosures: boolean?)
 				if value.k == "Function" and value.name == nil then
 					value.name = key.value -- { update = function() end } is named "update"
 				end
-				local item = { key = key, value = value }
+				local item = { key = key, value = value, record = true }
 				recordItems[item] = true
 				items[#items + 1] = item
 			else
@@ -1276,7 +1276,7 @@ local function parse(src: string, chunkName: string, forClosures: boolean?)
 				if key.k == "Call" or key.k == "Method" then
 					keyLine = key.line
 				end
-				e = { k = "Index", obj = e, key = key, line = keyLine }
+				e = { k = "Index", obj = e, key = key, line = keyLine, bracket = true }
 			elseif k == ":" then
 				p += 1
 				line = L[p] -- the method name's line

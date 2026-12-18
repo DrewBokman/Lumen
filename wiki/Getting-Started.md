@@ -34,7 +34,9 @@ end
 ```
 
 `Lumen(source)` has the same shape as the built-in `loadstring`: it returns a
-function, or `nil` and an error message.
+function, or `nil` and an error message. The full shape is
+`Lumen(source, env?, chunkName?, options?)`: the next steps cover each
+argument.
 
 ## 3. Give it a name
 
@@ -86,6 +88,21 @@ If you'd rather throw, use `Lumen.run`:
 local result = Lumen.run("return 1 + 2") --> 3
 ```
 
+## 6. Stop a script that runs too long
+
+Pass a limiter in the options (after the chunk name, or in its place). The
+script is stopped when it passes a limit, or when you cancel it:
+
+```lua
+local limiter = Lumen.newLimiter({ timeout = 2, steps = 1e7 })
+local fn, err = Lumen("while true do end", env, "Loop", { limiter = limiter })
+local ok, message = pcall(fn)
+print(limiter:status(), message) --> timeout  Script timeout: exhausted allowed execution time
+```
+
+`limiter:cancel()` stops it from anywhere, for good. Every option, and what a
+limiter cannot stop, is on [Stopping Scripts](Stopping-Scripts).
+
 ## Quick recipes
 
 <details>
@@ -96,7 +113,11 @@ local Lumen = require(game.ServerScriptService.Lumen)
 
 local function runCommand(player, source)
 	local env = { player = player, print = print, warn = warn, game = game }
-	local fn, err = Lumen(source, env, "=" .. player.Name)
+	local limiter = Lumen.newLimiter({ timeout = 5 })
+	local fn, err = Lumen(source, env, "=" .. player.Name, {
+		limiter = limiter,
+		maxSourceLength = 50000,
+	})
 	if not fn then
 		return false, err
 	end
@@ -115,6 +136,28 @@ for _, player in game.Players:GetPlayers() do
 	local fn = Lumen.load(proto, { player = player, print = print })
 	task.spawn(fn)
 end
+```
+</details>
+
+<details>
+<summary><b>Cancel a player's scripts when they leave</b></summary>
+
+```lua
+local limiters = {}
+
+local function runFor(player, source)
+	limiters[player] = limiters[player] or Lumen.newLimiter()
+	local fn, err = Lumen(source, { print = print }, "=" .. player.Name, { limiter = limiters[player] })
+	if fn then task.spawn(fn) else warn(err) end
+end
+
+game.Players.PlayerRemoving:Connect(function(player)
+	local limiter = limiters[player]
+	if limiter then
+		limiter:cancel("Player left") -- every script loaded with it stops at its next check
+		limiters[player] = nil
+	end
+end)
 ```
 </details>
 

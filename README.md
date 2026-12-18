@@ -169,6 +169,13 @@ local current = Lumen.getfenv(fn)
 If you pass no environment, the script gets a fresh table whose missing keys
 fall back to the Luau standard library and the Roblox globals.
 
+Every loading function takes an options table after the chunk name, or in
+its place: `chunkName`, `limiter` (see [Stopping a
+script](#stopping-a-script-limits-and-cancellation)), `maxSourceLength` and
+`maxBytecodeLength`. An unknown option is refused. The module tables are
+frozen. Every signature, option and error message is in the
+[API Reference](https://github.com/DrewBokman/Lumen/wiki/API-Reference).
+
 ### LumenLuau
 
 The same API as Lumen, with Luau bytecode in place of Lumen bytecode:
@@ -298,7 +305,7 @@ src/                 the files edited by hand; dist/ is made from them
   Lumen.luau           lexer, parser, closure compiler, Lumen bytecode
   LuauBytecode.luau    syntax tree to Luau bytecode (LumenLuau only)
   LumenVM.luau         the Luau bytecode runner
-  Sandbox.luau         getfenv, setfenv, error and debug stand-ins, shared
+  Sandbox.luau         getfenv, setfenv, error and debug stand-ins and limiters, shared
                        by Lumen.luau and LumenVM.luau
 tools/build.luau     makes dist/ from src/ (lune run tools/build)
 tests/               see below

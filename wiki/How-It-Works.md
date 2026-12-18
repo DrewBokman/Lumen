@@ -49,10 +49,10 @@ flowchart LR
 
 | File | Lines | What it holds |
 |---|---:|---|
-| `src/Lumen.luau` | ~5,000 | Lexer, parser, closure compiler, default environment, Lumen bytecode, public API |
-| `src/LuauBytecode.luau` | ~1,600 | Syntax tree → Luau bytecode (only in LumenLuau) |
-| `src/LumenVM.luau` | ~2,350 | Luau bytecode reader, verifier, translator, runtime |
-| `src/Sandbox.luau` | ~480 | `getfenv`/`setfenv`/`error`/`debug` stand-ins, shared by both engines |
+| `src/Lumen.luau` | ~7,700 | Lexer, parser, closure compiler, default environment, Lumen bytecode, public API |
+| `src/LuauBytecode.luau` | ~1,900 | Syntax tree → Luau bytecode (only in LumenLuau) |
+| `src/LumenVM.luau` | ~2,500 | Luau bytecode reader, verifier, translator, runtime |
+| `src/Sandbox.luau` | ~1,300 | `getfenv`/`setfenv`/`error`/`debug` stand-ins, limiters and option reading, shared by both engines |
 
 The core idea is the same in both engines: **do all the decoding once, ahead
 of time, and leave Luau with nothing but closure calls at run time.** A
@@ -794,6 +794,33 @@ environment holds them.
 > calls (`GETIMPORT` and `FASTCALL`) for the whole module. The stand-ins
 > reach the real functions only as table fields.
 
+### Execution limits
+
+A limiter (`newLimiter`, in `Sandbox.luau`) is a frozen table holding its
+state under the key `"LumenLimiter/1"`, the same in both engines, so one
+limiter works with all four modules. An engine given one compiles a
+**tick** into the load:
+
+- **Lumen** puts a `Check` node first in every loop body and runs the tick on
+  entry to every script function. A load without a limiter gets exactly the
+  closures it got before limits existed: the check is added when the proto is
+  loaded, never stored in the proto.
+- **LumenVM** runs the tick first in every block that starts a function or
+  that a jump goes back to. Every cycle through the code has such an edge, so
+  every loop turn and call is checked without an extra Luau stack frame.
+
+The tick only decrements a counter. When the slice of `checkEvery` ticks is
+used up, `limitReached` looks at the step budget, `os.clock()`, `gcinfo()` and
+`onCheck`, and grants the next slice. A stop sets `state.reason` and raises
+the error value; every later tick raises it again, so the script's own
+`pcall` cannot get past it. A script function called from the host returns
+through `reraise`, which raises the stop there if the script caught it and
+returned normally.
+
+Options are read by `readOptions`, which lets the table take the chunk name's
+place and refuses unknown keys, so a misspelt `limiter` is an error, not a
+script without limits.
+
 ---
 
 ## 11. The build
@@ -820,9 +847,9 @@ src/                 the files edited by hand
   Lumen.luau           lexer, parser, closure compiler, Lumen bytecode
   LuauBytecode.luau    syntax tree to Luau bytecode
   LumenVM.luau         the Luau bytecode runner
-  Sandbox.luau         getfenv, setfenv, error and debug stand-ins
+  Sandbox.luau         getfenv, setfenv, error and debug stand-ins, limiters
 tools/build.luau     makes dist/ from src/
-tests/               conformance, malformed bytecode, benchmarks, corpus
+tests/               conformance, malformed bytecode, limits, isolation, benchmarks, corpus
 aftman.toml          the pinned Lune version
 ```
 

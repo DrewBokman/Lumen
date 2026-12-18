@@ -42,6 +42,28 @@ Lumen isolates scripts from **each other** and from your environment, but a
 script can do anything its environment allows. Pass an explicit `env`
 containing only what the script needs. Read
 [Environments and Sandboxing](Environments-and-Sandboxing).
+
+Load it with a limiter too, so an endless loop or runaway allocation stops
+instead of hanging the server, and with `maxSourceLength` to refuse huge
+input: see [Stopping Scripts](Stopping-Scripts).
+</details>
+
+<details>
+<summary><b>How do I stop a script, or one stuck in <code>while true do end</code>?</b></summary>
+
+Load it with a limiter: `Lumen(source, env, "Name", { limiter = Lumen.newLimiter({ timeout = 2 }) })`.
+The script stops when it passes `steps`, `timeout` or `memoryKB`, or when you
+call `limiter:cancel()`, and its own `pcall` cannot keep it going. All four
+modules take limiters. A single long built-in call (`string.rep` of a huge
+string) still runs to its end. See [Stopping Scripts](Stopping-Scripts).
+</details>
+
+<details>
+<summary><b>Why can't I add a function to the module table?</b></summary>
+
+The module tables are frozen, so code you hand a module to cannot replace
+`Lumen.loadstring` for everyone else. Wrap it instead:
+`local MyLumen = setmetatable({ extra = f }, { __index = Lumen })`.
 </details>
 
 <details>

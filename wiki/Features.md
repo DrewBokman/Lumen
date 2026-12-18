@@ -78,13 +78,17 @@ are simply `nil`.
 
 | Capability | How |
 |---|---|
-| Drop-in `loadstring` | `Lumen(source, env?, chunkName?)` → `fn` or `nil, err` |
+| Drop-in `loadstring` | `Lumen(source, env?, chunkName?, options?)` → `fn` or `nil, err` |
 | Compile once, load many times with different environments | `Lumen.compile` + `Lumen.load` |
 | Compile, load and run in one call, with arguments | `Lumen.run(source, env, ...)` |
 | Pass arguments and get results | `fn(...)` receives `...`; `return` values come back |
 | Never throws on bad input | syntax errors and bad bytecode return `nil, message` |
 | Script names in messages | `chunkName`: `"Name"` → `[string "Name"]`, `"=Name"` → `Name` |
 | Read or replace a loaded function's environment | `Lumen.getfenv(fn)`, `Lumen.setfenv(fn, env)` |
+| Stop runaway scripts | `{ limiter = Lumen.newLimiter({ steps, timeout, memoryKB }) }`; `limiter:cancel()` from anywhere. See [Stopping Scripts](Stopping-Scripts) |
+| Refuse oversized input | `maxSourceLength`, `maxBytecodeLength` options |
+| Typos in options are caught | an unknown option returns `nil, "unknown option ..."` |
+| Module can't be tampered with | the module tables are frozen |
 | Functions keep working after loading | closures, callbacks, coroutines and connections made by scripts work anywhere |
 | Yield across script code | `task.wait`, `coroutine.yield`, events all work inside scripts |
 

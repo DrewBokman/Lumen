@@ -37,6 +37,7 @@ if fn then fn() else warn(err) end
 | 🪶 **Small in memory** | A required Lumen keeps about **0.5 MB**; loaders built on the transpiled Luau compiler keep about 23 MB. |
 | 🧩 **Modern Luau** | Compound assignment, `continue`, if-expressions, `//`, string interpolation, types, attributes, generalized iteration, `0b`/`_` literals, `\x` `\u{}` `\z` escapes. |
 | 🎯 **Useful errors** | `[string "MyScript"]:12: attempt to index nil with 'x'` — the same shape native `loadstring` gives, down to the exact line. |
+| ⏱️ **Stoppable** | Limiters stop a script by steps, time or memory, or when you cancel it, in every module. A script's own `pcall` can't keep it running. |
 | 🔒 **Sandboxed globals** | Each script gets its own environment. Built-ins are frozen behind a locked metatable, so one script cannot tamper with the next. |
 | 🪞 **Real `getfenv` / `setfenv`** | Work on the script's own functions and stack levels, per function, as in native Luau. |
 | 🔍 **Sees its own stack** | `debug.traceback`, `debug.info` and `error(msg, level)` describe the script's functions, not Lumen's. |
@@ -64,6 +65,7 @@ Each is **one ModuleScript with no dependencies**. Take it from
 - ✅ **What can it do?** → [Features](Features), the complete list
 - 📖 **Looking up a function?** → [API Reference](API-Reference)
 - 🔒 **Running untrusted code?** → [Environments and Sandboxing](Environments-and-Sandboxing)
+- ⏱️ **Need to stop or time out a script?** → [Stopping Scripts](Stopping-Scripts)
 - 📦 **Sending code from server to client?** → [Bytecode](Bytecode)
 - 📊 **Want the numbers?** → [Performance](Performance)
 - 🆚 **Weighing it against LuauCompila or Ouro?** → [Comparison](Comparison)

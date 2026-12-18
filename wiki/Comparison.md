@@ -7,8 +7,11 @@ compiler with their own virtual machines. LuauCompila ships two: a plain
 `VM`, and `BakedVM`, which has a generated handler for each instruction
 variant.
 
-For Adonis (Yueliang + FiOne) and vLuau, see
-[Performance](Performance).
+For Adonis (Yueliang + FiOne), LuauVM and vLuau, see
+[Performance](Performance). The figures on this page come from a different
+benchmark (LuauCompila's own, on another machine, described under
+[How these were measured](#how-these-were-measured)), so compare them with
+each other, not with the milliseconds on the Performance page.
 
 ## At a glance
 
@@ -19,28 +22,48 @@ For Adonis (Yueliang + FiOne) and vLuau, see
 | Compile speed (× LuauCompila) | 0.79× own bytecode, 1.13× LumenLuau | 1.00× | 2.04× |
 | Source size | 267 KB, 1 file | 577 KB with VM, 10.6 MB with BakedVM | 958 KB |
 | Luau conformance files passed (of 36) | 33 | 26 | 30 |
-| Behaviour snippets identical to stock | 126 / 126 | 108 / 125 | 120 / 125 |
+| Behaviour snippets identical to stock (Lumen's own tests: they favour it) | 126 / 126 | 108 / 125 | 120 / 125 |
 | Bytecode identical to `luau-compile` | 0 / 887 (LumenLuau) | 886 / 887 | 884 / 887 |
 | Deepest recursion | ~9,994 | ~9,995 | ~19,997 |
 | Runtime errors name the script's lines | yes | no | yes |
 
-Lower is better in the three speed rows.
+Lower is better in the three speed rows. The running-speed rows come from a
+single benchmark round: gaps of about 5% or less (Lumen against LuauCompila's
+VM, interpreted) are within noise and do not rank the engines; see
+[How these were measured](#how-these-were-measured). The behaviour snippets
+are Lumen's own tests and emphasise what it was built for (see
+[Behaviour snippets](#behaviour-snippets)); Luau's conformance suite is the
+neutral check.
+
+"Lumen" in this table is the Lumen module (and LumenLite, which shares its
+compiler), except where a row names LumenLuau or LumenVM. Lumen has no
+register limit, so it accepts scripts that stock Luau compiles and more
+(apart from [extremely deep nesting](Limits#extremely-deep-nesting)).
+**LumenLuau does not accept everything stock Luau compiles**: a few shapes
+need more registers in LumenLuau than in Luau, so comparisons nested more
+than 127 deep or an interpolated string with more than 253 `{}` parts exceed
+Luau's 255-register limit in LumenLuau while stock Luau compiles them; see
+[Limits](Limits#register-limit-lumenluau-only).
 
 ## Which one to use
 
 | If you need… | Use | Why |
 |---|---|---|
-| A `loadstring` replacement inside Roblox that is small and quick to load | **Lumen** | One 267 KB file, second-fastest at running code, fastest to compile, and closest to stock behaviour. |
-| The fastest running speed, whatever the size | LuauCompila with BakedVM | About 8% ahead of Lumen interpreted and 20% ahead with native code generation, for about 10.6 MB of source. |
+| A `loadstring` replacement inside Roblox that is small and quick to load | **Lumen** | One 267 KB file that keeps about 0.5 MB once required; level with LuauCompila's plain VM at running code when interpreted (a 3% gap, within noise) and behind it with native code generation; fastest to compile; most Luau conformance files passed (33 of 36). |
+| The fastest running speed, whatever the size | LuauCompila with BakedVM | About 8% ahead of Lumen interpreted and 20% ahead with native code generation (one round), for about 10.6 MB of source. |
 | Bytecode identical to what `luau-compile` writes | LuauCompila or Ouro | Both match upstream on nearly every script. LumenLuau matches on none. |
-| To run Luau bytecode you already have | LuauCompila's VM, or **LumenVM** if size matters | The VM is faster (8.42× against 10.98×); LumenVM is 110 KB against 146 KB. |
+| To run Luau bytecode you already have | LuauCompila's VM, or **LumenVM** if size matters | The VM is faster (8.42× against 10.98×, well outside noise); LumenVM is 110 KB against 146 KB. |
+| To make Luau bytecode from any script stock Luau compiles | LuauCompila or Ouro | LumenLuau can refuse a function stock Luau compiles: see [Limits](Limits#register-limit-lumenluau-only). |
 | Very deep recursion | Ouro | It reaches stock Luau's depth; the others stop near 10,000. |
 
 ## Running speed
 
 222 workloads that every engine passes, as a slowdown against the stock Luau
 VM (geometric mean, lower is better). Lumen runs the source; every other
-engine runs bytecode that Luau's own compiler made at `-O2`.
+engine runs bytecode that Luau's own compiler made at `-O2`. This is a
+**single round**, so there is no spread to report: treat gaps of about 5% or
+less as ties. Interpreted, that makes Lumen and LuauCompila's VM level
+(8.17× against 8.42×); the other gaps are larger.
 
 |  | Interpreted | Native code generation | Workloads passed |
 |---|---:|---:|---:|
@@ -65,8 +88,10 @@ By category, interpreted:
 | Real-world programs | 34 | 9.37× | 8.77× | 24.97× | 9.49× | 12.72× |
 | Ouro's own set | 13 | 9.53× | 7.97× | 19.55× | 8.49× | 12.41× |
 
-Lumen leads on tables and strings and trails most on closures and loops. It
-is faster than BakedVM on 85 of the 223 workloads. Lumen gains less from
+Lumen leads on tables (9% ahead of BakedVM) and is level on strings and
+metatables (gaps of 2–3%, within noise); it trails most on closures and
+loops. It is faster than BakedVM on 85 of the 223 workloads, a count that
+single-workload noise can move by a few. Lumen gains less from
 native code generation than a bytecode loop does, which is why it falls
 behind LuauCompila's plain VM in that column.
 
@@ -85,8 +110,13 @@ rounds, lower is better). "Identical" counts scripts whose bytecode equals
 
 LumenLuau's bytecode runs on the stock Luau VM, but it is never
 byte-for-byte what `luau-compile` writes: it has no `-O2` inlining, register
-reuse or FASTCALL (see [Limits](Limits)). LumenLuau rejects nothing that
-`luau-compile` accepts.
+reuse or FASTCALL (see [Limits](Limits)). LumenLuau can also **refuse a
+script that `luau-compile` accepts**: comparisons nested more than 127 deep,
+an interpolated string with more than 253 `{}` parts, or keyed tables nested
+exactly 255 deep need more than Luau's 255 registers in LumenLuau and not in
+Luau (see [Limits](Limits#register-limit-lumenluau-only)). The nine inputs
+here compile in both. Lumen and LumenLite have no registers, so the limit does
+not apply to them, and LumenVM runs whatever bytecode it is given.
 
 ## Size
 
@@ -103,6 +133,12 @@ Luau source each project ships:
 
 BakedVM, the only engine clearly ahead of Lumen on speed, is about forty
 times Lumen's size.
+
+Source size is not memory use. What Lumen's modules keep in memory once
+required and per loaded script, and what they allocate, is measured on the
+[Performance](Performance#memory) page, against Adonis, LuauVM and vLuau;
+LuauCompila and Ouro have not been measured that way, so this page does not
+compare their memory.
 
 ## Compatibility with Luau
 
@@ -135,9 +171,14 @@ because it rejects `if local` and `while local` as shipped.
 ### Behaviour snippets
 
 The snippets in `tests/cases.luau`, run on each engine and compared with
-stock Luau: return values and the full text of error messages. They are
-Lumen's own tests, so they favour it; they cover error messages, tracebacks,
-`getfenv` and `setfenv`, iteration order and closures.
+stock Luau: return values and the full text of error messages.
+
+> [!WARNING]
+> These are Lumen's own tests, written alongside it, so they favour it: they
+> emphasise what Lumen was built to match (error messages, tracebacks,
+> `getfenv` and `setfenv`, iteration order and closures). Read the counts as
+> "how closely each engine matches stock Luau on those features", not as
+> overall correctness; Luau's own suite above is the neutral measure.
 
 |  | Identical to stock |
 |---|---:|
@@ -173,8 +214,10 @@ uses none.
   `fa0425b` for speed and size, `f061692` for the conformance suite.
 - **Speed and compile numbers** come from LuauCompila's own benchmark
   (`Benchmarks/Run.mjs`), with Lumen added as one more engine. The running
-  speed figures are from a single round, so differences of a few percent
-  between engines are within noise; the ordering was the same across runs.
+  speed figures are from a single round (no median or spread), so
+  differences of about 5% or less between engines are within noise and are
+  not used to rank them on this page; the ordering was the same across
+  runs. Compile speed is the geometric mean of three rounds.
 - **Conformance and behaviour** were run with each engine loading the same
   source in the same wrapper, compiled at optimization level 1.
 - **Not covered:** anything specific to Roblox (instances, events, the task

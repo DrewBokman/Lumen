@@ -11,34 +11,32 @@
 <text x="323.6" y="76.5" font-size="12.5" fill="#666666">Native Luau</text>
 <line x1="304.0" y1="80" x2="304.0" y2="290" stroke="#e6e6e6" stroke-width="1"/>
 <text x="304.0" y="308" font-size="11.5" fill="#666666" text-anchor="middle">0 ms</text>
-<line x1="389.2" y1="80" x2="389.2" y2="290" stroke="#e6e6e6" stroke-width="1"/>
-<text x="389.2" y="308" font-size="11.5" fill="#666666" text-anchor="middle">20 ms</text>
-<line x1="474.4" y1="80" x2="474.4" y2="290" stroke="#e6e6e6" stroke-width="1"/>
-<text x="474.4" y="308" font-size="11.5" fill="#666666" text-anchor="middle">40 ms</text>
-<line x1="559.6" y1="80" x2="559.6" y2="290" stroke="#e6e6e6" stroke-width="1"/>
-<text x="559.6" y="308" font-size="11.5" fill="#666666" text-anchor="middle">60 ms</text>
-<line x1="644.8" y1="80" x2="644.8" y2="290" stroke="#e6e6e6" stroke-width="1"/>
-<text x="644.8" y="308" font-size="11.5" fill="#666666" text-anchor="middle">80 ms</text>
+<line x1="410.5" y1="80" x2="410.5" y2="290" stroke="#e6e6e6" stroke-width="1"/>
+<text x="410.5" y="308" font-size="11.5" fill="#666666" text-anchor="middle">20 ms</text>
+<line x1="517.0" y1="80" x2="517.0" y2="290" stroke="#e6e6e6" stroke-width="1"/>
+<text x="517.0" y="308" font-size="11.5" fill="#666666" text-anchor="middle">40 ms</text>
+<line x1="623.5" y1="80" x2="623.5" y2="290" stroke="#e6e6e6" stroke-width="1"/>
+<text x="623.5" y="308" font-size="11.5" fill="#666666" text-anchor="middle">60 ms</text>
 <line x1="730.0" y1="80" x2="730.0" y2="290" stroke="#e6e6e6" stroke-width="1"/>
-<text x="730.0" y="308" font-size="11.5" fill="#666666" text-anchor="middle">100 ms</text>
+<text x="730.0" y="308" font-size="11.5" fill="#666666" text-anchor="middle">80 ms</text>
 <text x="292" y="107.5" font-size="13" fill="#191919" text-anchor="end">Native Luau</text>
-<path d="M304.0,93.0 H322.2 Q326.2,93.0 326.2,97.0 V109.0 Q326.2,113.0 322.2,113.0 H304.0 Z" fill="#5c5c5c"/>
-<text x="333.2" y="107.5" font-size="12.5" fill="#191919">5.2 ms</text>
+<path d="M304.0,93.0 H319.2 Q323.2,93.0 323.2,97.0 V109.0 Q323.2,113.0 319.2,113.0 H304.0 Z" fill="#5c5c5c"/>
+<text x="330.2" y="107.5" font-size="12.5" fill="#191919">3.6 ms</text>
 <text x="292" y="141.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">LumenVM (Luau -O2 bytecode)</text>
-<path d="M304.0,127.0 H346.9 Q350.9,127.0 350.9,131.0 V143.0 Q350.9,147.0 346.9,147.0 H304.0 Z" fill="#257de0"/>
-<text x="357.9" y="141.5" font-size="12.5" fill="#191919">11 ms</text>
+<path d="M304.0,127.0 H347.9 Q351.9,127.0 351.9,131.0 V143.0 Q351.9,147.0 347.9,147.0 H304.0 Z" fill="#257de0"/>
+<text x="358.9" y="141.5" font-size="12.5" fill="#191919">9 ms</text>
 <text x="292" y="175.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">Lumen</text>
-<path d="M304.0,161.0 H449.1 Q453.1,161.0 453.1,165.0 V177.0 Q453.1,181.0 449.1,181.0 H304.0 Z" fill="#257de0"/>
-<text x="460.1" y="175.5" font-size="12.5" fill="#191919">35 ms</text>
+<path d="M304.0,161.0 H422.5 Q426.5,161.0 426.5,165.0 V177.0 Q426.5,181.0 422.5,181.0 H304.0 Z" fill="#257de0"/>
+<text x="433.5" y="175.5" font-size="12.5" fill="#191919">23 ms</text>
 <text x="292" y="209.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">LumenLite</text>
-<path d="M304.0,195.0 H449.1 Q453.1,195.0 453.1,199.0 V211.0 Q453.1,215.0 449.1,215.0 H304.0 Z" fill="#257de0"/>
-<text x="460.1" y="209.5" font-size="12.5" fill="#191919">35 ms</text>
+<path d="M304.0,195.0 H433.1 Q437.1,195.0 437.1,199.0 V211.0 Q437.1,215.0 433.1,215.0 H304.0 Z" fill="#257de0"/>
+<text x="444.1" y="209.5" font-size="12.5" fill="#191919">25 ms</text>
 <text x="292" y="243.5" font-size="13" fill="#191919" text-anchor="end" font-weight="600">LumenLuau</text>
-<path d="M304.0,229.0 H534.3 Q538.3,229.0 538.3,233.0 V245.0 Q538.3,249.0 534.3,249.0 H304.0 Z" fill="#257de0"/>
-<text x="545.3" y="243.5" font-size="12.5" fill="#191919">55 ms</text>
+<path d="M304.0,229.0 H539.6 Q543.6,229.0 543.6,233.0 V245.0 Q543.6,249.0 539.6,249.0 H304.0 Z" fill="#257de0"/>
+<text x="550.6" y="243.5" font-size="12.5" fill="#191919">45 ms</text>
 <text x="292" y="277.5" font-size="13" fill="#191919" text-anchor="end">Adonis (Yueliang + FiOne)</text>
-<path d="M304.0,263.0 H649.3 Q653.3,263.0 653.3,267.0 V279.0 Q653.3,283.0 649.3,283.0 H304.0 Z" fill="#b0b0b0"/>
-<text x="660.3" y="277.5" font-size="12.5" fill="#191919">82 ms</text>
+<path d="M304.0,263.0 H646.1 Q650.1,263.0 650.1,267.0 V279.0 Q650.1,283.0 646.1,283.0 H304.0 Z" fill="#b0b0b0"/>
+<text x="657.1" y="277.5" font-size="12.5" fill="#191919">65 ms</text>
 <line x1="304" y1="80" x2="304" y2="290" stroke="#bdbdbd" stroke-width="1"/>
-<text x="24" y="340" font-size="11.5" fill="#666666">Off this scale: vLuau 841 ms (the real Luau compiler transpiled to Luau).</text>
+<text x="24" y="340" font-size="11.5" fill="#666666">Off this scale: vLuau 828 ms and LuauVM 1,253 ms (the real Luau compiler transpiled to Luau).</text>
 </svg>

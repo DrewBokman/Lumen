@@ -8,7 +8,7 @@
 [![Release](https://img.shields.io/github/v/release/DrewBokman/Lumen?label=release&color=f5b301)](https://github.com/DrewBokman/Lumen/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/DrewBokman/Lumen/blob/main/LICENSE)
 ![Luau](https://img.shields.io/badge/written%20in-Luau-00a2ff)
-![Tests passed](https://img.shields.io/badge/conformance-126%2F126-brightgreen)
+![Lumen's own test snippets passed](https://img.shields.io/badge/own%20test%20snippets-126%2F126-brightgreen)
 
 [**Getting Started**](Getting-Started) · [**Features**](Features) · [**Choosing a Module**](Choosing-a-Module) · [**API Reference**](API-Reference) · [**Performance**](Performance) · [**FAQ**](FAQ)
 
@@ -32,8 +32,9 @@ if fn then fn() else warn(err) end
 
 | Feature | What you get |
 |---|---|
-| ⚡ **Fast to compile** | About **2.3×** faster than Yueliang, and about **24×** faster than loaders built on the real Luau compiler transpiled to Luau. |
-| 🏎️ **Fast to run** | About **4×** faster than FiOne overall: scripts become closures, not bytecode decoded by an interpreter loop. LumenVM runs Luau bytecode about **4×** faster than Fiu. |
+| ⚡ **Fast to compile** | About **2.8×** faster than Yueliang, and **36–54×** faster than loaders built on the real Luau compiler transpiled to Luau. |
+| 🏎️ **Fast to run** | About **5×** faster than FiOne overall: scripts become closures, not bytecode decoded by an interpreter loop. LumenVM runs Luau bytecode about **4.5×** faster than Fiu. |
+| 🪶 **Small in memory** | A required Lumen keeps about **0.5 MB**; loaders built on the transpiled Luau compiler keep about 23 MB. |
 | 🧩 **Modern Luau** | Compound assignment, `continue`, if-expressions, `//`, string interpolation, types, attributes, generalized iteration, `0b`/`_` literals, `\x` `\u{}` `\z` escapes. |
 | 🎯 **Useful errors** | `[string "MyScript"]:12: attempt to index nil with 'x'` — the same shape native `loadstring` gives, down to the exact line. |
 | 🔒 **Sandboxed globals** | Each script gets its own environment. Built-ins are frozen behind a locked metatable, so one script cannot tamper with the next. |

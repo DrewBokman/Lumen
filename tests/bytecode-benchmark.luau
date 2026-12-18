@@ -375,7 +375,7 @@ end)
 row("That `Lumen.luau` running fib(18)", "Large code", function(r)
 	return r.guestRunMs
 end)
-row(("Tests passed (out of %d)"):format(#CASES), "Behaviour", function(r)
+row(("Lumen's own test snippets passed (out of %d)"):format(#CASES), "Behaviour", function(r)
 	return r.passed
 end)
 row("Deepest recursion", "Behaviour", function(r)
@@ -397,7 +397,7 @@ for _, r in rows do
 	table.insert(lines, "| " .. r.label .. " | " .. table.concat(cells, " | ") .. " |")
 end
 print("\n" .. table.concat(lines, "\n"))
-print(("\n_Times in milliseconds, best of 3 (5 for loading), interpreted. Every column but the last runs the same Luau bytecode (version 6, from LumenLuau). Compiling uses each runner's own compiler: native Luau's, LumenLuau's, and for Fiu the faster of LuauVM's and vLuau's._"))
+print(("\n_Times in milliseconds, best of 3 (5 for loading), interpreted. Every column but the last runs the same Luau bytecode (version 6, from LumenLuau). Compiling uses each runner's own compiler: native Luau's, LumenLuau's, and for Fiu the faster of LuauVM's and vLuau's. Tests are the snippets in `tests/cases.luau`: Lumen's own tests, which emphasise what it was built to match, so they favour LumenVM._"))
 for _, r in rows do
 	if r.fiuCompilers then
 		print(("%s, Fiu's compilers: LuauVM %s ms, vLuau %s ms"):format(r.label, ms(r.fiuCompilers.LuauVM), ms(r.fiuCompilers.vLuau)))

@@ -16,12 +16,13 @@ page covers how to use each one and how each works, down to the byte.
 | **Make it with** | `Lumen.toBytecode` | `LumenLuau.compile`, `luau-compile --binary`, Lune's `luau.compile` |
 | **Load it with** | `Lumen` | `LumenLuau`, `LumenVM`, native `luau_load` |
 | **Signature** | starts with `"\27LSB"` | starts with a version byte (3–14) |
-| **Size** (1,050-line script) | **36 KB** | 54 KB |
-| **Load time** (same script) | 20 ms | **5.0 ms** |
-| **Running speed** | fastest | about 1.4× slower |
+| **Size** (1,050-line script) | **36 KB** | 52 KB |
+| **Load time** (same script) | 13 ms | **5.3 ms** |
+| **Memory a loaded copy keeps** | 1,351 KB from source | 757 KB, 2,170 KB once run |
+| **Running speed** | fastest | about 1.5× slower |
 | **Portable to other tools** | no | yes |
 
-![Bar chart: getting the script ready. Lumen from source 35 ms, Lumen loading Lumen bytecode 20 ms, LumenLuau from source 55 ms, LumenLuau loading Luau bytecode 5.0 ms, Adonis from source 82 ms.](https://raw.githubusercontent.com/DrewBokman/Lumen/main/wiki/images/ready.svg)
+![Bar chart: getting the script ready. Lumen from source 23 ms, Lumen loading Lumen bytecode 13 ms, LumenLuau from source 45 ms, LumenLuau loading Luau bytecode 5.3 ms, Adonis from source 65 ms.](https://raw.githubusercontent.com/DrewBokman/Lumen/main/wiki/images/ready.svg)
 
 > [!NOTE]
 > Bytecode only changes how long a script takes to **get ready**. It never

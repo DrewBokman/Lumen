@@ -9,7 +9,12 @@ Everything Lumen can do, in one place. For how each part works, see
 
 ## Language
 
-Lumen accepts all of **Lua 5.1** plus modern **Luau** syntax.
+Lumen accepts all of **Lua 5.1** plus modern **Luau** syntax. Lumen and
+LumenLite take any script of that syntax that native Luau compiles (apart
+from [extremely deep nesting](Limits#extremely-deep-nesting));
+LumenLuau, which compiles to Luau bytecode, refuses a few extreme scripts
+that native Luau compiles, such as comparisons nested more than 127 deep (see
+[Limits](Limits#register-limit-lumenluau-only)).
 
 ### Lua 5.1
 
@@ -144,8 +149,10 @@ See [Bytecode](Bytecode).
 Lumen is tested to behave like native Luau, not just to run the same
 programs:
 
-- **Same results** on all 126 conformance snippets, in every module, in a
-  plain and a Roblox-like environment.
+- **Same results** on all 126 snippets in `tests/cases.luau`, in every
+  module, in a plain and a Roblox-like environment. They are Lumen's own
+  tests, so they emphasise what it was built for; on Luau's own conformance
+  suite Lumen passes 33 of 36 files (see [Comparison](Comparison)).
 - **Same evaluation order**: operands left to right, method lookup after
   arguments, assignment targets before values.
 - **Same `..` semantics**: whole chains joined in one step from the right,
@@ -166,10 +173,12 @@ programs:
 
 ## Performance
 
-- Compiles about **2.3×** faster than Yueliang, and about **24×** faster than the
+- Compiles about **2.8×** faster than Yueliang, and **36–54×** faster than the
   real Luau compiler transpiled to Luau.
-- Runs about **4×** faster than FiOne overall; LumenVM runs Luau bytecode about **4×**
-  faster than Fiu and loads it about **2×** faster.
+- Runs about **5×** faster than FiOne overall; LumenVM runs Luau bytecode about **4.5×**
+  faster than Fiu and loads it **1.4–1.7×** faster.
+- A required Lumen keeps about **0.5 MB** of memory, and a loaded 1,050-line
+  script about 1.4 MB (see [Performance](Performance#memory)).
 - Zero-cost error locations: nothing extra runs until an error is raised.
 - About **10,000** calls of recursion depth (Yueliang + FiOne: ~6,600).
 
@@ -218,7 +227,8 @@ CI runs the conformance and malformed-bytecode suites, and checks that
 | Reusable compiled proto | ✅ | ✅ | (bytecode) | (bytecode) |
 | Sandbox, `getfenv`/`setfenv`, `debug` stand-ins | ✅ | ✅ | ✅ | ✅ |
 | Accepts > 255 registers per function | ✅ | ✅ | – (as native) | – |
-| Relative running speed | fastest | fastest | ~1.4× slower | ~1.4× slower |
+| Compiles every script native Luau compiles | ✅ | ✅ | – (a few extreme shapes: see [Limits](Limits#register-limit-lumenluau-only)) | (no compiler) |
+| Relative running speed | fastest | fastest | ~1.5× slower | ~1.4× slower (with `-O2` bytecode) |
 
 ---
 

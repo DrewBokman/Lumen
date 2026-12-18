@@ -832,13 +832,13 @@ aftman.toml          the pinned Lune version
 
 | Decision | Gain | Cost |
 |---|---|---|
-| Closures instead of a decode loop | 4–7× faster than FiOne | more memory per loaded script (one closure per node) |
+| Closures instead of a decode loop | about 5× faster than FiOne (2.7–11× by workload) | more memory per loaded script (one closure per node): 1,351 KB for a 1,050-line script, against 757 KB in LumenVM before it runs ([Performance](Performance#memory)) |
 | Resolving names at parse time | locals are a single table index | none at run time; the bytecode stores slots |
 | Boxing only captured locals | uncaptured locals cost one index | the parser must track `captured` across functions |
 | Two Luau frames per script call | `xpcall` only at the host boundary, accurate errors | ~10,000-deep recursion vs native ~20,000 |
 | `SITES` + stack walk for errors | zero run-time cost | a walk up the stack when an error is raised |
-| Lazy translation in LumenVM | Luau bytecode loads ~3× faster than Lumen bytecode | the first call of each function pays for it |
-| Registers in a table (LumenVM) | runs any Luau bytecode | ~1.4× slower than Lumen's direct slot reads |
+| Lazy translation in LumenVM | Luau bytecode loads ~2.5× faster than Lumen bytecode | the first call of each function pays for it, and its closures stay (2,170 KB once the 1,050-line script has run every function) |
+| Registers in a table (LumenVM) | runs any Luau bytecode | ~1.5× slower than Lumen's direct slot reads |
 | Pre-sized table templates | native `pairs` order, no regrowing | a template kept per constructor |
 
 ---

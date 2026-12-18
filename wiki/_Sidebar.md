@@ -9,6 +9,7 @@
 **Reference**
 - 📖 [API Reference](API-Reference)
 - 🔒 [Environments & Sandboxing](Environments-and-Sandboxing)
+- ⏱️ [Stopping Scripts](Stopping-Scripts)
 - 📦 [Bytecode](Bytecode)
 
 **Deep dive**

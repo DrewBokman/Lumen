@@ -52,6 +52,7 @@ nav:
       - Features: Features.md
       - Choosing a Module: Choosing-a-Module.md
       - Environments & Sandboxing: Environments-and-Sandboxing.md
+      - Stopping Scripts: Stopping-Scripts.md
       - Bytecode: Bytecode.md
   - Reference:
       - API Reference: API-Reference.md

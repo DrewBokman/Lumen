@@ -43,11 +43,22 @@
 
 local LumenVM = {}
 
+-- Every global this module reads after it has loaded, read once here. A
+-- module can share its environment with other code (in Lune, with the
+-- script that required it), and a script that gets hold of the real
+-- getfenv or setfenv could change that environment. These locals keep
+-- LumenVM, its sandbox and its limits working whatever happens to it later.
+-- (tests/isolation.luau checks that no function here reads a global.)
+local type, typeof, error, pcall, xpcall, select, tostring, tonumber =
+	type, typeof, error, pcall, xpcall, select, tostring, tonumber
+local rawget, rawset, rawequal, rawlen, next, pairs, ipairs, assert =
+	rawget, rawset, rawequal, rawlen, next, pairs, ipairs, assert
+local setmetatable, getmetatable, gcinfo = setmetatable, getmetatable, gcinfo
+local string, table, math, coroutine, os, debug, buffer, bit32, utf8 =
+	string, table, math, coroutine, os, debug, buffer, bit32, utf8
+
 local band, rshift = bit32.band, bit32.rshift
 local pack, unpack, move, create, clone = table.pack, table.unpack, table.move, table.create, table.clone
-local select, type, typeof, tonumber, error, xpcall, next =
-	select, type, typeof, tonumber, error, xpcall, next
-local getmetatable, setmetatable, rawget, rawset = getmetatable, setmetatable, rawget, rawset
 local format, sub, find, match = string.format, string.sub, string.find, string.match
 local info = debug.info
 local readu8, readu32, readi32, readf32, readf64, readstring =
@@ -281,7 +292,9 @@ local CLASS_RUNTIME_KEY = "\0Lumen class runtime"
 local CLASS_CELL_PREFIX = "\0Lumen class cell "
 local CLASS_RUNTIME
 
-local function readBytecode(data: string, chunk: string)
+-- `tick` and `done` come from a limiter (see newFunction and buildRegions),
+-- or are nil.
+local function readBytecode(data: string, chunk: string, tick, done)
 	local buf = buffer.fromstring(data)
 	local size = buffer.len(buf)
 	local pos = 0
@@ -366,6 +379,8 @@ local function readBytecode(data: string, chunk: string)
 		local protoStart = pos
 		local p = {
 			chunk = chunk,
+			tick = tick,
+			done = done,
 			maxStack = u8(),
 			numParams = u8(),
 			nups = u8(),
@@ -609,12 +624,16 @@ end
 
 local ENV_SENTINEL, INFO_SENTINEL = {}, {}
 local translate, buildRegions -- section 3
+local adoptEnv -- adoptEnvironment, from the sandbox code below
 
 -- Makes the Luau function for one closure of proto `p`. `cl` holds its
 -- upvalues, then its environment.
 local function newFunction(p, cl)
 	local ops = p.ops or translate(p)
 	local frame = p.frame -- an empty frame with room for every register: growing one costs more than copying it
+	-- How a call from outside the script finishes: with a limiter, a stop the
+	-- script caught is raised again on the way out.
+	local done = p.done or finish
 	local numParams, isVararg = p.numParams, p.isVararg
 	local envIndex = p.nups + 1
 	local entry
@@ -655,12 +674,13 @@ local function newFunction(p, cl)
 		if (...) == ENV_SENTINEL then -- getfenv / setfenv on this function
 			local _, newEnv = ...
 			if newEnv ~= nil then
-				cl[envIndex] = newEnv
+				-- As Lumen does: an environment holding the built-ins gets the stand-ins.
+				cl[envIndex] = adoptEnv(newEnv)
 			end
 			return cl[envIndex]
 		end
 		CALLEE = entry
-		return finish(xpcall(entry, locateError, ...))
+		return done(xpcall(entry, locateError, ...))
 	end
 	return entry
 end
@@ -807,6 +827,8 @@ local function frameAtLevel(level)
 end
 
 --#include Sandbox.luau
+
+adoptEnv = adoptEnvironment
 
 -- Classes. LumenLuau compiles class syntax to ordinary bytecode that calls
 -- CLASS_RUNTIME, which a LOADK of the string CLASS_RUNTIME_KEY gives it; a
@@ -1074,6 +1096,14 @@ local function sequence(fns, from, to)
 	elseif count == 6 then
 		return function(s) f1(s) f2(s) f3(s) f4(s) f5(s) return f6(s) end
 	end
+	if count > 48 then
+		-- A long block (a big table constructor, generated code) as a tree:
+		-- as a chain, its depth would grow with its length and run out of
+		-- stack, both here and when it runs.
+		local middle = from + (count // 2)
+		local first, second = sequence(fns, from, middle - 1), sequence(fns, middle, to)
+		return function(s) first(s) return second(s) end
+	end
 	local rest = sequence(fns, from + 6, to)
 	return function(s) f1(s) f2(s) f3(s) f4(s) f5(s) f6(s) return rest(s) end
 end
@@ -1311,7 +1341,7 @@ local MAX_REGION_DEPTH = 12 -- each level of nesting is one more Luau call while
 	it (a negative number when the function returns), so a loop or an `if`
 	runs without going back to the dispatch loop.
 ]]
-function buildRegions(ops, n, entry, fixed, successors, numericLoops, calls)
+function buildRegions(ops, n, entry, fixed, successors, numericLoops, calls, tick)
 	-- Which instructions run, and how many places lead to each.
 	local preds, reached, stack = {}, { [entry] = true }, { entry }
 	while #stack > 0 do
@@ -1327,7 +1357,30 @@ function buildRegions(ops, n, entry, fixed, successors, numericLoops, calls)
 			end
 		end
 	end
+	-- With a limiter, `tick` runs first in every block that starts the
+	-- function or that a jump goes back to: every cycle through the code has
+	-- an edge to an instruction at or before its own, so every loop turn and
+	-- every call checks the limiter, without an extra Luau stack frame.
+	local headers = nil
+	if tick then
+		headers = { [entry] = true }
+		for index in reached do
+			local outs = successors[index] or (if fixed[index] then { fixed[index] } else nil)
+			if outs then
+				for _, target in outs do
+					if target <= index then
+						headers[target] = true
+					end
+				end
+			end
+		end
+	end
 	local leaders = { [entry] = true }
+	if headers then
+		for index in headers do
+			leaders[index] = true
+		end
+	end
 	for index in reached do
 		if (preds[index] or 0) ~= 1 then
 			leaders[index] = true
@@ -1351,6 +1404,9 @@ function buildRegions(ops, n, entry, fixed, successors, numericLoops, calls)
 			continue
 		end
 		local fns, count, index = {}, 0, leader
+		if headers and headers[leader] then
+			fns[1], count = tick, 1
+		end
 		while true do
 			count += 1
 			fns[count] = ops[index]
@@ -1852,8 +1908,8 @@ translate = function(p)
 		elseif op == OP.GETTABLEKS or op == OP.GETUDATAKS then
 			local key = k[(if op == OP.GETUDATAKS then band(aux, 0xffff) else aux) + 1]
 			local ra2, key2, after = fieldAfter(i + 2, a, i)
-			if key == "getfenv" or key == "setfenv" then
-				-- env.getfenv, _G.setfenv: the stand-ins, as for the bare names.
+			if FENV_NAMES[key] then
+				-- env.getfenv, _G.debug: the stand-ins, as for the bare names.
 				fn = function(s) s[ra] = adapt(key, s[rb][key]) return nxt end
 			elseif ra2 then -- `a.b.c`
 				fn = function(s) local v = s[rb][key] s[ra] = v s[ra2] = v[key2] return after end
@@ -2284,12 +2340,24 @@ translate = function(p)
 			ops[index] = auxSlot
 		end
 	end
-	local blocks = buildRegions(ops, n, resolve(1), fixed, successors, numericLoops, calls)
+	local tick = p.tick
+	local blocks = buildRegions(ops, n, resolve(1), fixed, successors, numericLoops, calls, tick)
 	-- An index that only leads elsewhere runs what it leads to. A jump to
 	-- itself (`while true do end`) keeps going round.
 	for index in alias do
 		local target = resolve(index)
-		blocks[index] = if alias[target] then function() return target end else blocks[target]
+		if not alias[target] then
+			blocks[index] = blocks[target]
+		elseif tick then
+			blocks[index] = function()
+				tick()
+				return target
+			end
+		else
+			blocks[index] = function()
+				return target
+			end
+		end
 	end
 	local frame = create(p.maxStack + R, nil)
 	frame[1], frame[2], frame[3], frame[4] = false, false, 0, false
@@ -2304,13 +2372,13 @@ end
 
 local DEFAULT_GLOBALS = {
 	-- Luau standard library
-	assert = assert, error = error, getmetatable = getmetatable, ipairs = ipairs,
+	assert = assert, error = adapt("error", error), getmetatable = getmetatable, ipairs = ipairs,
 	next = next, pairs = pairs, pcall = pcall, print = print, rawequal = rawequal,
 	rawget = rawget, rawlen = rawlen, rawset = rawset, select = select,
 	setmetatable = setmetatable, tonumber = tonumber, tostring = tostring,
 	type = type, typeof = typeof, unpack = unpack, xpcall = xpcall,
 	newproxy = newproxy, gcinfo = gcinfo, _VERSION = _VERSION,
-	bit32 = bit32, buffer = buffer, coroutine = coroutine, debug = debug,
+	bit32 = bit32, buffer = buffer, coroutine = coroutine, debug = adapt("debug", debug),
 	math = math, os = os, string = string, table = table, utf8 = utf8, vector = vector,
 
 	-- Roblox
@@ -2333,7 +2401,8 @@ local DEFAULT_GLOBALS = {
 	RotationCurveKey = RotationCurveKey, Path2DControlPoint = Path2DControlPoint,
 	SecurityCapabilities = SecurityCapabilities,
 
-	-- Script-aware stand-ins with no access to host environments.
+	-- Script-aware stand-ins with no access to host environments (error and
+	-- debug above are script-aware too, so `getfenv().debug` is `debug`).
 	getfenv = getfenvStandIn(nil),
 	setfenv = setfenvStandIn(nil),
 }
@@ -2346,22 +2415,46 @@ local function newDefaultEnvironment()
 	return setmetatable({}, { __index = DEFAULT_GLOBALS, __metatable = "The metatable is locked" })
 end
 
+local LOAD_OPTIONS = { chunkName = "name", limiter = "limiter", maxBytecodeLength = "length" }
+
 --[[
-	LumenVM.load(bytecode, env?, chunkName?) -> function | nil, errorMessage
+	LumenVM.load(bytecode, env?, chunkName?, options?) -> function | nil, errorMessage
 
 	Loads Luau bytecode (a string) and returns the main function. Global
 	reads and writes go to `env`; without one, the script gets its own
 	table that reads the standard globals. `chunkName` names the script in
 	error messages, as for loadstring: "=Name" gives `Name:3:`, anything
 	else `[string "Name"]:3:`.
+
+	`options` (which may also take chunkName's place) is a table of:
+	  chunkName          as above
+	  limiter            from LumenVM.newLimiter: stops the script when it
+	                     runs too long or uses too much memory, or when the
+	                     host cancels it
+	  maxBytecodeLength  refuse bytecode longer than this many bytes
 ]]
-function LumenVM.load(bytecode: string, env: { [any]: any }?, chunkName: string?)
+function LumenVM.load(bytecode: string, env: { [any]: any }?, chunkName: (string | { [string]: any })?, options: { [string]: any }?)
 	if type(bytecode) ~= "string" then
 		return nil, "bytecode must be a string, got " .. typeof(bytecode)
 	end
-	local chunk = chunkId(chunkName or "LumenVM")
+	local name, opts, limitState, err = readOptions(chunkName, options, LOAD_OPTIONS)
+	if err then
+		return nil, err
+	end
+	local chunk = chunkId(name or "LumenVM")
+	local maxLength = opts and opts.maxBytecodeLength
+	if maxLength and #bytecode > maxLength then
+		return nil, format("%s: bytecode is longer than the limit of %d bytes", chunk, maxLength)
+	end
+	local tick, done
+	if limitState then
+		tick = newTick(limitState)
+		done = function(...)
+			return reraise(limitState, finish(...))
+		end
+	end
 	local ok, main, compileError = pcall(function()
-		local main, compileError = readBytecode(bytecode, chunk)
+		local main, compileError = readBytecode(bytecode, chunk, tick, done)
 		if main and not main.ops then
 			translate(main) -- now, so that a problem in it is a load error
 		end
@@ -2371,6 +2464,13 @@ function LumenVM.load(bytecode: string, env: { [any]: any }?, chunkName: string?
 		local message = tostring(main)
 		if find(message, "out of bounds", 1, true) then
 			message = "truncated bytecode"
+		elseif find(message, "stack overflow", 1, true) then
+			message = "nested too deeply"
+		end
+		-- Not "LumenVM:123: ...": the position is this module's.
+		local prefix = MODULE_SOURCE .. ":"
+		if sub(message, 1, #prefix) == prefix then
+			message = string.gsub(sub(message, #prefix + 1), "^%d+: ", "")
 		end
 		return nil, chunk .. ": invalid bytecode: " .. message
 	elseif main == nil then
@@ -2379,6 +2479,14 @@ function LumenVM.load(bytecode: string, env: { [any]: any }?, chunkName: string?
 	local cl = { adoptEnvironment(env or newDefaultEnvironment()) }
 	return newFunction(main, cl)
 end
+
+--[[
+	LumenVM.newLimiter(options?) -> limiter
+
+	Makes a limiter for LumenVM.load's options. The same as Lumen.newLimiter
+	(see Lumen.luau), and a limiter from either works with both.
+]]
+LumenVM.newLimiter = newLimiter
 
 --[[
 	LumenVM.getfenv(fn) -> environment
@@ -2403,8 +2511,10 @@ function LumenVM.setfenv(fn, env)
 	return fn
 end
 
-return setmetatable(LumenVM, {
-	__call = function(_, bytecode, env, chunkName)
-		return LumenVM.load(bytecode, env, chunkName)
+-- Frozen, so that code given the module cannot replace its functions for
+-- everyone else.
+return table.freeze(setmetatable(LumenVM, {
+	__call = function(_, bytecode, env, chunkName, options)
+		return LumenVM.load(bytecode, env, chunkName, options)
 	end,
-})
+}))

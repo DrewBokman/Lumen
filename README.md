@@ -213,6 +213,63 @@ hand-made bytecode to keep it that way. Bytecode that holds a compile error
 (version byte 0) returns that error, as `loadstring` does. Bytecode can do
 anything a script could: treat it like source code from the same sender.
 
+### Stopping a script: limits and cancellation
+
+Every module can stop a script that runs too long, uses too much memory, or
+that you cancel. Make a limiter and pass it in the options, which go after
+the chunk name (or in its place):
+
+```lua
+local limiter = Lumen.newLimiter({
+	steps = 1e7,       -- checks allowed: one per function call and one per loop turn
+	timeout = 2,       -- seconds, from the script's first check
+	memoryKB = 65536,  -- how far the Luau heap may grow while it runs (approximate)
+	checkEvery = 256,  -- checks between looks at the clock, the heap and onCheck
+	onCheck = nil,     -- function(limiter): return a value to stop with it
+})
+
+local fn, err = Lumen(source, env, "MyScript", { limiter = limiter })
+local ok, err = pcall(fn) -- err: "Script exhausted its execution budget"
+
+limiter:cancel("Kicked")  -- from anywhere: the script stops at its next check, for good
+limiter:status()          -- nil, "steps", "timeout", "memory", "check" or "cancelled"
+limiter:stepsUsed()
+limiter:reset()           -- refill the budget and restart the clock (not after cancel)
+```
+
+Every field is optional: `Lumen.newLimiter()` only lets you cancel. The
+same limiter works with `Lumen.load`, `LumenLite`, `LumenLuau` and
+`LumenVM`, and one limiter can govern several scripts, in any of them, from
+one budget. The errors are plain strings (`"Script exhausted its execution
+budget"`, `"Script timeout: exhausted allowed execution time"`, `"not
+enough memory"`, the reason given to `cancel` or `"Script cancelled"`), so
+check `limiter:status()` rather than the message: a script can raise the
+same string itself.
+
+A script cannot get past a stop. `pcall` in the script catches it, but the
+next check stops the script again, and a script function that returns
+normally to your code after catching it raises it there. It stops in loops
+of every kind, in recursion, and in callbacks such as a `table.sort`
+comparator or a `__index` function. What a limiter cannot do is listed in
+[SECURITY.md](SECURITY.md#what-limits-cannot-do).
+
+Without a limiter, Lumen makes exactly the code it made before limits
+existed, so unlimited scripts run as fast as ever. With one, each function
+call and each loop turn costs one more small call: about 15 to 25% on code
+that calls functions, up to about 60% on the tightest arithmetic loops.
+
+Two options limit what is loaded at all: `maxSourceLength` refuses source
+longer than that many bytes, before parsing it, and `maxBytecodeLength`
+does the same for bytecode:
+
+```lua
+local fn, err = Lumen(source, env, { chunkName = "=Chat", maxSourceLength = 10000 })
+-- nil, "Chat: source is longer than the limit of 10000 bytes"
+```
+
+An unknown option is refused (`nil, "unknown option limitter"`) rather than
+ignored, so a misspelt `limiter` cannot run a script without limits.
+
 LumenVM's limits, besides those of Lumen below that are about the stack:
 - `NATIVECALL` and the experimental class instructions are refused: Luau's
   compiler emits them only with native code generation or experimental
@@ -406,6 +463,8 @@ Then, from the repository root:
 
 ```sh
 lune run tests/conformance
+lune run tests/limits      # limiters, cancellation and compile limits, in every module
+lune run tests/isolation   # what a script can and cannot reach, in four kinds of environment
 ```
 
 ```
@@ -487,11 +546,13 @@ GitHub Actions: run it locally.
 - A runtime error in an expression spanning several lines can name a line
   next to the one native Luau would name.
 - When you pass your own environment, `getfenv`, `setfenv`, `error` and
-  `debug` are replaced by script-aware versions. If the environment table
-  holds the built-ins itself, they are swapped inside that table, so that
-  `_G.getfenv` or walking the table finds the right ones. A script that
-  reaches the built-ins some other way (through `__index` and a computed
-  name, say) gets the real ones, which describe this module.
+  `debug` are replaced by script-aware versions. They are put in the
+  environment table itself, whether it holds the built-ins or reaches them
+  through `__index`, so that `_G.getfenv`, `getfenv()[name]` and walking the
+  table all find the script-aware ones: `rawget(getfenv(), "debug")` is
+  therefore not nil, as it would be natively. A frozen environment cannot
+  take them: a script reading one of these four from it with a name made at
+  run time gets the real one, which describes this module.
 - On a coroutine that died from an error, `debug.info(co, level, "f")`
   returns nil once nothing else holds that function; native Luau keeps it
   for as long as the coroutine exists. Names, sources and lines are kept.

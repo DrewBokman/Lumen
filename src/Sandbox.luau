@@ -64,6 +64,7 @@ local function framePosition(frame)
 	end
 	local name, chunkName = frame.name, frame.chunkName
 	if chunkName == nil then
+		local _
 		name, _, _, _, chunkName = scriptInfo(frame.fn)
 	end
 	local line = frame.line
@@ -466,14 +467,28 @@ end
 
 local FENV_NAMES = { getfenv = true, setfenv = true, error = true, debug = true }
 
--- Environments that hold the built-ins themselves (read as `_G.getfenv`,
--- or by walking the table) get the stand-ins in their place.
+-- Environments that hold the built-ins get the stand-ins in their place,
+-- so that no way of reading the table (`_G.getfenv`, a key made at run
+-- time, walking it) gives a script the real ones. That includes built-ins
+-- the table only reaches through its metatable, as in the usual
+-- `setmetatable({}, { __index = getfenv() })`: the stand-in goes in the
+-- table itself, where it hides the real one. (The stand-ins act as the
+-- built-ins do for any caller that is not a script, the host included.)
+-- A frozen environment cannot take them: see SECURITY.md.
+local function readInherited(env, name)
+	return env[name]
+end
+
 local function adoptEnvironment(env)
 	if type(env) ~= "table" or table.isfrozen(env) then
 		return env
 	end
 	for name in FENV_NAMES do
 		local value = rawget(env, name)
+		if value == nil then
+			local ok, inherited = pcall(readInherited, env, name)
+			value = if ok then inherited else nil
+		end
 		if value ~= nil then
 			local standIn = adapt(name, value)
 			if standIn ~= value then
@@ -1026,4 +1041,288 @@ local function classGlobal(name, value)
 		return swapped
 	end
 	return value
+end
+
+--------------------------------------------------------------------------------
+-- Execution limits
+--------------------------------------------------------------------------------
+--[[
+	A limiter stops a script that runs too long, uses too much memory, or
+	that the host cancels. The engines compile a check (a "tick") into every
+	script function's start and every loop's turn, but only for a load that
+	was given a limiter: without one, the code they make is the same as it
+	would be with no limiter support at all.
+
+	A tick costs one decrement. Every `checkEvery` ticks it takes the slow
+	path, limitReached, which looks at the clock, the heap and onCheck.
+	Once a limiter has stopped a script, every later tick stops it again,
+	so a script cannot catch the error with pcall and carry on, and a
+	script function called from the host that returns normally after
+	catching it still raises it there (reraise).
+
+	The limiter's state is a table under the key LIMITER_TAG, the same in
+	Lumen and LumenVM, so one limiter can govern loads in both.
+]]
+local LIMITER_TAG = "LumenLimiter/1"
+local newLimiter, limiterOf, newTick, reraise, readOptions
+
+do
+	local clock = os.clock
+	local floor, huge = math.floor, math.huge
+	local freeze = table.freeze
+
+	local STEPS_MESSAGE = "Script exhausted its execution budget"
+	local TIMEOUT_MESSAGE = "Script timeout: exhausted allowed execution time"
+	local MEMORY_MESSAGE = "not enough memory"
+	local CANCEL_MESSAGE = "Script cancelled"
+
+	local function stopWith(state, reason, value)
+		state.stopped, state.reason, state.left, state.granted = value, reason, 0, 0
+		error(value, 0)
+	end
+
+	-- A tick found its slice used up: start the clock and the memory baseline
+	-- on the first tick, then check every limit and grant the next slice.
+	local function limitReached(state)
+		if state.reason ~= nil then
+			state.left, state.granted = 0, 0
+			error(state.stopped, 0)
+		end
+		if not state.started then
+			state.started = true
+			if state.timeout then
+				state.deadline = clock() + state.timeout
+			end
+			if state.memoryKB then
+				state.baseline = gcinfo()
+			end
+		end
+		state.used += state.granted -- the previous slice was spent
+		state.granted = 0
+		local steps = state.steps
+		if steps and state.used + 1 > steps then
+			stopWith(state, "steps", STEPS_MESSAGE)
+		end
+		if state.deadline and clock() >= state.deadline then
+			stopWith(state, "timeout", TIMEOUT_MESSAGE)
+		end
+		if state.memoryKB and gcinfo() - state.baseline > state.memoryKB then
+			stopWith(state, "memory", MEMORY_MESSAGE)
+		end
+		local onCheck = state.onCheck
+		if onCheck then
+			local value = onCheck(state.owner)
+			if value ~= nil and value ~= false then
+				stopWith(state, "check", value)
+			end
+		end
+		local grant = state.every
+		if steps and steps - state.used < grant then
+			grant = steps - state.used
+		end
+		state.granted, state.left = grant, grant - 1 -- this tick is the first of the slice
+	end
+
+	-- The check an engine compiles into a limited load. Returns nil, which a
+	-- Lumen statement uses to mean "carry on".
+	function newTick(state)
+		return function()
+			local left = state.left - 1
+			state.left = left
+			if left < 0 then
+				limitReached(state)
+			end
+			return nil
+		end
+	end
+
+	-- Wraps what a script function returns to the host: if the script caught
+	-- a stop and finished normally, the host still gets the error.
+	function reraise(state, ...)
+		if state.reason ~= nil then
+			error(state.stopped, 0)
+		end
+		return ...
+	end
+
+	local function stepsUsed(state)
+		return state.used + state.granted - state.left
+	end
+
+	local function stateOf(self, method)
+		local state = if type(self) == "table" then rawget(self, LIMITER_TAG) else nil
+		if type(state) ~= "table" then
+			error(format("bad self to '%s' (limiter expected, got %s)", method, typeof(self)), 3)
+		end
+		return state
+	end
+
+	local METHODS = freeze({
+		-- Stops the script at its next check, for good: reset() does not undo it.
+		cancel = function(self, reason)
+			local state = stateOf(self, "cancel")
+			if state.final then
+				return
+			end
+			state.used = stepsUsed(state)
+			state.granted, state.left = 0, 0
+			state.stopped = if reason == nil then CANCEL_MESSAGE else reason
+			state.reason, state.final = "cancelled", true
+		end,
+		-- Refills the step budget, restarts the clock and retakes the memory
+		-- baseline, and lets a script stopped by one of those run again.
+		reset = function(self)
+			local state = stateOf(self, "reset")
+			if state.final then
+				return
+			end
+			state.used, state.granted, state.left = 0, 0, 0
+			state.started, state.deadline, state.baseline = false, nil, nil
+			state.stopped, state.reason = nil, nil
+		end,
+		-- Why the script was stopped: nil, "steps", "timeout", "memory",
+		-- "check" or "cancelled".
+		status = function(self)
+			return stateOf(self, "status").reason
+		end,
+		-- How many checks have run: one per script function call and one per
+		-- loop turn.
+		stepsUsed = function(self)
+			return stepsUsed(stateOf(self, "stepsUsed"))
+		end,
+	})
+	local LIMITER_META = freeze({
+		__index = METHODS, -- frozen, as is this table and every limiter
+		__tostring = function()
+			return "Limiter"
+		end,
+	})
+
+	local OPTIONS = { steps = true, timeout = true, memoryKB = true, checkEvery = true, onCheck = true }
+
+	local function badOption(message)
+		error("bad argument #1 to 'newLimiter' (" .. message .. ")", 3)
+	end
+
+	local function positiveInteger(value)
+		return type(value) == "number" and value >= 1 and floor(value) == value
+	end
+
+	--[[
+		newLimiter(options?) -> limiter
+
+		options:
+		  steps       checks allowed: one per script function call and one per
+		              loop turn. Unlimited if left out.
+		  timeout     seconds (os.clock) from the script's first check after the
+		              limiter was made or reset, time spent yielded included.
+		  memoryKB    how far the Luau heap (gcinfo) may grow past what it was at
+		              that first check. Approximate: see the README's Limits.
+		  checkEvery  checks between looks at the clock, heap and onCheck
+		              (1 to 65536, default 256). Lower stops sooner, costs more.
+		  onCheck     function(limiter) called on those looks: return anything
+		              but nil or false to stop the script with that value.
+		With no options it only lets the host cancel.
+	]]
+	function newLimiter(options)
+		if options == nil then
+			options = {}
+		elseif type(options) ~= "table" then
+			error("bad argument #1 to 'newLimiter' (table expected, got " .. typeof(options) .. ")", 2)
+		end
+		for key in options do
+			if not OPTIONS[key] then
+				badOption("unknown option " .. tostring(key))
+			end
+		end
+		local steps, timeout, memoryKB = options.steps, options.timeout, options.memoryKB
+		local every, onCheck = options.checkEvery, options.onCheck
+		if steps ~= nil and not positiveInteger(steps) then
+			badOption("steps must be a positive integer")
+		end
+		if timeout ~= nil and not (type(timeout) == "number" and timeout > 0 and timeout == timeout) then
+			badOption("timeout must be a positive number of seconds")
+		end
+		if memoryKB ~= nil and not (type(memoryKB) == "number" and memoryKB > 0 and memoryKB == memoryKB) then
+			badOption("memoryKB must be a positive number")
+		end
+		if every ~= nil and not (positiveInteger(every) and every <= 65536) then
+			badOption("checkEvery must be an integer from 1 to 65536")
+		end
+		if onCheck ~= nil and type(onCheck) ~= "function" then
+			badOption("onCheck must be a function")
+		end
+		local state = {
+			steps = if steps == huge then nil else steps,
+			timeout = timeout,
+			memoryKB = memoryKB,
+			every = every or 256,
+			onCheck = onCheck,
+			used = 0,
+			granted = 0,
+			left = 0,
+			started = false,
+			final = false,
+		}
+		local limiter = setmetatable({ [LIMITER_TAG] = state }, LIMITER_META)
+		state.owner = limiter
+		return freeze(limiter)
+	end
+
+	-- The state of `limiter`, for an engine's load: nil for no limiter, or
+	-- nil and a message for something that is not one.
+	function limiterOf(limiter)
+		if limiter == nil then
+			return nil
+		end
+		local state = if type(limiter) == "table" then rawget(limiter, LIMITER_TAG) else nil
+		if type(state) ~= "table" then
+			return nil, "options.limiter must come from newLimiter"
+		end
+		return state
+	end
+
+	--[[
+		The options of a public function. `chunkName` may be the options table
+		itself, as LumenLuau.compile has always allowed. `known` maps each
+		option the function takes to its kind: "name", "limiter", "length" (a
+		positive integer) or "any" (checked by the caller). Returns the chunk
+		name, the options (or nil) and the limiter's state (or nil); or nil,
+		nil, nil and a message. Unknown keys are refused: a misspelt `limiter`
+		would otherwise run the script with no limits.
+	]]
+	function readOptions(chunkName, options, known)
+		if type(chunkName) == "table" and options == nil then
+			chunkName, options = nil, chunkName
+		end
+		if options == nil then
+			return chunkName, nil, nil
+		elseif type(options) ~= "table" then
+			return nil, nil, nil, "options must be a table, got " .. typeof(options)
+		end
+		local state
+		for key, value in options do
+			local kind = known[key]
+			if kind == nil then
+				return nil, nil, nil, "unknown option " .. tostring(key)
+			elseif kind == "name" then
+				if type(value) ~= "string" then
+					return nil, nil, nil, key .. " must be a string, got " .. typeof(value)
+				elseif chunkName == nil then
+					chunkName = value
+				end
+			elseif kind == "length" then
+				if not positiveInteger(value) then
+					return nil, nil, nil, key .. " must be a positive integer"
+				end
+			elseif kind == "limiter" then
+				local err
+				state, err = limiterOf(value)
+				if err then
+					return nil, nil, nil, err
+				end
+			end
+		end
+		return chunkName, options, state
+	end
 end

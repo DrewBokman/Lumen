@@ -46,9 +46,19 @@ local env = setmetatable({ player = somePlayer }, { __index = _G })
 ```
 
 When you pass your own environment, `getfenv`, `setfenv`, `error` and `debug`
-are replaced with **script-aware versions**. If the environment table holds the
-built-ins itself, they are swapped inside that table, so `_G.getfenv` or
-walking the table finds the right ones.
+are replaced with **script-aware versions**, put in the environment table
+itself, whether it holds the built-ins or reaches them through `__index`. So
+`_G.getfenv`, `getfenv()[name]` and walking the table all find the
+script-aware ones. A frozen environment cannot take them: don't freeze one
+that holds or forwards to the real ones.
+
+> [!WARNING]
+> If your environment holds or forwards to the real `getfenv` and `setfenv`,
+> level 0 works as for a native script: `getfenv(0)` is the environment of the
+> thread running the script and `setfenv(0, t)` replaces it. Called from your
+> code, that thread is yours. Run such a script in its own coroutine
+> (`task.spawn(fn)`), or leave `getfenv` and `setfenv` out. Without an
+> environment, level 0 is the script's own.
 
 ## Real `getfenv` and `setfenv`
 
@@ -101,10 +111,13 @@ Lumen([[
   can do anything a script could.
 - ✅ Wrap calls in `pcall` (or `task.spawn`) so a runtime error can't break your
   own code.
+- ✅ Load untrusted code with a limiter, so an endless loop can't hang the
+  server, and a `maxSourceLength`: see [Stopping Scripts](Stopping-Scripts).
 - ❌ Don't give untrusted scripts `game`, `require`, `_G`/`shared`, remotes or
   `DataStoreService` unless you mean to.
 - ❌ Don't rely on `__index = _G` for untrusted code; it hands over everything.
 
+`tests/isolation.luau` checks these guarantees in four kinds of environment.
 Found a way for a script to escape its environment or affect another script?
 Please report it privately — see
 [SECURITY.md](https://github.com/DrewBokman/Lumen/blob/main/SECURITY.md).

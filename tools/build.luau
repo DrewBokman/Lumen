@@ -43,16 +43,23 @@ local LITE_TEXT = {
 	},
 	{ "-- 6. Public API", "-- 5. Public API" },
 	{
-		"\tLumen.load(protoOrBytecode, env?) -> function | nil, errorMessage\n\n\tTurns a proto or a bytecode string into a function you can call.\n",
-		"\tLumen.load(proto, env?) -> function\n\n\tTurns a proto from Lumen.compile into a function you can call.\n",
+		"\tLumen.load(protoOrBytecode, env?, options?) -> function | nil, errorMessage\n\n\tTurns a proto or a bytecode string into a function you can call.\n",
+		"\tLumen.load(proto, env?, options?) -> function | nil, errorMessage\n\n\tTurns a proto from Lumen.compile into a function you can call.\n",
 	},
+	{ "\t  maxBytecodeLength  refuse bytecode longer than this many bytes\n", "" },
 	{ "function Lumen.load(protoOrBytecode, env", "function Lumen.load(proto, env" },
 	{
-		"\tLumen(sourceOrBytecode, env?, chunkName?) -> function | nil, errorMessage\n\n"
+		"\tLumen(sourceOrBytecode, env?, chunkName?, options?) -> function | nil, errorMessage\n\n"
 			.. "\tCompiles and loads in one step, like the built-in loadstring. Bytecode\n"
-			.. "\tstrings from Lumen.toBytecode are recognised and loaded directly.\n",
-		"\tLumen(source, env?, chunkName?) -> function | nil, errorMessage\n\n"
-			.. "\tCompiles and loads in one step, like the built-in loadstring.\n",
+			.. "\tstrings from Lumen.toBytecode are recognised and loaded directly.\n"
+			.. "\t`options` (which may also take chunkName's place) is a table of\n"
+			.. "\tchunkName, limiter, maxSourceLength and maxBytecodeLength, as for\n"
+			.. "\tLumen.compile and Lumen.load.\n",
+		"\tLumen(source, env?, chunkName?, options?) -> function | nil, errorMessage\n\n"
+			.. "\tCompiles and loads in one step, like the built-in loadstring.\n"
+			.. "\t`options` (which may also take chunkName's place) is a table of\n"
+			.. "\tchunkName, limiter and maxSourceLength, as for Lumen.compile and\n"
+			.. "\tLumen.load.\n",
 	},
 	{ "\tLumen.run(sourceOrBytecode, env?, ...)", "\tLumen.run(source, env?, ...)" },
 }
@@ -174,6 +181,10 @@ end
 	  debugLevel         0, 1 (the default) or 2. 0 leaves out line numbers
 	                     and function names; 2 compiles as 1.
 	  bytecodeVersion    6 (the default) or 14, which luau-compile writes now.
+	  maxSourceLength    refuse source longer than this many bytes.
+	  chunkName          the chunk name, when options take its place.
+	Other keys are ignored, so the options of LumenLuau.loadstring can be
+	passed here too.
 ]=]
 function LumenLuau.compile(source: string, chunkName: (string | { [string]: any })?, options: { [string]: any }?)
 	if type(source) ~= "string" then
@@ -195,8 +206,22 @@ function LumenLuau.compile(source: string, chunkName: (string | { [string]: any 
 		if options.bytecodeVersion ~= nil and options.bytecodeVersion ~= 6 and options.bytecodeVersion ~= 14 then
 			return nil, "bytecodeVersion must be 6 or 14"
 		end
+		local maxLength = options.maxSourceLength
+		if maxLength ~= nil and not (type(maxLength) == "number" and maxLength >= 1 and math.floor(maxLength) == maxLength) then
+			return nil, "maxSourceLength must be a positive integer"
+		end
+		if chunkName == nil and options.chunkName ~= nil then
+			if type(options.chunkName) ~= "string" then
+				return nil, "chunkName must be a string, got " .. typeof(options.chunkName)
+			end
+			chunkName = options.chunkName
+		end
 	end
 	local chunk = chunkId((chunkName or source) :: string)
+	local maxLength = options and options.maxSourceLength
+	if maxLength and #source > maxLength then
+		return nil, format("%%s: source is longer than the limit of %%d bytes", chunk, maxLength)
+	end
 	local ok, tree = pcall(parse, source, chunk)
 	if not ok then
 		return nil, tostring(tree)
@@ -210,31 +235,58 @@ end
 LumenLuau.toBytecode = LumenLuau.compile
 
 --[=[
-	LumenLuau.load(bytecode, env?, chunkName?) -> function | nil, errorMessage
+	LumenLuau.load(bytecode, env?, chunkName?, options?) -> function | nil, errorMessage
 
 	Loads Luau bytecode (from LumenLuau.compile or Luau's own compiler).
 	Global reads and writes go to `env`; without one, the script gets its own
-	table that reads the standard globals.
+	table that reads the standard globals. `options` (which may also take
+	chunkName's place) are those of LumenVM.load: chunkName, limiter (from
+	LumenLuau.newLimiter) and maxBytecodeLength.
 ]=]
-function LumenLuau.load(bytecode: string, env: { [any]: any }?, chunkName: string?)
-	return LumenVM.load(bytecode, env, chunkName)
+function LumenLuau.load(bytecode: string, env: { [any]: any }?, chunkName: any, options: { [string]: any }?)
+	return LumenVM.load(bytecode, env, chunkName, options)
 end
 
+local LOADSTRING_OPTIONS = {
+	chunkName = true, limiter = true, maxSourceLength = true, maxBytecodeLength = true,
+	optimizationLevel = true, debugLevel = true, bytecodeVersion = true,
+}
+
 --[=[
-	LumenLuau(sourceOrBytecode, env?, chunkName?) -> function | nil, errorMessage
+	LumenLuau(sourceOrBytecode, env?, chunkName?, options?) -> function | nil, errorMessage
 
 	Compiles and loads in one step, like the built-in loadstring. Luau
-	bytecode is recognised and loaded directly.
+	bytecode is recognised and loaded directly. `options` (which may also
+	take chunkName's place) are those of LumenLuau.compile and
+	LumenLuau.load together.
 ]=]
-function LumenLuau.loadstring(source: string, env: { [any]: any }?, chunkName: string?)
-	if isLuauBytecode(source) then
-		return LumenVM.load(source, env, chunkName)
+function LumenLuau.loadstring(source: string, env: { [any]: any }?, chunkName: any, options: { [string]: any }?)
+	if type(chunkName) == "table" and options == nil then
+		chunkName, options = nil, chunkName
 	end
-	local bytecode, err = LumenLuau.compile(source, chunkName)
+	local loadOptions = nil
+	if options ~= nil then
+		if type(options) ~= "table" then
+			return nil, "options must be a table, got " .. typeof(options)
+		end
+		for key in options do
+			if not LOADSTRING_OPTIONS[key] then
+				return nil, "unknown option " .. tostring(key)
+			end
+		end
+		if chunkName == nil then
+			chunkName = options.chunkName
+		end
+		loadOptions = { limiter = options.limiter, maxBytecodeLength = options.maxBytecodeLength }
+	end
+	if isLuauBytecode(source) then
+		return LumenVM.load(source, env, chunkName, loadOptions)
+	end
+	local bytecode, err = LumenLuau.compile(source, chunkName, options)
 	if not bytecode then
 		return nil, err
 	end
-	return LumenVM.load(bytecode, env, chunkName or source)
+	return LumenVM.load(bytecode, env, chunkName or source, loadOptions)
 end
 
 --[=[
@@ -253,12 +305,16 @@ end
 
 LumenLuau.getfenv = LumenVM.getfenv
 LumenLuau.setfenv = LumenVM.setfenv
+-- A limiter for the options of LumenLuau.load and loadstring (see LumenVM).
+LumenLuau.newLimiter = LumenVM.newLimiter
 
-return setmetatable(LumenLuau, {
-	__call = function(_, source, env, chunkName)
-		return LumenLuau.loadstring(source, env, chunkName)
+-- Frozen, so that code given the module cannot replace its functions for
+-- everyone else.
+return table.freeze(setmetatable(LumenLuau, {
+	__call = function(_, source, env, chunkName, options)
+		return LumenLuau.loadstring(source, env, chunkName, options)
 	end,
-})
+}))
 ]]
 
 local function sectionStart(source, heading)

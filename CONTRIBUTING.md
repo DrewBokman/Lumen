@@ -65,7 +65,11 @@ documentation that mentions bytecode, `tools/build.luau` may need its
    pass every case, in the plain and the Roblox-like environment, and no
    build may report "NOT isolated", "threads NOT freed" or "nesting
    DIFFERS". If you changed LumenVM, also run
-   `lune run tests/malformed-bytecode`.
+   `lune run tests/malformed-bytecode`. If you changed how code is compiled
+   or run, or anything in `src/Sandbox.luau`, also run `lune run
+   tests/limits` and `lune run tests/isolation`. Lumen must not read a
+   global from inside a function: `tests/isolation.luau` fails if one does.
+   Use the locals at the top of the module (add one if needed).
 6. **For anything that could change speed**, compare before and after with
    `lune run tests/benchmark --no-readme` (run it a few times; timings
    vary by about 10% between runs). Include the numbers in the pull request.

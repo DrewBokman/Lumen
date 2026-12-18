@@ -51,6 +51,8 @@ flowchart LR
 lune run tests/conformance          # every build vs native Luau
 lune run tools/build                # regenerate dist/
 lune run tests/malformed-bytecode   # if you touched LumenVM
+lune run tests/limits               # limiters, cancellation, compile limits
+lune run tests/isolation            # what scripts can and cannot reach
 lune run tests/benchmark --no-readme  # before and after, a few times
 lune run tests/corpus/run           # for changes to how scripts run
 ```
@@ -73,8 +75,12 @@ and compares — you never write the expected output yourself. A good case:
   `require` of other files, no dependencies.
 - **Never name `getfenv` or `setfenv` as globals** in either module; it turns
   off Luau's fast built-in calls for the whole module.
-- **Scripts must not reach Lumen's internals**; keep the isolation check
+- **Scripts must not reach Lumen's internals**; keep the isolation checks
   passing.
+- **Read no globals inside a function** in the modules: use the locals at
+  the top of the file. `tests/isolation.luau` fails otherwise.
+- **Don't slow down unlimited scripts**: limit checks go in only when a load
+  has a limiter.
 - **Do not make recursion shallower.**
 - **Do not change the bytecode format silently** — update `NODE_KINDS` and bump
   `BYTECODE_VERSION`.

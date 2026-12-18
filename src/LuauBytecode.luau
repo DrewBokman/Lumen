@@ -805,6 +805,11 @@ local function compileLuau(main, chunkName: string, options: { [string]: any }?)
 
 		local function closure(fnNode, target)
 			local id = compileFunction(fnNode)
+			if #children >= 32768 then
+				-- NEWCLOSURE numbers a function's children in 16 signed bits.
+				-- Luau's own compiler refuses the same code with this message.
+				fail("Exceeded closure limit; simplify the code to compile")
+			end
 			children[#children + 1] = id
 			if canShare(fnNode) then
 				emitAD("DUPCLOSURE", target, constant("c" .. id, 6, id))

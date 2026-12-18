@@ -78,6 +78,20 @@
 
 local Lumen = {}
 
+-- Every global this module reads after it has loaded, read once here. A
+-- module can share its environment with other code (in Lune, with the
+-- script that required it), and a script that gets hold of the real
+-- getfenv or setfenv could change that environment. These locals keep
+-- Lumen, its sandbox and its limits working whatever happens to it later.
+-- (tests/isolation.luau checks that no function here reads a global.)
+local type, typeof, error, pcall, xpcall, select, tostring, tonumber =
+	type, typeof, error, pcall, xpcall, select, tostring, tonumber
+local rawget, rawset, rawequal, rawlen, next, pairs, ipairs, assert =
+	rawget, rawset, rawequal, rawlen, next, pairs, ipairs, assert
+local setmetatable, getmetatable, gcinfo = setmetatable, getmetatable, gcinfo
+local string, table, math, coroutine, os, debug, buffer, bit32, utf8 =
+	string, table, math, coroutine, os, debug, buffer, bit32, utf8
+
 local byte, sub, find, gsub, char, format = string.byte, string.sub, string.find, string.gsub, string.char, string.format
 local concat = table.concat
 local match = string.match
@@ -3108,9 +3122,33 @@ local function getIterator(f, s, c)
 	return f, s, c
 end
 
--- Creates a compiler whose global reads and writes go to `env`.
-local function newCompiler(chunkName, usesClasses)
+-- Creates a compiler whose global reads and writes go to `env`. With a
+-- limiter's state, every script function's start and every loop's turn
+-- runs `check` (see "Execution limits" in the sandbox code); without one,
+-- the closures are exactly those of an unlimited load.
+local function newCompiler(chunkName, usesClasses, limitState)
 	local compileExpr, compileMulti, compileBlock, compileFunction
+
+	local check = if limitState then newTick(limitState) else nil
+	-- How a script function called from outside the script runs its body:
+	-- under protect, and with a limiter, a stop the script caught is raised
+	-- again on the way out.
+	local enter = if limitState
+		then function(run, ...)
+			return reraise(limitState, protect(run, ...))
+		end
+		else protect
+	local CHECK_NODE = { k = "Check" }
+	-- A loop body with the check first. Never changes `nodes`, which belongs
+	-- to the proto and may be loaded again without a limiter.
+	local function withCheck(nodes)
+		if not check then
+			return nodes
+		end
+		local out = { CHECK_NODE }
+		table.move(nodes, 1, #nodes, 2, out)
+		return out
+	end
 
 	-- A statement list with each `do ... end` (and what `if local` and the
 	-- like are parsed into) spliced into it. Locals already have their
@@ -3159,7 +3197,7 @@ local function newCompiler(chunkName, usesClasses)
 
 	-- The frame slot of a plain (not captured) local, or nil.
 	-- Field names read through `adapt` (see compileIndex).
-	local FENV_KEYS = { getfenv = true, setfenv = true }
+	local FENV_KEYS = FENV_NAMES -- getfenv, setfenv, error, debug
 
 	local function localSlot(node)
 		if node.k == "LocalVar" and not node.var.captured then
@@ -3458,7 +3496,7 @@ local function newCompiler(chunkName, usesClasses)
 	local function compileIndex(node)
 		local objNode, keyNode = node.obj, node.key
 		if keyNode.k == "Const" and FENV_KEYS[keyNode.value] then
-			-- env.getfenv, _G.setfenv: the real functions do not know script
+			-- env.getfenv, _G.debug: the real built-ins do not know script
 			-- functions, so these give the stand-ins, as the bare names do.
 			local obj, key = compileExpr(objNode), keyNode.value
 			return function(r)
@@ -5424,9 +5462,9 @@ local function newCompiler(chunkName, usesClasses)
 		local slot, captured = node.var.slot, node.var.captured
 		local body, s1, s2, s3
 		if captured then
-			body = compileBlock(node.body)
+			body = compileBlock(withCheck(node.body))
 		else
-			body, s1, s2, s3 = loopBody(node.body)
+			body, s1, s2, s3 = loopBody(withCheck(node.body))
 		end
 
 		local function bounds(r)
@@ -5512,9 +5550,9 @@ local function newCompiler(chunkName, usesClasses)
 		local exprs, vars = node.exprs, node.vars
 		local body, s1, s2, s3
 		if #vars > 2 or vars[1].captured or (vars[2] and vars[2].captured) then
-			body = compileBlock(node.body)
+			body = compileBlock(withCheck(node.body))
 		else
-			body, s1, s2, s3 = loopBody(node.body)
+			body, s1, s2, s3 = loopBody(withCheck(node.body))
 		end
 
 		local first3
@@ -5915,7 +5953,9 @@ local function newCompiler(chunkName, usesClasses)
 
 	local function compileStatementRaw(node)
 		local k = node.k
-		if k == "Local" then
+		if node == CHECK_NODE then
+			return check
+		elseif k == "Local" then
 			return compileLocal(node)
 		elseif k == "LocalFunction" then
 			local slot, captured = node.var.slot, node.var.captured
@@ -6019,9 +6059,9 @@ local function newCompiler(chunkName, usesClasses)
 			local plain = not condSlot and not (node.cond.k == "Const" and node.cond.value)
 			local body, s1, s2, s3
 			if plain then
-				body, s1, s2, s3 = loopBody(node.body)
+				body, s1, s2, s3 = loopBody(withCheck(node.body))
 			else
-				body = compileBlock(node.body)
+				body = compileBlock(withCheck(node.body))
 			end
 			if s3 then
 				return function(r)
@@ -6090,7 +6130,7 @@ local function newCompiler(chunkName, usesClasses)
 				return nil
 			end
 		elseif k == "Repeat" then
-			local body, cond = compileBlock(node.body), compileExpr(node.cond)
+			local body, cond = compileBlock(withCheck(node.body)), compileExpr(node.cond)
 			return function(r)
 				repeat
 					local signal = body(r)
@@ -6460,6 +6500,13 @@ local function newCompiler(chunkName, usesClasses)
 		for i = 1, statementCount do
 			statements[i] = compileStatement(body[i])
 		end
+		if check then
+			-- Every call, from the script or the host, runs the statements:
+			-- the check goes first. (A function that is only a final return
+			-- now has one statement.)
+			table.insert(statements, 1, check)
+			statementCount += 1
+		end
 		envIndex = parentEnvIndex
 		local paramCount = #proto.params
 		local isVararg = proto.isVararg
@@ -6596,7 +6643,7 @@ local function newCompiler(chunkName, usesClasses)
 					if first == INFO_SENTINEL or first == ENV_SENTINEL then -- debug.info, getfenv or setfenv asking
 						return special(upvalues, ...)
 					end
-					return protect(run, upvalues, ...)
+					return enter(run, upvalues, ...)
 				end
 
 			elseif paramCount == 0 then
@@ -6631,7 +6678,7 @@ local function newCompiler(chunkName, usesClasses)
 					if a == INFO_SENTINEL or a == ENV_SENTINEL then
 						return special(upvalues, a, b)
 					end
-					return protect(run, upvalues, a, b)
+					return enter(run, upvalues, a, b)
 				end
 			elseif paramCount == 1 then
 				entry = function(a, b)
@@ -6665,7 +6712,7 @@ local function newCompiler(chunkName, usesClasses)
 					if a == INFO_SENTINEL or a == ENV_SENTINEL then
 						return special(upvalues, a, b)
 					end
-					return protect(run, upvalues, a, b)
+					return enter(run, upvalues, a, b)
 				end
 			elseif paramCount == 2 then
 				entry = function(a, b)
@@ -6699,7 +6746,7 @@ local function newCompiler(chunkName, usesClasses)
 					if a == INFO_SENTINEL or a == ENV_SENTINEL then
 						return special(upvalues, a, b)
 					end
-					return protect(run, upvalues, a, b)
+					return enter(run, upvalues, a, b)
 				end
 			else
 				entry = function(a, b, c)
@@ -6733,7 +6780,7 @@ local function newCompiler(chunkName, usesClasses)
 					if a == INFO_SENTINEL or a == ENV_SENTINEL then
 						return special(upvalues, a, b)
 					end
-					return protect(run, upvalues, a, b, c)
+					return enter(run, upvalues, a, b, c)
 				end
 			end
 
@@ -6761,13 +6808,13 @@ end
 -- simply nil when this runs outside Roblox.
 local DEFAULT_GLOBALS = {
 	-- Luau standard library
-	assert = assert, error = error, getmetatable = getmetatable, ipairs = ipairs,
+	assert = assert, error = adapt("error", error), getmetatable = getmetatable, ipairs = ipairs,
 	next = next, pairs = pairs, pcall = pcall, print = print, rawequal = rawequal,
 	rawget = rawget, rawlen = rawlen, rawset = rawset, select = select,
 	setmetatable = setmetatable, tonumber = tonumber, tostring = tostring,
 	type = type, typeof = typeof, unpack = unpack, xpcall = xpcall,
 	newproxy = newproxy, gcinfo = gcinfo, _VERSION = _VERSION,
-	bit32 = bit32, buffer = buffer, coroutine = coroutine, debug = debug,
+	bit32 = bit32, buffer = buffer, coroutine = coroutine, debug = adapt("debug", debug),
 	math = math, os = os, string = string, table = table, utf8 = utf8, vector = vector,
 
 	-- Roblox
@@ -6790,7 +6837,8 @@ local DEFAULT_GLOBALS = {
 	RotationCurveKey = RotationCurveKey, Path2DControlPoint = Path2DControlPoint,
 	SecurityCapabilities = SecurityCapabilities,
 
-	-- Script-aware stand-ins with no access to host environments.
+	-- Script-aware stand-ins with no access to host environments (error and
+	-- debug above are script-aware too, so `getfenv().debug` is `debug`).
 	getfenv = getfenvStandIn(nil),
 	setfenv = setfenvStandIn(nil),
 }
@@ -7399,24 +7447,56 @@ local function chunkId(name: string): string
 	return '[string "' .. line .. (if #line < #name then '..."]' else '"]')
 end
 
+-- The options each public function takes, and their kinds (see readOptions).
+local OPTIONS = {
+	compile = { chunkName = "name", maxSourceLength = "length" },
+	load = { limiter = "limiter" },
+	loadstring = { chunkName = "name", limiter = "limiter", maxSourceLength = "length" },
+	--#if FULL
+	fromBytecode = { maxBytecodeLength = "length" },
+	--#end
+}
+--#if FULL
+OPTIONS.load.maxBytecodeLength = "length"
+OPTIONS.loadstring.maxBytecodeLength = "length"
+--#end
+
+-- Parses `source` into a proto, or returns nil and a message.
+local function compileSource(source, chunkName, maxLength)
+	local chunk = chunkId(chunkName or source)
+	if maxLength and #source > maxLength then
+		return nil, format("%s: source is longer than the limit of %d bytes", chunk, maxLength)
+	end
+	local ok, result = pcall(parse, source, chunk, true)
+	if ok then
+		return result
+	end
+	return nil, tostring(result)
+end
+
 --[[
 	Lumen.compile(source, chunkName?) -> proto | nil, errorMessage
+	Lumen.compile(source, chunkName?, options?)
 
 	Parses `source` and returns a reusable "proto". Nothing runs yet.
 	On a syntax error it returns nil and a message such as
 	`[string "MyScript"]:3: Expected 'end' (to close 'then' at line 1), got <eof>`.
 	`chunkName` works as it does for loadstring: it defaults to the source,
 	and "=MyScript" gives the bare name, `MyScript:3: ...`.
+
+	`options` (which may also take chunkName's place) is a table of:
+	  chunkName        as above
+	  maxSourceLength  refuse source longer than this many bytes
 ]]
-function Lumen.compile(source: string, chunkName: string?)
+function Lumen.compile(source: string, chunkName: (string | { [string]: any })?, options: { [string]: any }?)
 	if type(source) ~= "string" then
 		return nil, "source must be a string, got " .. type(source)
 	end
-	local ok, result = pcall(parse, source, chunkId(chunkName or source), true)
-	if ok then
-		return result
+	local name, opts, _, err = readOptions(chunkName, options, OPTIONS.compile)
+	if err then
+		return nil, err
 	end
-	return nil, tostring(result)
+	return compileSource(source, name, opts and opts.maxSourceLength)
 end
 
 --#if FULL
@@ -7442,15 +7522,12 @@ function Lumen.toBytecode(sourceOrProto, chunkName: string?)
 	return nil, tostring(result)
 end
 
---[[
-	Lumen.fromBytecode(bytecode) -> proto | nil, errorMessage
-
-	Reads a bytecode string back into a proto. Damaged or hand-made bytecode
-	is rejected with a message instead of crashing later.
-]]
-function Lumen.fromBytecode(bytecode: string)
+-- Reads Lumen bytecode into a proto, or returns nil and a message.
+local function readLumenBytecode(bytecode, maxLength)
 	if not isBytecode(bytecode) then
 		return nil, "invalid bytecode: missing signature"
+	elseif maxLength and #bytecode > maxLength then
+		return nil, format("bytecode is longer than the limit of %d bytes", maxLength)
 	end
 	local ok, result = pcall(decode, bytecode)
 	if ok then
@@ -7459,28 +7536,28 @@ function Lumen.fromBytecode(bytecode: string)
 	return nil, tostring(result)
 end
 
---#end
 --[[
-	Lumen.load(protoOrBytecode, env?) -> function | nil, errorMessage
+	Lumen.fromBytecode(bytecode, options?) -> proto | nil, errorMessage
 
-	Turns a proto or a bytecode string into a function you can call.
-	Global reads and writes inside the script go to `env`.
+	Reads a bytecode string back into a proto. Damaged or hand-made bytecode
+	is rejected with a message instead of crashing later. `options` may hold
+	maxBytecodeLength: refuse bytecode longer than this many bytes.
 ]]
-function Lumen.load(protoOrBytecode, env: { [any]: any }?)
-	--#if FULL
-	local proto = protoOrBytecode
-	if type(protoOrBytecode) == "string" then
-		local err
-		proto, err = Lumen.fromBytecode(protoOrBytecode)
-		if not proto then
-			return nil, err
-		end
+function Lumen.fromBytecode(bytecode: string, options: { [string]: any }?)
+	local _, opts, _, err = readOptions(nil, options, OPTIONS.fromBytecode)
+	if err then
+		return nil, err
 	end
-	--#end
+	return readLumenBytecode(bytecode, opts and opts.maxBytecodeLength)
+end
+
+--#end
+-- Builds a proto's closures: the script's main function, or nil and a message.
+local function loadProto(proto, env, limitState)
 	-- Building the closures can still fail on a hand-made proto, or on code
 	-- nested deeply enough to run out of stack: report it, as for a parse error.
 	local ok, result = pcall(function()
-		local compileFunction = newCompiler(proto.source or "Lumen", proto.usesClasses)
+		local compileFunction = newCompiler(proto.source or "Lumen", proto.usesClasses, limitState)
 		local make = compileFunction(proto)
 		-- The main chunk inherits `env` from this root "parent frame".
 		return make({ { adoptEnvironment(env or newDefaultEnvironment()) } })
@@ -7498,23 +7575,91 @@ function Lumen.load(protoOrBytecode, env: { [any]: any }?)
 end
 
 --[[
-	Lumen(sourceOrBytecode, env?, chunkName?) -> function | nil, errorMessage
+	Lumen.load(protoOrBytecode, env?, options?) -> function | nil, errorMessage
+
+	Turns a proto or a bytecode string into a function you can call.
+	Global reads and writes inside the script go to `env`. `options` is a
+	table of:
+	  limiter            from Lumen.newLimiter: stops the script when it runs
+	                     too long or uses too much memory, or when the host
+	                     cancels it
+	  maxBytecodeLength  refuse bytecode longer than this many bytes
+]]
+function Lumen.load(protoOrBytecode, env: { [any]: any }?, options: { [string]: any }?)
+	local _, opts, limitState, err = readOptions(nil, options, OPTIONS.load)
+	if err then
+		return nil, err
+	end
+	--#if FULL
+	local proto = protoOrBytecode
+	if type(protoOrBytecode) == "string" then
+		proto, err = readLumenBytecode(protoOrBytecode, opts and opts.maxBytecodeLength)
+		if not proto then
+			return nil, err
+		end
+	end
+	--#end
+	return loadProto(proto, env, limitState)
+end
+
+--[[
+	Lumen(sourceOrBytecode, env?, chunkName?, options?) -> function | nil, errorMessage
 
 	Compiles and loads in one step, like the built-in loadstring. Bytecode
 	strings from Lumen.toBytecode are recognised and loaded directly.
+	`options` (which may also take chunkName's place) is a table of
+	chunkName, limiter, maxSourceLength and maxBytecodeLength, as for
+	Lumen.compile and Lumen.load.
 ]]
-function Lumen.loadstring(source: string, env: { [any]: any }?, chunkName: string?)
+function Lumen.loadstring(source: string, env: { [any]: any }?, chunkName: (string | { [string]: any })?, options: { [string]: any }?)
+	local name, opts, limitState, err = readOptions(chunkName, options, OPTIONS.loadstring)
+	if err then
+		return nil, err
+	end
+	local proto
 	--#if FULL
 	if isBytecode(source) then
-		return Lumen.load(source, env)
+		proto, err = readLumenBytecode(source, opts and opts.maxBytecodeLength)
+		if not proto then
+			return nil, err
+		end
+		return loadProto(proto, env, limitState)
 	end
 	--#end
-	local proto, err = Lumen.compile(source, chunkName)
+	if type(source) ~= "string" then
+		return nil, "source must be a string, got " .. type(source)
+	end
+	proto, err = compileSource(source, name, opts and opts.maxSourceLength)
 	if not proto then
 		return nil, err
 	end
-	return Lumen.load(proto, env)
+	return loadProto(proto, env, limitState)
 end
+
+--[[
+	Lumen.newLimiter(options?) -> limiter
+
+	A limiter stops a script loaded with it (`Lumen(source, env, chunkName,
+	{ limiter = limiter })`) when it runs too many steps or too long, or
+	uses too much memory, or when the host calls limiter:cancel(). options:
+	  steps       checks allowed: one per script function call and one per
+	              loop turn
+	  timeout     seconds, from the script's first check
+	  memoryKB    how far the Luau heap may grow while it runs (approximate)
+	  checkEvery  checks between looks at the clock, heap and onCheck (256)
+	  onCheck     function(limiter): return a value to stop with it
+	Methods: limiter:cancel(reason?) (for good), limiter:reset(),
+	limiter:status() (nil, "steps", "timeout", "memory", "check" or
+	"cancelled") and limiter:stepsUsed().
+
+	Checks run at the start of every script function and at every turn of
+	every loop, so a stop lands there. A script cannot catch it for good:
+	every later check stops it again, and a script function that returns
+	normally to the host after catching it raises it there. Nothing can stop
+	a single built-in call (a long string.rep or pattern match) until it
+	returns.
+]]
+Lumen.newLimiter = newLimiter
 
 --[[
 	Lumen.getfenv(fn) -> environment
@@ -7554,8 +7699,10 @@ function Lumen.run(source: string, env: { [any]: any }?, ...)
 	return fn(...)
 end
 
-return setmetatable(Lumen, {
-	__call = function(_, source, env, chunkName)
-		return Lumen.loadstring(source, env, chunkName)
+-- Frozen, so that code given the module cannot replace its functions for
+-- everyone else.
+return table.freeze(setmetatable(Lumen, {
+	__call = function(_, source, env, chunkName, options)
+		return Lumen.loadstring(source, env, chunkName, options)
 	end,
-})
+}))

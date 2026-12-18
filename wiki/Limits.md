@@ -22,10 +22,18 @@ to the one native Luau would name.
 ## Built-ins reached indirectly
 
 When you pass your own environment, `getfenv`, `setfenv`, `error` and `debug`
-are replaced by script-aware versions — including inside the environment table
-itself. A script that reaches the built-ins some *other* way (through
-`__index` and a computed name, say) gets the real ones, which describe Lumen
+are replaced by script-aware versions, put in the environment table itself
+whether it holds the built-ins or reaches them through `__index`. So
+`rawget(getfenv(), "debug")` is not `nil`, as it would be natively. A
+**frozen** environment cannot take them: a script reading one of these four
+from it with a name made at run time gets the real one, which describes Lumen
 rather than the script.
+
+## Execution limits
+
+A limiter cannot interrupt a single built-in call, measures memory only
+approximately, and counts calls and loop turns rather than instructions. See
+[Stopping Scripts](Stopping-Scripts#what-a-limiter-cant-do).
 
 ## `debug.info` on dead coroutines
 
